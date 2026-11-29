@@ -3409,7 +3409,11 @@
         // Its text block, measured once a page (`textBlock`), measured
         // again: the one kept was the leaf's before.
         self.overlayTarget = ("", [], false, 0, .center)
-        if self.storedZoom().atFit { self.scheduleZoom() }
+        if self.storedZoom().atFit {
+          self.scheduleZoom()
+        } else if self.syncs, let region = self.shownCanvas?.region {
+          self.matchText(to: region)
+        }
       }
       leafWatch = (layer, handle)
     }
@@ -3788,12 +3792,15 @@
     }
 
     /// The scan's text block (left, top, right, bottom) in the image's
-    /// pixels: its zone's bounds, the zone in the 0–1000 space.
+    /// pixels: its zone's mid-edges (without skew inflation), the zone in the
+    /// 0–1000 space.
     private func scanBlock(zone: [Double], sizing: (width: Double, height: Double)) -> [Double]? {
-      let xs = [zone[0], zone[2], zone[4], zone[6]].map { $0 / Self.zoneExtent * sizing.width }
-      let ys = [zone[1], zone[3], zone[5], zone[7]].map { $0 / Self.zoneExtent * sizing.height }
-      guard let left = xs.min(), let right = xs.max(), let top = ys.min(), let bottom = ys.max(), right > left, bottom > top
-      else { return nil }
+      guard zone.count >= 8 else { return nil }
+      let left = min(zone[0] + zone[6], zone[2] + zone[4]) / 2 / Self.zoneExtent * sizing.width
+      let right = max(zone[0] + zone[6], zone[2] + zone[4]) / 2 / Self.zoneExtent * sizing.width
+      let top = min(zone[1] + zone[3], zone[5] + zone[7]) / 2 / Self.zoneExtent * sizing.height
+      let bottom = max(zone[1] + zone[3], zone[5] + zone[7]) / 2 / Self.zoneExtent * sizing.height
+      guard right > left, bottom > top else { return nil }
       return [left, top, right, bottom]
     }
 
