@@ -135,7 +135,7 @@
     /// is, beside it as a page's trace is, the slot filled from the
     /// manifest's canvases. Its Images switch is on until turned off, its
     /// choice kept for the session apart from every other reader's: there
-    /// is no transcript to read instead (`ArtifactHydration.followingCanvasShownKey`).
+    /// is no transcript to read instead (`ArtifactHydration.followingFrameShownKey`).
     let markupFollowsCanvas: Bool
     /// The frames, by number from 1, a page that follows the image
     /// (`markupFollowsCanvas`) belongs to (user, 2026-11-05: a stored typed
@@ -936,7 +936,7 @@
         overflow(.visible).important()
       }
       // Reflow off, a page's layer is as wide as its longest line: the
-      // shape its zoom fits (`ArtifactReader.applyZoom`).
+      // shape its zoom fits (`ArtifactHydration.Instance.applyZoom`).
       // Two fingers on the pane pinch the text, never the page.
       selector("&:not([data-reflow='true']) .artifact-markup [data-layer]") {
         width(.maxContent).important()
@@ -1200,12 +1200,18 @@
       // The edition's word the scan's under the pointer is (user,
       // 2026-10-14), as the scan's band marks it: the band's blue at its
       // opacity (user, 2026-10-29: yellow is Find's alone), a pair.
-      descendant(".artifact-markup .tei-word[data-corresponding='true']") {
+      selector(
+        "& .artifact-markup .tei-word[data-corresponding='true']",
+        "& .artifact-markup [data-gloss-element][data-corresponding='true']"
+      ) {
         CSS.Property("background-color", "color-mix(in srgb, " + colorBlue.value + " calc(" + opacityLow.value + " * 100%), transparent)")
       }
       // Hugging the word: the fill drawn as one band at the glyphs'
       // extent (`band`), the span's own box left clear.
-      descendant(".artifact-markup .tei-word[data-corresponding='true'][data-band='true']") {
+      selector(
+        "& .artifact-markup .tei-word[data-corresponding='true'][data-band='true']",
+        "& .artifact-markup [data-gloss-element][data-corresponding='true'][data-band='true']"
+      ) {
         backgroundColor(.transparent)
         CSS.Property(
           "background-image",
@@ -1323,14 +1329,14 @@
       selector("&:fullscreen .artifact-fullscreen-exit", "&[data-fills-window='true'] .artifact-fullscreen-exit") {
         display(.flex)
       }
-      // Full screen refused (`ArtifactReader.toggleFullscreen`): the
+      // Full screen refused (`ArtifactHydration.Instance.toggleFullscreen`): the
       // viewer over the whole window, above the page, as full screen
       // would show it. Important over the size a host gives it (the
       // testament reader's `max(64dvh, 480px)`, the phone's min-content).
       // On the theme's background, as in full screen (user, 2026-10-30),
       // whatever ground a host gives it. The attribute is "true" while it
       // fills the window and "leaving" while it shrinks back to its place
-      // (`ArtifactReader.setFillsWindow`): fixed over the page in both.
+      // (`ArtifactHydration.Instance.setFillsWindow`): fixed over the page in both.
       selector("&[data-fills-window]", "&:fullscreen") {
         backgroundColor(backgroundColorBase).important()
       }
@@ -1368,7 +1374,7 @@
         CSS.Property("overscroll-behavior", "none")
       }
       // While it fills the window the reader is in the top layer, a manual
-      // popover (`ArtifactReader.setFillsWindow`): over everything on the
+      // popover (`ArtifactHydration.Instance.setFillsWindow`): over everything on the
       // page whatever stacking context its host stands it in. Its z-index
       // above counts only inside such a context—an accordion raised on
       // focus-within held the reader under a ground drawn on the root
@@ -1442,7 +1448,7 @@
 
     /// One reader per viewer: a page may hold several (a record's rows each
     /// load their own), and a form may swap its viewer for another.
-    private var readers: [ArtifactReader] = []
+    private var instances: [Instance] = []
 
     public static func hydrateIfPresent() {
       guard document.querySelector(".artifact-view") != nil
@@ -1455,11 +1461,11 @@
     /// Where the page-images switch keeps its state: for the browser
     /// session, so it holds across the reader's pages and the site's, and is
     /// off again in a new session. Storage refused reads as off.
-    static let canvasShownKey = "gnorium:artifact-page-frames"
+    static let frameShownKey = "gnorium:artifact-page-frames"
     /// The same, for a reader whose page follows the image (a Quote card's,
     /// `markupFollowsCanvas`): on until turned off, its own (user,
     /// 2026-11-05), never another reader's.
-    static let followingCanvasShownKey = "gnorium:artifact-quote-frames"
+    static let followingFrameShownKey = "gnorium:artifact-quote-frames"
     /// Reflow's choice, kept for the session as the page images' is.
     static let reflowKey = "gnorium:artifact-reflow"
     /// Detach's choice, kept for the session; synced until detached.
@@ -1469,24 +1475,24 @@
     /// pressed, and the choice kept for the session.
     static func detach(_ on: Bool) {
       sessionStorage.setItem(detachKey, on ? "true" : "false")
-      for reader in instance?.readers ?? [] { reader.setDetached(on) }
+      for reader in instance?.instances ?? [] { reader.setDetached(on) }
     }
 
     /// Every reader's markup reflowed or set by its lines, as one reader's
     /// Reflow was pressed, and the choice kept for the session.
     static func reflow(_ on: Bool) {
       sessionStorage.setItem(reflowKey, on ? "true" : "false")
-      for reader in instance?.readers ?? [] { reader.setReflow(on) }
+      for reader in instance?.instances ?? [] { reader.setReflow(on) }
     }
 
     /// The page images shown or put away in every reader on the page of
     /// its kind (one whose page follows the image, `following`, or any
     /// other), as one reader's switch was pressed, and the choice kept for
     /// the session.
-    static func showCanvases(_ shown: Bool, following: Bool = false) {
-      sessionStorage.setItem(following ? followingCanvasShownKey : canvasShownKey, shown ? "true" : "false")
-      for reader in instance?.readers ?? [] where reader.markupFollowsCanvas == following {
-        reader.setCanvasShown(shown)
+    static func showFrames(_ shown: Bool, following: Bool = false) {
+      sessionStorage.setItem(following ? followingFrameShownKey : frameShownKey, shown ? "true" : "false")
+      for reader in instance?.instances ?? [] where reader.parseFollowsFrame == following {
+        reader.setFrameShown(shown)
       }
     }
 
@@ -1497,7 +1503,7 @@
     public static func hydrate(in root: DOM.Element) {
       let hydration = instance ?? ArtifactHydration()
       instance = hydration
-      hydration.readers = hydration.readers.filter { reader in
+      hydration.instances = hydration.instances.filter { reader in
         if reader.isInDocument { return true }
         reader.detach()
         return false
@@ -1509,11 +1515,11 @@
         // read: canvases and no manifest to page them by.
         guard !stringIsEmpty(manifestURL) || viewer.querySelector(".artifact-object") == nil else { continue }
         viewer.setAttribute(data("artifact-hydrated"), "true")
-        hydration.readers.append(
-          ArtifactReader(
+        hydration.instances.append(
+          Instance(
             root: viewer,
             manifestURL: manifestURL,
-            startCanvas: parseInt(viewer.dataset["start-canvas"] ?? ""),
+            startFrame: parseInt(viewer.dataset["start-canvas"] ?? ""),
             startService: viewer.dataset["start-service"] ?? ""
           ))
       }
@@ -1561,11 +1567,12 @@
   ///
   /// It keeps the pages: which is on screen, the pager, the markup and
   /// the canvas that go with it. Each canvas reads its own image
-  /// (`CanvasReader`), made the first time it is shown.
-  private final class ArtifactReader: @unchecked Sendable {
+  /// (`FrameView`), made the first time it is shown.
+  extension ArtifactHydration {
+    final class Instance: @unchecked Sendable {
     private var pageInput: DOM.Element?
     private var pageTotal: DOM.Element?
-    private var canvasLabelEl: DOM.Element?
+    private var frameLabelEl: DOM.Element?
     private var prevBtn: DOM.Element?
     private var nextBtn: DOM.Element?
 
@@ -1584,39 +1591,39 @@
     /// .blank`): by the manifest's place.
     private var blankPages: [Bool] = []
     private var frameHeights: [Int] = []
-    private var canvasLabels: [String] = []
-    private var canvasIndex: Int = 0
+    private var frameLabels: [String] = []
+    private var frameIndex: Int = 0
 
     private var manifestURL: String = ""
     /// Whether the markup holds only some of its pages (`ArtifactView.windowed`).
     private var windowed = false
     /// The canvas the page asked for, which outranks the one this reader was
     /// last on: a link to a page of the object means that page.
-    private var startCanvas: Int?
+    private var startFrame: Int?
     private var startService: String = ""
     /// The markup's panes drawn now: a windowed reader's change as it is
     /// paged, so they are read afresh each time.
-    private var markupPanes: [DOM.Element] { root.querySelectorAll(".artifact-markup [data-service-id]") }
+    private var parsePanes: [DOM.Element] { root.querySelectorAll(".artifact-markup [data-service-id]") }
     /// The canvas slot, when the viewer has one, and the canvases read so far.
     private var object: DOM.Element?
-    private var canvases: [FrameView] = []
-    private var shownCanvas: FrameView?
+    private var frameViews: [FrameView] = []
+    private var shownFrame: FrameView?
     /// The canvases a host lets the reader draw a crop box on
     /// (`artifact-crop-mode`), by image service.
     private var cropServices: [String] = []
     /// The page-images switch, when the viewer has one, and whether the
     /// canvas shows: always without the switch.
-    private var canvasToggle: DOM.Element?
-    private var canvasShown = true
+    private var frameToggle: DOM.Element?
+    private var frameShown = true
 
     private func storageKey() -> String { "gnorium:artifact-canvas:\(manifestURL)" }
     /// Where the reader was last on this manifest; markup paged without
     /// one opens at its start.
-    private func saveCanvasIndex() {
+    private func saveFrameIndex() {
       guard !stringIsEmpty(manifestURL) else { return }
-      localStorage.setItem(storageKey(), "\(canvasIndex)")
+      localStorage.setItem(storageKey(), "\(frameIndex)")
     }
-    private func savedCanvasIndex() -> Int {
+    private func savedFrameIndex() -> Int {
       guard !stringIsEmpty(manifestURL) else { return 0 }
       return parseInt(localStorage.getItem(storageKey()) ?? "") ?? 0
     }
@@ -1639,26 +1646,26 @@
       if selectionListener >= 0 { document.removeEventListener("selectionchange", selectionListener) }
       if let placeholder = fillsWindowPlaceholder { placeholder.parentElement?.removeChild(placeholder) }
       fillsWindowPlaceholder = nil
-      for canvas in canvases { canvas.detach() }
+      for canvas in frameViews { canvas.detach() }
     }
 
     init(
       root: DOM.Element,
       manifestURL: String,
-      startCanvas: Int? = nil,
+      startFrame: Int? = nil,
       startService: String = ""
     ) {
       self.root = root
       // As drawn: text alone shows no image pane (user, 2026-11-03).
-      if stringEquals(root.dataset["canvas-shown"] ?? "", "false") { canvasShown = false }
+      if stringEquals(root.dataset["canvas-shown"] ?? "", "false") { frameShown = false }
       self.manifestURL = manifestURL
-      self.startCanvas = startCanvas
+      self.startFrame = startFrame
       self.startService = startService
       windowed = stringEquals(root.dataset["windowed"] ?? "false", "true")
       object = root.querySelector(".artifact-object")
       pageInput = root.querySelector("#artifact-page-input")
       pageTotal = root.querySelector("#artifact-page-total")
-      canvasLabelEl = root.querySelector("#artifact-canvas-label")
+      frameLabelEl = root.querySelector("#artifact-canvas-label")
       // The page turns are the pager's buttons now; the ids are kept so a
       // caller that still renders its own arrows keeps working.
       prevBtn =
@@ -1672,7 +1679,7 @@
       setupReflowSwitch()
       setupSyncSwitch()
       setupZoom()
-      setupCanvasSwitch()
+      setupFrameSwitch()
       setupOverlay()
       setupCorrespondence()
       setupRegions()
@@ -1682,7 +1689,7 @@
       // A host turns the reader to a page by its image service (a find
       // bar's match): an `artifact-show-service` event on the viewer.
       _ = root.addEventListener("artifact-show-service") { [self] (event: Event) in
-        if let index = self.canvasIndex(ofService: event.detail) { self.loadCanvas(index) }
+        if let index = self.frameIndex(ofService: event.detail) { self.loadFrame(index) }
       }
       // A crop box (a call's, on an attached canvas): `artifact-crop-mode`
       // names the services, one a line, a box may be drawn on (none: off);
@@ -1691,10 +1698,10 @@
       // "<service> x y w h" in the 0–1000 space, or "<service>" cleared.
       _ = root.addEventListener("artifact-crop-mode") { [self] (event: Event) in
         self.cropServices = stringSplit(event.detail, separator: "\n").filter { !stringIsEmpty($0) }
-        for canvas in self.canvases { canvas.setCropping(self.mayCrop(canvas.serviceID)) }
+        for canvas in self.frameViews { canvas.setCropping(self.mayCrop(canvas.serviceID)) }
       }
       _ = root.addEventListener("artifact-crop-clear") { [self] (event: Event) in
-        for canvas in self.canvases
+        for canvas in self.frameViews
         where stringIsEmpty(event.detail) || stringEquals(canvas.serviceID, event.detail) {
           canvas.clearCrop()
         }
@@ -1702,7 +1709,7 @@
       // Or by its place in the sequence (0-based), as a roster of the
       // canvases names it: `artifact-show-canvas`.
       _ = root.addEventListener("artifact-show-canvas") { [self] (event: Event) in
-        if let index = Int(event.detail) { self.loadCanvas(index) }
+        if let index = Int(event.detail) { self.loadFrame(index) }
       }
       // Or by a markup page, "<index> <service>", as an evidence roster
       // names it: by its image where the pages hold it, else by its place
@@ -1711,16 +1718,16 @@
       _ = root.addEventListener("artifact-show-markup") { [self] (event: Event) in
         let parts = stringSplit(event.detail, separator: " ")
         let service = parts.count > 1 ? parts[1] : ""
-        if let index = self.canvasIndex(ofService: service) {
-          self.loadCanvas(index)
+        if let index = self.frameIndex(ofService: service) {
+          self.loadFrame(index)
         } else if let first = parts.first, let index = Int(first) {
-          self.loadCanvas(index)
+          self.loadFrame(index)
         }
       }
       // A windowed reader's host has drawn a pane: show it if it is the
       // page on screen, its layers as the switches stand.
       _ = root.addEventListener("artifact-markup-added") { [self] _ in
-        for pane in self.markupPanes {
+        for pane in self.parsePanes {
           let index = parseInt(pane.dataset["page-index"] ?? "") ?? -1
           if self.manifestFailed, index >= 0, index < self.serviceIDs.count, stringIsEmpty(self.serviceIDs[index]) {
             self.serviceIDs[index] = pane.dataset["service-id"] ?? ""
@@ -1730,14 +1737,14 @@
           self.translatable = true
         }
         self.showLayers()
-        self.showMarkup(for: self.canvasIndex)
-        if self.syncs, let region = self.shownCanvas?.region {
+        self.showParse(for: self.frameIndex)
+        if self.syncs, let region = self.shownFrame?.region {
           self.applyMatchText(self.textTerms(region))
         }
       }
       if stringIsEmpty(manifestURL) {
-        pageMarkup()
-      } else if markupFollowsCanvas {
+        pageParse()
+      } else if parseFollowsFrame {
         // A quote's reader (its page follows the image: a stored quote's, a
         // Quote card's) reads its manifest once it comes near the screen:
         // a page of forty quotes reads none it does not show.
@@ -1854,7 +1861,7 @@
       reflectSyncApplies()
       // With no markup its column comes and goes beside the images: the
       // image on screen fitted to the room it has now.
-      if case .none = markupPane { shownCanvas?.refit() }
+      if case .none = parsePane { shownFrame?.refit() }
     }
 
     /// Whether a pane that is not the rendering put the overlay away
@@ -1926,7 +1933,7 @@
     /// not opened for it.
     ///
     /// A bbox under the caret in an editor is edited on the canvas too: its
-    /// box's corners resize it and its body moves it (`CanvasReader`'s crop
+    /// box's corners resize it and its body moves it (`FrameView`'s crop
     /// box), and with the caret in its value the arrows nudge it by 1 (with
     /// Shift, 10) and with Alt resize it; each change is written into the
     /// bbox, one edit a drag or a key, as typing would be.
@@ -2097,7 +2104,7 @@
     }
 
     private func drawRegion() {
-      guard let canvas = shownCanvas else { return }
+      guard let canvas = shownFrame else { return }
       if case .some(let region) = hoverRegion {
         canvas.showRegion(x: region.x, y: region.y, width: region.width, height: region.height)
       } else if case .some(let region) = caretRegion {
@@ -2231,34 +2238,34 @@
 
     /// Whether the manifest has confirmed an image, so the switch is
     /// offered: until then it stays hidden and the images off.
-    private var canvasConfirmed = false
+    private var frameConfirmed = false
     /// The reads again of an unread manifest so far.
     private var manifestRetries = 0
 
     /// The page images, off until the manifest confirms one, then off
     /// unless this session turned them on (`confirmCanvasSwitch`).
-    private func setupCanvasSwitch() {
+    private func setupFrameSwitch() {
       guard let toggle = root.querySelector(".artifact-canvas-toggle") else { return }
-      canvasToggle = toggle
-      canvasShown = false
-      reflectCanvasShown()
-      let following = markupFollowsCanvas
+      frameToggle = toggle
+      frameShown = false
+      reflectFrameShown()
+      let following = parseFollowsFrame
       _ = toggle.addEventListener("toggle-button-update") { (event: Event) in
-        ArtifactHydration.showCanvases(stringEquals(event.detail, "true"), following: following)
+        ArtifactHydration.showFrames(stringEquals(event.detail, "true"), following: following)
       }
     }
 
     /// The manifest named an image: the switch offered, as this session
     /// left it; a reader whose page follows the image, on until turned off.
-    private func confirmCanvasSwitch() {
-      guard let _ = canvasToggle, !canvasConfirmed else { return }
-      canvasConfirmed = true
+    private func confirmFrameSwitch() {
+      guard let _ = frameToggle, !frameConfirmed else { return }
+      frameConfirmed = true
       root.setAttribute(data("canvas-confirmed"), "true")
-      canvasShown =
-        markupFollowsCanvas
-        ? stringEquals(sessionStorage.getItem(ArtifactHydration.followingCanvasShownKey) ?? "true", "true")
-        : stringEquals(sessionStorage.getItem(ArtifactHydration.canvasShownKey) ?? "false", "true")
-      reflectCanvasShown()
+      frameShown =
+        parseFollowsFrame
+        ? stringEquals(sessionStorage.getItem(ArtifactHydration.followingFrameShownKey) ?? "true", "true")
+        : stringEquals(sessionStorage.getItem(ArtifactHydration.frameShownKey) ?? "false", "true")
+      reflectFrameShown()
     }
 
     /// The manifest answered with no image: the switch stays hidden for
@@ -2266,18 +2273,18 @@
     /// instead—a reader with markup keeps them off, as its default has it,
     /// so a selection dragged past the pane's edge finds no image pane to
     /// run into.
-    private func dropCanvasSwitch() {
-      guard let _ = canvasToggle else { return }
-      canvasToggle = nil
-      canvasShown = markupPanes.isEmpty
-      root.setAttribute(data("canvas-shown"), canvasShown ? "true" : "false")
+    private func dropFrameSwitch() {
+      guard let _ = frameToggle else { return }
+      frameToggle = nil
+      frameShown = parsePanes.isEmpty
+      root.setAttribute(data("canvas-shown"), frameShown ? "true" : "false")
     }
 
     /// The page images shown, the page on screen's canvas read; or put
     /// away, its tiles let go. A switch not yet offered follows nothing:
     /// it reads the session's choice when it is.
-    func setCanvasShown(_ shown: Bool) {
-      guard let _ = canvasToggle, canvasConfirmed, shown != canvasShown else { return }
+    func setFrameShown(_ shown: Bool) {
+      guard let _ = frameToggle, frameConfirmed, shown != frameShown else { return }
       // The images put away take the overlay with them, as its own switch
       // does (user, 2026-10-18): the overlay lays the text on the scan, and
       // with no scan the pane is the text's own again. Back on, the overlay
@@ -2287,10 +2294,10 @@
         pressOverlay(false)
         setOverlay(false)
       }
-      canvasShown = shown
-      reflectCanvasShown()
+      frameShown = shown
+      reflectFrameShown()
       if shown {
-        if canvasIndex < serviceIDs.count { showCanvas(canvasIndex) }
+        if frameIndex < serviceIDs.count { showFrame(frameIndex) }
         if overlayBeforeFramesOff {
           overlayBeforeFramesOff = false
           if overlayApplies && !rawVisible && !reflowOn {
@@ -2299,8 +2306,8 @@
           }
         }
       } else {
-        shownCanvas?.hide()
-        shownCanvas = nil
+        shownFrame?.hide()
+        shownFrame = nil
       }
     }
 
@@ -2319,14 +2326,14 @@
     /// Whether the page on screen has an image to show: none on a page
     /// shown with no image (`isBlank`: changed at its source with no copy of
     /// what was sent kept, or every copy failed to load; user, 2026-10-17).
-    private var pageHasFrame: Bool { !isBlank(canvasIndex) }
+    private var pageHasFrame: Bool { !isBlank(frameIndex) }
 
     /// Whether the page images are on screen: the person's switch on
     /// (`canvasShown`, kept as they left it) and an image to show. A page
     /// with none shows its text alone, as with the images off, only while it
     /// is on screen: the next page with one shows it as the switch says
     /// (user, 2026-10-17).
-    private var framesShown: Bool { canvasShown && pageHasFrame }
+    private var framesShown: Bool { frameShown && pageHasFrame }
 
     /// The viewer's column and the switch, as the state is: the switch's
     /// wrapper (which its styles read) and its button (which assistive
@@ -2334,12 +2341,12 @@
     /// off and is disabled, never hidden, its label kept: the images come
     /// back on a page that has one, the person's choice kept underneath
     /// (user, 2026-10-17).
-    private func reflectCanvasShown() {
+    private func reflectFrameShown() {
       reflectSyncApplies()
       let shown = framesShown
       root.setAttribute(data("canvas-shown"), shown ? "true" : "false")
-      canvasToggle?.setAttribute("aria-pressed", shown ? "true" : "false")
-      guard let button = canvasToggle?.querySelector("button") else { return }
+      frameToggle?.setAttribute("aria-pressed", shown ? "true" : "false")
+      guard let button = frameToggle?.querySelector("button") else { return }
       button.setAttribute("aria-pressed", shown ? "true" : "false")
       if pageHasFrame {
         button.removeAttribute("disabled")
@@ -2371,7 +2378,7 @@
       toggle.setAttribute("aria-pressed", detached ? "true" : "false")
       toggle.querySelector("button")?.setAttribute("aria-pressed", detached ? "true" : "false")
       reflectSyncApplies()
-      if !detached, let region = shownCanvas?.region { animateTextMatch(to: region) }
+      if !detached, let region = shownFrame?.region { animateTextMatch(to: region) }
     }
 
     /// The switch disabled, never hidden, where sync cannot apply—Raw,
@@ -2426,7 +2433,7 @@
       reflowedPass = nil
       // A text pane's own cursor, never the pan's (`setupZoom`).
       if on {
-        markupPane?.removeAttribute(data("over-text"))
+        parsePane?.removeAttribute(data("over-text"))
         endPan()
         panStart = nil
       }
@@ -2464,11 +2471,11 @@
     /// the pane's own, a pinch its zoom (`wheel`).
     private var typedLayerShown: Bool {
       guard !codeShown, shownLayer() != nil else { return false }
-      return typedMarkup
+      return typedParse
     }
 
     /// Whether the markup is a quote's text as typed (`ArtifactView.typedText`).
-    private var typedMarkup: Bool { stringEquals(root.getAttribute(data("typed-text")) ?? "", "true") }
+    private var typedParse: Bool { stringEquals(root.getAttribute(data("typed-text")) ?? "", "true") }
 
     /// The one layer of each page that shows, by two switches (user,
     /// 2026-10-07): the language switch picks the markup or its
@@ -2481,7 +2488,7 @@
       // toggle was pressed (user, 2026-10-15).
       root.setAttribute(data("raw"), rawVisible ? "true" : "false")
       if rawVisible {
-        markupPane?.removeAttribute(data("over-text"))
+        parsePane?.removeAttribute(data("over-text"))
         endPan()
         panStart = nil
       }
@@ -2523,9 +2530,9 @@
 
     // MARK: - Zoom
 
-    /// The text zooms as the image does (`CanvasReader`, user, 2026-10-12),
+    /// The text zooms as the image does (`FrameView`, user, 2026-10-12),
     /// so a page's lines can be laid against its scan: from the fit of the
-    /// whole page (`CanvasReader.fitToViewport`'s) to its actual size,
+    /// whole page (`FrameView.fitToViewport`'s) to its actual size,
     /// 100% (`ViewerZoom.actualSize`), its page top-aligned, the rendered
     /// page centered across the pane as the image is, the code filling it,
     /// scrolled with no gap where it is larger. Its fit: the whole page's
@@ -2542,9 +2549,9 @@
     /// (a dictionary of them would hash its String keys, which embedded
     /// WASM cannot).
     private var renderingZoom: Double?
-    private var markupZoom: Double?
+    private var parseZoom: Double?
     private var renderingAtFit: Bool?
-    private var markupAtFit: Bool?
+    private var parseAtFit: Bool?
     /// Text typed in's zoom (`typedLayerShown`), nil at its own size: the
     /// reader's pinch alone sets it (`zoom(to:about:)`), never a sync with
     /// the image or the session's zoom.
@@ -2557,15 +2564,15 @@
     /// The session's zoom of a layer: "fit", or a zoom.
     private static let zoomKey = "gnorium:artifact-zoom:"
 
-    private var markupPane: DOM.Element? { root.querySelector(".artifact-markup") }
+    private var parsePane: DOM.Element? { root.querySelector(".artifact-markup") }
     private var reflowOn: Bool { stringEquals(root.getAttribute(data("reflow")) ?? "", "true") }
     /// Whether the markup's one page follows the image (`ArtifactView.markupFollowsCanvas`).
-    var markupFollowsCanvas: Bool {
+    var parseFollowsFrame: Bool {
       stringEquals(root.getAttribute(data("markup-follows-canvas")) ?? "", "true")
     }
     /// The frames its following page belongs to, by number from 1
     /// (`ArtifactView.markupFrames`); none for every frame.
-    private var markupFrames: [Int] {
+    private var parseFrames: [Int] {
       stringSplit(root.getAttribute(data("markup-frames")) ?? "", separator: " ").compactMap { parseInt($0) }
     }
     private var overlayOn = false
@@ -2610,7 +2617,7 @@
     /// `data-has-markup`, `TEIRenderer.hasMarkup`): a page laid in blank,
     /// not yet explicated, renders nothing for the overlay to lay (user,
     /// 2026-10-17). A page not drawn yet is taken to have it until it is.
-    private var pageHasMarkup: Bool {
+    private var pageHasParse: Bool {
       guard let page = root.querySelector(".artifact-markup .tei-page[data-active='true']") else { return true }
       return !stringEquals(page.getAttribute(data("has-markup")) ?? "true", "false")
     }
@@ -2618,7 +2625,7 @@
     /// Whether the overlay has anything to lay on the page on screen: markup
     /// of its own, and an image to compare it against (`pageHasFrame`, the
     /// rule the images switch follows too; user, 2026-10-17).
-    private var overlayApplies: Bool { pageHasMarkup && pageHasFrame }
+    private var overlayApplies: Bool { pageHasParse && pageHasFrame }
 
     /// The page on screen turned, or left with no image: on one the overlay
     /// does not apply to (`overlayApplies`) it goes off, its switch
@@ -2626,7 +2633,7 @@
     /// the text shows alone and the images switch is disabled; back on one
     /// with an image, the images show as the switch was left
     /// (`reflectCanvasShown`, user, 2026-10-17).
-    private func reflectPageMarkup() {
+    private func reflectPageParse() {
       if overlayOn && !overlayApplies {
         pressOverlay(false)
         setOverlay(false)
@@ -2634,7 +2641,7 @@
         overlayZoomed = false
         setOverlayRegistered(overlayZone() != nil)
       }
-      reflectCanvasShown()
+      reflectFrameShown()
     }
 
     /// The overlay on or off: by its switch, or off as the reader turns to
@@ -2644,14 +2651,14 @@
       // The word correspondence is side by side's alone. The structure is
       // measured here, the layer at rest, before the motion scales it.
       if on {
-        self.markEdition([])
+        self.markParse([])
         _ = self.currentStructure()
       }
       if on && !self.overlayOn {
         self.overlayTarget = ("", [], false, 0, .center)
         self.overlayZoomed = false
         self.overlayZoomStart = self.currentZoom()
-        self.overlayScrollStart = (self.markupPane?.scrollLeft ?? 0, self.markupPane?.scrollTop ?? 0)
+        self.overlayScrollStart = (self.parsePane?.scrollLeft ?? 0, self.parsePane?.scrollTop ?? 0)
         self.overlayZoomBegan = window.performance.now()
         self.overlayLeaving = false
         self.beforeOverlay = self.storedZoom()
@@ -2662,7 +2669,7 @@
           // The edition leaves from where the reader had it, in its pane,
           // and comes back there; the image stays as its pane shows it.
           self.overlayFrom = self.layerPlace()
-          if let from = self.overlayFrom, let paneBox = self.markupPane?.getBoundingClientRect() {
+          if let from = self.overlayFrom, let paneBox = self.parsePane?.getBoundingClientRect() {
             self.editionBefore = (from.zoom, from.x - paneBox.x, from.y - paneBox.y)
           }
           self.setOverlayRegistered(true)
@@ -2727,7 +2734,7 @@
             self.setZoom(before.zoom, atFit: before.atFit)
           }
           self.applyZoom(about: nil)
-          if registered, let pane = self.markupPane {
+          if registered, let pane = self.parsePane {
             pane.scrollLeft = self.overlayScrollStart.x
             pane.scrollTop = self.overlayScrollStart.y
             self.matchedScroll = (pane.scrollLeft, pane.scrollTop)
@@ -2764,7 +2771,7 @@
     /// (`registrationShift`), which moves the edition, never the image.
     /// Nil where the image has no place yet or the page no text block.
     private func editionOnFrame(_ layer: DOM.Element) -> (zoom: Double, x: Double, y: Double)? {
-      guard let frame = shownCanvas?.placement, let zone = overlayZone(),
+      guard let frame = shownFrame?.placement, let zone = overlayZone(),
         let measured = textBlock(in: layer, drawnAt: currentZoom()), measured.count == 4,
         measured[2] > measured[0], measured[3] > measured[1]
       else { return nil }
@@ -2847,10 +2854,10 @@
 
     /// The shown canvas's image size in its pixels, nil until known.
     private var shownFrameSize: (width: Double, height: Double)? {
-      guard canvasIndex < frameWidths.count, canvasIndex < frameHeights.count, frameWidths[canvasIndex] > 0,
-        frameHeights[canvasIndex] > 0
+      guard frameIndex < frameWidths.count, frameIndex < frameHeights.count, frameWidths[frameIndex] > 0,
+        frameHeights[frameIndex] > 0
       else { return nil }
-      return (Double(frameWidths[canvasIndex]), Double(frameHeights[canvasIndex]))
+      return (Double(frameWidths[frameIndex]), Double(frameHeights[frameIndex]))
     }
 
     /// The space a zone's corners are in, over the whole image.
@@ -3299,7 +3306,7 @@
     /// lays the edition's on (`editionOnFrame`): from its first corner,
     /// its sides' own lengths, upright. Nil before the image has a place.
     private func frameZoneQuads() -> (photographed: [Double], leveled: [Double])? {
-      guard let frame = shownCanvas?.placement, let zone = overlayZone() else { return nil }
+      guard let frame = shownFrame?.placement, let zone = overlayZone() else { return nil }
       var photographed: [Double] = []
       for index in 0..<8 {
         let pixel = zone[index] / Self.zoneExtent * (index % 2 == 0 ? frame.width : frame.height)
@@ -3323,7 +3330,7 @@
     /// 2026-10-28: the image is the overlay's ground, the edition laid on
     /// it follows), by the same factor about the same point.
     private func zoomOverlay(to value: Double, about anchor: (x: Double, y: Double)) {
-      guard let canvas = shownCanvas, let paneBox = markupPane?.getBoundingClientRect(), currentZoom() > 0 else { return }
+      guard let canvas = shownFrame, let paneBox = parsePane?.getBoundingClientRect(), currentZoom() > 0 else { return }
       canvas.zoomInOverlay(by: value / currentZoom(), clientX: paneBox.x + anchor.x, clientY: paneBox.y + anchor.y)
       overlayZoomed = !(canvas.isAtFit)
       applyZoom(about: nil)
@@ -3332,7 +3339,7 @@
     /// The overlay moved by `dx`, `dy` (the pane's pixels): the image's
     /// pan, the edition following.
     private func panOverlay(by dx: Double, _ dy: Double) {
-      shownCanvas?.panInOverlay(by: dx, dy)
+      shownFrame?.panInOverlay(by: dx, dy)
       applyZoom(about: nil)
     }
 
@@ -3348,8 +3355,8 @@
     /// The shown layer's zoom: as set, else as the session left it, else
     /// its actual size; and whether it is at its fit.
     private func storedZoom() -> (zoom: Double?, atFit: Bool) {
-      let zoom = rawVisible ? markupZoom : renderingZoom
-      let atFit = rawVisible ? markupAtFit : renderingAtFit
+      let zoom = rawVisible ? parseZoom : renderingZoom
+      let atFit = rawVisible ? parseAtFit : renderingAtFit
       if let atFit { return (zoom, atFit) }
       let kept = sessionStorage.getItem(Self.zoomKey + zoomKind) ?? ""
       if stringEquals(kept, "fit") { return (nil, true) }
@@ -3359,7 +3366,7 @@
     /// Whether no zoom was set for the shown layer, by the reader or the
     /// session (`storedZoom` then its actual size).
     private func zoomUnset() -> Bool {
-      if case .some = rawVisible ? markupAtFit : renderingAtFit { return false }
+      if case .some = rawVisible ? parseAtFit : renderingAtFit { return false }
       return (sessionStorage.getItem(Self.zoomKey + zoomKind) ?? "").isEmpty
     }
 
@@ -3370,8 +3377,8 @@
 
     private func setZoom(_ value: Double?, atFit: Bool) {
       if rawVisible {
-        markupZoom = value
-        markupAtFit = atFit
+        parseZoom = value
+        parseAtFit = atFit
       } else {
         renderingZoom = value
         renderingAtFit = atFit
@@ -3411,7 +3418,7 @@
         self.overlayTarget = ("", [], false, 0, .center)
         if self.storedZoom().atFit {
           self.scheduleZoom()
-        } else if self.syncs, let region = self.shownCanvas?.region {
+        } else if self.syncs, let region = self.shownFrame?.region {
           self.matchText(to: region)
         }
       }
@@ -3419,11 +3426,11 @@
     }
 
     private func setupZoom() {
-      guard let pane = markupPane else { return }
+      guard let pane = parsePane else { return }
       // The fit follows the pane's size and the page's content: a page
       // fetched in, a page turned, the pane resized.
       pane.observeResize { [self] _, _ in
-        if let box = self.markupPane?.getBoundingClientRect() {
+        if let box = self.parsePane?.getBoundingClientRect() {
           if abs(box.width - self.lastPaneSize.width) < 0.5 && abs(box.height - self.lastPaneSize.height) < 0.5 {
             return
           }
@@ -3445,7 +3452,7 @@
       _ = pane.addEventListener(
         "mousemove",
         { [self] e in
-          guard self.panStart == nil, !self.reflowOn, !self.rawVisible, let pane = self.markupPane else { return }
+          guard self.panStart == nil, !self.reflowOn, !self.rawVisible, let pane = self.parsePane else { return }
           let over = self.isOnText(x: e.clientX, y: e.clientY) ? "true" : "false"
           if !stringEquals(pane.getAttribute(data("over-text")) ?? "", over) { pane.setAttribute(data("over-text"), over) }
         }, capture: false, passive: true)
@@ -3489,7 +3496,7 @@
         { [self] e in
           guard !self.rawVisible else { return }
           e.preventDefault()
-          guard let pane = self.markupPane, let box = pane.getBoundingClientRect() else { return }
+          guard let pane = self.parsePane, let box = pane.getBoundingClientRect() else { return }
           if self.overlayRests {
             self.zoomOverlay(to: self.gestureStartZoom * e.webKitGestureScale, about: (e.clientX - box.x, e.clientY - box.y))
           }
@@ -3513,7 +3520,7 @@
       // `typedLayerShown`): it opens at its one size, the plain wheel
       // scrolling it, and a pinch zooms it as any text pane's.
       if (reflowOn || typedLayerShown) && !event.ctrlKey && !event.metaKey { return }
-      guard let pane = markupPane, let box = pane.getBoundingClientRect() else { return }
+      guard let pane = parsePane, let box = pane.getBoundingClientRect() else { return }
       event.preventDefault()
       if overlayRests {
         zoomOverlay(
@@ -3532,7 +3539,7 @@
       // its structure as one; in its motion no finger moves it.
       if overlayLocked {
         event.preventDefault()
-        guard overlayRests, let pane = markupPane, let box = pane.getBoundingClientRect() else { return }
+        guard overlayRests, let pane = parsePane, let box = pane.getBoundingClientRect() else { return }
         if event.touchCount == 1 {
           let x = event.touchClientX(0), y = event.touchClientY(0)
           if let last = touchStart { panOverlay(by: x - last.x, y - last.y) }
@@ -3551,7 +3558,7 @@
         }
         return
       }
-      guard !rawVisible, event.touchCount == 2, let pane = markupPane, let box = pane.getBoundingClientRect() else { return }
+      guard !rawVisible, event.touchCount == 2, let pane = parsePane, let box = pane.getBoundingClientRect() else { return }
       let x0 = event.touchClientX(0), y0 = event.touchClientY(0)
       let x1 = event.touchClientX(1), y1 = event.touchClientY(1)
       let distance = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).squareRoot()
@@ -3599,7 +3606,7 @@
     private func beginPan(_ event: Event) {
       if overlayLocked {
         guard overlayRests, event.button == 0, event.clickCount <= 1, !event.shiftKey,
-          !isOnText(x: event.clientX, y: event.clientY), let pane = markupPane
+          !isOnText(x: event.clientX, y: event.clientY), let pane = parsePane
         else { return }
         // The overlay at rest: a drag pans the text and its structure as one.
         event.preventDefault()
@@ -3611,7 +3618,7 @@
           guard let start = self.panStart else { return }
           if e.clientX != start.x || e.clientY != start.y {
             self.panMoved = true
-            self.markupPane?.setAttribute(data("dragging"), "true")
+            self.parsePane?.setAttribute(data("dragging"), "true")
           }
           self.panOverlay(by: e.clientX - start.x, e.clientY - start.y)
           self.panStart = (e.clientX, e.clientY, 0, 0)
@@ -3623,7 +3630,7 @@
         return
       }
       // Reflowed, a press selects text as in any text pane: nothing pans.
-      guard !reflowOn, !rawVisible, let pane = markupPane, event.button == 0, event.clickCount <= 1, !event.shiftKey,
+      guard !reflowOn, !rawVisible, let pane = parsePane, event.button == 0, event.clickCount <= 1, !event.shiftKey,
         !isOnText(x: event.clientX, y: event.clientY)
       else { return }
       // Code being edited takes its own presses: its caret, its selection.
@@ -3640,7 +3647,7 @@
       panStart = (event.clientX, event.clientY, pane.scrollLeft, pane.scrollTop)
       endPan()
       panMoveListener = window.addEventListener(.mousemove) { [self] e in
-        guard let start = self.panStart, let pane = self.markupPane else { return }
+        guard let start = self.panStart, let pane = self.parsePane else { return }
         if e.clientX != start.x || e.clientY != start.y {
           self.panMoved = true
           pane.setAttribute(data("dragging"), "true")
@@ -3660,7 +3667,7 @@
       if panUpListener >= 0 { window.removeEventListener(.mouseup, panUpListener) }
       panMoveListener = -1
       panUpListener = -1
-      markupPane?.removeAttribute(data("dragging"))
+      parsePane?.removeAttribute(data("dragging"))
     }
 
     /// The keys of the focused pane: the arrows pan by a wheel's travel
@@ -3669,7 +3676,7 @@
     private func zoomKey(_ event: Event) {
       // The pane's own keys, when it has the focus: a word's arrows move
       // between words, a field's its caret.
-      guard !rawVisible, let pane = markupPane, let target = event.target, target.id == pane.id,
+      guard !rawVisible, let pane = parsePane, let target = event.target, target.id == pane.id,
         let box = pane.getBoundingClientRect()
       else { return }
       let key = event.key
@@ -3684,7 +3691,7 @@
         } else if stringEquals(key, "0") {
           // The image back to its fit, the edition on it; the fit kept for
           // the pages turned to next (user, 2026-10-30).
-          shownCanvas?.fitInOverlay()
+          shownFrame?.fitInOverlay()
           overlayZoomed = false
           applyZoom(about: nil)
         } else if stringEquals(key, "ArrowLeft") {
@@ -3764,8 +3771,8 @@
     /// own (`ViewerZoom.Region.maxScale`), synced or not, so the two sizes
     /// match and stay matched; with no image, to `maxOverFit` times its fit.
     private var matchedMaxScale: Double? {
-      guard canvasShown && !rawVisible && !reflowOn else { return nil }
-      return shownCanvas?.region.map(textTerms)?.maxScale
+      guard frameShown && !rawVisible && !reflowOn else { return nil }
+      return shownFrame?.region.map(textTerms)?.maxScale
     }
 
     /// The page's main text block on both sides, the two panes' sync's
@@ -3782,7 +3789,7 @@
       // attribute states read a page turned to, not yet scaled, at the
       // page before's zoom (Hamlet Q1's cover from p. 3, a zoom set by
       // hand, opened 5.7 times its fit; user 2026-10-31).
-      guard let sizing = shownCanvas?.sizing, let zone = overlayZone(), let layer = shownLayer(),
+      guard let sizing = shownFrame?.sizing, let zone = overlayZone(), let layer = shownLayer(),
         layer.offsetWidth > 0, layer.offsetHeight > 0
       else { return nil }
       guard let ink = textBlock(in: layer, drawnAt: currentZoom()), ink.count == 4, ink[2] > ink[0], ink[3] > ink[1],
@@ -3808,7 +3815,7 @@
     /// as the image's: the same point of the text block, and the same
     /// share of its width in view (`syncBlocks`).
     private func frameTerms(_ text: ViewerZoom.Region) -> ViewerZoom.Region {
-      guard let blocks = syncBlocks(), let sizing = shownCanvas?.sizing, let pane = markupPane, lastFit > 0,
+      guard let blocks = syncBlocks(), let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
         pane.clientWidth > 0
       else { return text }
       let (frame, block, layer) = blocks
@@ -3832,7 +3839,7 @@
 
     /// A region of the image as the text's (`frameTerms` the other way).
     private func textTerms(_ frame: ViewerZoom.Region) -> ViewerZoom.Region {
-      guard let blocks = syncBlocks(), let sizing = shownCanvas?.sizing, let pane = markupPane, lastFit > 0,
+      guard let blocks = syncBlocks(), let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
         pane.clientWidth > 0, frame.scale > 0
       else { return frame }
       let (scan, block, layer) = blocks
@@ -3871,17 +3878,17 @@
     /// text that follows whichever canvas is on screen, or a quote as typed,
     /// traces none and is never matched to the image (user, 2026-11-05: a
     /// typed quote opened scrolled to the image's middle, mid-word).
-    private var tracesCanvas: Bool { !markupFollowsCanvas && !typedMarkup }
+    private var tracesFrame: Bool { !parseFollowsFrame && !typedParse }
 
     /// Whether the two are matched now.
     private var syncs: Bool {
-      tracesCanvas && !overlayOn && !overlayLeaving && syncOn && !reflowOn && !rawVisible && canvasShown
-        && shownCanvas != nil
+      tracesFrame && !overlayOn && !overlayLeaving && syncOn && !reflowOn && !rawVisible && frameShown
+        && shownFrame != nil
     }
 
     /// What the text shows now, nil until it has a size.
     private func textRegion() -> ViewerZoom.Region? {
-      guard let pane = markupPane, let layer = shownLayer(), let box = layer.getBoundingClientRect(),
+      guard let pane = parsePane, let layer = shownLayer(), let box = layer.getBoundingClientRect(),
         let paneBox = pane.getBoundingClientRect(), box.width > 0, box.height > 0
       else { return nil }
       let zoom = parseDouble(layer.getAttribute(data("zoom")) ?? "") ?? ViewerZoom.actualSize
@@ -3948,7 +3955,7 @@
         self.pendingFrameMatch = false
         if let region {
           self.applyMatchText(region)
-        } else if frame, self.syncs, let canvas = self.shownCanvas, let region = self.textRegion() {
+        } else if frame, self.syncs, let canvas = self.shownFrame, let region = self.textRegion() {
           canvas.show(region: self.frameTerms(region))
         }
       }
@@ -3959,7 +3966,7 @@
     /// adds up.
     private func applyMatchText(_ region: ViewerZoom.Region) {
       guard syncs else { return }
-      guard let pane = markupPane, let layer = shownLayer() else {
+      guard let pane = parsePane, let layer = shownLayer() else {
         if region.scale <= Self.wholeScale { setZoom(nil, atFit: true) }
         return
       }
@@ -3992,7 +3999,7 @@
 
     /// The pane scrolled: by the reader, matched; to match, let be.
     private func scrolled() {
-      guard let pane = markupPane else { return }
+      guard let pane = parsePane else { return }
       // Where it was put to match, within a pixel's rounding: no echo.
       if let matched = matchedScroll, abs(pane.scrollLeft - matched.x) <= 1, abs(pane.scrollTop - matched.y) <= 1 {
         return
@@ -4227,9 +4234,9 @@
         parent.insertBefore(scaleBox, layer)
         scaleBox.appendChild(layer)
       }
-      let ratio = canvasIndex < frameWidths.count && canvasIndex < frameHeights.count
-        && frameWidths[canvasIndex] > 0 && frameHeights[canvasIndex] > 0
-        ? Double(frameWidths[canvasIndex]) / Double(frameHeights[canvasIndex]) : 0.75
+      let ratio = frameIndex < frameWidths.count && frameIndex < frameHeights.count
+        && frameWidths[frameIndex] > 0 && frameHeights[frameIndex] > 0
+        ? Double(frameWidths[frameIndex]) / Double(frameHeights[frameIndex]) : 0.75
       layer.style.setProperty("zoom", "1")
       layer.style.setProperty("position", "absolute")
       layer.style.setProperty("inset", "0 auto auto 0")
@@ -4364,7 +4371,7 @@
     }
 
     private func applyZoomLayout(about anchor: (x: Double, y: Double)?, matching: Bool = false) {
-      guard let pane = markupPane, let layer = shownLayer() else { return }
+      guard let pane = parsePane, let layer = shownLayer() else { return }
       if codeLayerShown {
         // Source code has one readable size on every page, independent of
         // scan proportions, rendered fit, and old session zoom settings.
@@ -4466,9 +4473,9 @@
       } else if codeView == nil && !reflowOn {
         // Center a stable page box, not the width of its shortest text.
         // Canvas proportions describe the page only; no text coordinates.
-        let ratio = canvasIndex < frameWidths.count && canvasIndex < frameHeights.count
-          && frameWidths[canvasIndex] > 0 && frameHeights[canvasIndex] > 0
-          ? Double(frameWidths[canvasIndex]) / Double(frameHeights[canvasIndex]) : 0.75
+        let ratio = frameIndex < frameWidths.count && frameIndex < frameHeights.count
+          && frameWidths[frameIndex] > 0 && frameHeights[frameIndex] > 0
+          ? Double(frameWidths[frameIndex]) / Double(frameHeights[frameIndex]) : 0.75
         let pageWidth = 640.0
         layer.style.setProperty("min-width", doubleToString(pageWidth) + "px")
         layer.style.setProperty("min-height", doubleToString(pageWidth / ratio) + "px")
@@ -4713,14 +4720,14 @@
             // address until an answer settles it.
             root.dispatchEvent(CustomEvent(type: "artifact-manifest-pending", detail: manifest.error ?? ""))
             root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "0"))
-            pageMarkup()
+            pageParse()
           }
           retryManifest(url: url)
           return
         case .none:
-          dropCanvasSwitch()
+          dropFrameSwitch()
         case .confirmed:
-          confirmCanvasSwitch()
+          confirmFrameSwitch()
         }
         // Read again after the markup paged meanwhile: by the manifest now,
         // on the page on screen.
@@ -4733,11 +4740,11 @@
             root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "0"))
             return
           }
-          if canvasIndex < serviceIDs.count { startService = serviceIDs[canvasIndex] }
+          if frameIndex < serviceIDs.count { startService = serviceIDs[frameIndex] }
           serviceIDs = []
           frameWidths = []
           frameHeights = []
-          canvasLabels = []
+          frameLabels = []
           plainImages = []
           liveImages = []
           blankPages = []
@@ -4749,14 +4756,14 @@
           blankPages.append(page.blank)
           frameWidths.append(page.width)
           frameHeights.append(page.height)
-          canvasLabels.append(page.label)
+          frameLabels.append(page.label)
         }
         if manifest.pages.isEmpty, let reason = manifest.error {
           root.dispatchEvent(CustomEvent(type: "artifact-manifest-error", detail: reason))
         }
         root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "\(serviceIDs.count)"))
         if serviceIDs.isEmpty {
-          pageMarkup()
+          pageParse()
         } else {
           open()
         }
@@ -4781,13 +4788,13 @@
 
     /// No manifest: the pages are the markup's own, in its order. A
     /// windowed markup counts them all and knows the image of those drawn.
-    private func pageMarkup() {
+    private func pageParse() {
       manifestFailed = true
       if windowed {
         let count = parseInt(root.dataset["page-count"] ?? "") ?? 0
         var services: [String] = []
         for _ in 0..<max(count, 0) { services.append("") }
-        for pane in markupPanes {
+        for pane in parsePanes {
           let index = parseInt(pane.dataset["page-index"] ?? "") ?? -1
           if index >= 0, index < services.count { services[index] = pane.dataset["service-id"] ?? "" }
         }
@@ -4795,16 +4802,16 @@
           serviceIDs.append(service)
           frameWidths.append(0)
           frameHeights.append(0)
-          canvasLabels.append("")
+          frameLabels.append("")
         }
         open()
         return
       }
-      for pane in markupPanes {
+      for pane in parsePanes {
         serviceIDs.append(pane.dataset["service-id"] ?? "")
         frameWidths.append(0)
         frameHeights.append(0)
-        canvasLabels.append("")
+        frameLabels.append("")
       }
       open()
     }
@@ -4812,27 +4819,27 @@
     /// The page asked for, else the one this reader was last on.
     private func open() {
       guard !serviceIDs.isEmpty else { return }
-      let asked = canvasIndex(ofService: startService) ?? startCanvas ?? savedCanvasIndex()
-      loadCanvas(max(0, min(asked, serviceIDs.count - 1)))
+      let asked = frameIndex(ofService: startService) ?? startFrame ?? savedFrameIndex()
+      loadFrame(max(0, min(asked, serviceIDs.count - 1)))
     }
 
-    private func loadCanvas(_ idx: Int) {
+    private func loadFrame(_ idx: Int) {
       guard idx >= 0, idx < serviceIDs.count else { return }
       // Another page's code names other regions.
       caretRegion = nil
       hoverRegion = nil
-      shownCanvas?.clearRegion()
-      canvasIndex = idx
-      saveCanvasIndex()
+      shownFrame?.clearRegion()
+      frameIndex = idx
+      saveFrameIndex()
       updateUI()
-      showCanvas(idx)
+      showFrame(idx)
     }
 
     /// The canvas of the page on screen, read; the one before it put away;
     /// the four either side fetched ahead. The rest fetch nothing until they
     /// are paged to.
-    private func showCanvas(_ idx: Int) {
-      guard canvasShown, object != nil, frameWidths[idx] > 0, frameHeights[idx] > 0 else { return }
+    private func showFrame(_ idx: Int) {
+      guard frameShown, object != nil, frameWidths[idx] > 0, frameHeights[idx] > 0 else { return }
       // A page shown with no image (`ArtifactManifest.Page.blank`, or every
       // copy failed to load; user, 2026-10-17): no canvas active and none
       // read, the image pane put away and the text alone, as with the images
@@ -4842,18 +4849,18 @@
         for element in object?.querySelectorAll("[data-service-id]") ?? [] {
           element.setAttribute(data("active"), "false")
         }
-        shownCanvas?.hide()
-        shownCanvas = nil
+        shownFrame?.hide()
+        shownFrame = nil
         return
       }
       let service = serviceIDs[idx]
-      let canvas = canvasReader(ofService: service)
+      let canvas = frameView(ofService: service)
       for element in object?.querySelectorAll("[data-service-id]") ?? [] {
         let active = stringEquals(element.dataset["service-id"] ?? "", service)
         element.setAttribute(data("active"), active ? "true" : "false")
       }
-      if let shown = shownCanvas, shown !== canvas { shown.hide() }
-      shownCanvas = canvas
+      if let shown = shownFrame, shown !== canvas { shown.hide() }
+      shownFrame = canvas
       canvas.show(
         width: frameWidths[idx], height: frameHeights[idx], images: idx < plainImages.count ? plainImages[idx] : [],
         live: idx >= liveImages.count || liveImages[idx])
@@ -4867,7 +4874,7 @@
       // never queue before it; in one batch, since a batch stops the last
       // one's loads (a call each kept only the last neighbor's).
       canvas.whenSettled { [self] in
-        guard let shown = shownCanvas, shown === canvas else { return }
+        guard let shown = shownFrame, shown === canvas else { return }
         var urls: [String] = []
         for distance in 1...4 {
           for neighbor in [idx + distance, idx - distance]
@@ -4903,18 +4910,18 @@
     /// `artifact-canvas-no-image` (its service), so a host's words about
     /// what the reader shows say none (gnorium-web's source-change notice).
     private func showNoImage(ofService service: String) {
-      guard let idx = canvasIndex(ofService: service), idx < blankPages.count else { return }
+      guard let idx = frameIndex(ofService: service), idx < blankPages.count else { return }
       blankPages[idx] = true
       root.dispatchEvent(CustomEvent(type: "artifact-canvas-no-image", detail: service))
-      guard idx == canvasIndex else { return }
-      showCanvas(idx)
-      reflectPageMarkup()
+      guard idx == frameIndex else { return }
+      showFrame(idx)
+      reflectPageParse()
     }
 
     /// The reader of a canvas, made the first time it is shown: over the
     /// slot's canvas for that image service, else one drawn for it.
-    private func canvasReader(ofService service: String) -> FrameView {
-      for canvas in canvases where stringEquals(canvas.serviceID, service) {
+    private func frameView(ofService service: String) -> FrameView {
+      for canvas in frameViews where stringEquals(canvas.serviceID, service) {
         return canvas
       }
       var element: DOM.Element?
@@ -4942,7 +4949,7 @@
       canvas.onNoImage = { [self] in self.showNoImage(ofService: service) }
       canvas.setCropping(mayCrop(service))
       canvas.onRegion = { [self] region in self.matchText(to: region) }
-      canvases.append(canvas)
+      frameViews.append(canvas)
       return canvas
     }
 
@@ -4952,7 +4959,7 @@
     }
 
     private func updateUI() {
-      let page = canvasIndex + 1
+      let page = frameIndex + 1
       let total = serviceIDs.count
       if let input = pageInput as? HTML.HTMLInputElement {
         input.value = "\(page)"
@@ -4964,13 +4971,13 @@
       var n = total
       while n >= 10 { n /= 10; digits += 1 }
       pageInput?.setAttribute("size", intToString(digits))
-      canvasLabelEl?.textContent = label(of: canvasIndex)
-      showMarkup(for: canvasIndex)
+      frameLabelEl?.textContent = label(of: frameIndex)
+      showParse(for: frameIndex)
       // The property AND the class. The pager greys itself with
       // `pagination-disabled`, so setting only the property left a working
       // button that looked dead—which is worse than a dead one.
-      setPageTurn(prevBtn, disabled: canvasIndex <= 0)
-      setPageTurn(nextBtn, disabled: canvasIndex >= total - 1)
+      setPageTurn(prevBtn, disabled: frameIndex <= 0)
+      setPageTurn(nextBtn, disabled: frameIndex >= total - 1)
     }
 
     /// What the header names a page (user, 2026-11-02), one kind for every
@@ -4982,8 +4989,8 @@
     private func label(of index: Int) -> String {
       guard index < serviceIDs.count else { return "" }
       let count = serviceIDs.count
-      if canvasLabels.count >= count, canvasLabels.prefix(count).allSatisfy({ !stringIsEmpty(stringTrim($0)) }) {
-        return stringTrim(canvasLabels[index])
+      if frameLabels.count >= count, frameLabels.prefix(count).allSatisfy({ !stringIsEmpty(stringTrim($0)) }) {
+        return stringTrim(frameLabels[index])
       }
       if let printed = printedLabels(count: count) { return printed[index] }
       // Text alone has no images, so no ordinals (user, 2026-11-02): its
@@ -5002,10 +5009,10 @@
       for _ in 0..<count { labels.append("") }
       let host = stringTrim(root.dataset["printed-page"] ?? "")
       if count == 1, !stringIsEmpty(host) { return [host] }
-      for (position, pane) in markupPanes.enumerated() {
+      for (position, pane) in parsePanes.enumerated() {
         let service = pane.dataset["service-id"] ?? ""
         var place = windowed ? (parseInt(pane.dataset["page-index"] ?? "") ?? -1) : position
-        if !stringIsEmpty(service), let found = canvasIndex(ofService: service) { place = found }
+        if !stringIsEmpty(service), let found = frameIndex(ofService: service) { place = found }
         guard place >= 0, place < count else { continue }
         labels[place] = stringTrim(pane.dataset["label"] ?? "")
       }
@@ -5046,18 +5053,18 @@
       }
       // Invalid (empty, 0, non-numeric): snap input back to the current page (1-based)
       if !hasDigit || page < 1 {
-        (input as? HTML.HTMLInputElement)?.value = "\(canvasIndex + 1)"
+        (input as? HTML.HTMLInputElement)?.value = "\(frameIndex + 1)"
         return
       }
       // Clamp to [1, total]
       if page > total { page = total }
       let idx = page - 1
-      if idx == canvasIndex {
+      if idx == frameIndex {
         // Already on this page—still normalize display (e.g. leading zeros, overshoot clamp)
         (input as? HTML.HTMLInputElement)?.value = "\(page)"
         return
       }
-      loadCanvas(idx)
+      loadFrame(idx)
     }
 
     private func setupControls() {
@@ -5071,7 +5078,7 @@
         // replaces the window-filling mode.
         if document.isFullscreen && (fillsWindow || leavesWindow) { clearFillsWindow() }
         labelFullscreenButton(entered: document.isFullscreen)
-        self.shownCanvas?.refit()
+        self.shownFrame?.refit()
       }
 
       // The reader's move into or out of the window ends with its
@@ -5196,7 +5203,7 @@
         guard let first = root.getBoundingClientRect(), let parent = root.parentElement else {
           raiseToTopLayer()
           root.setAttribute(data("fills-window"), "true")
-          shownCanvas?.refit()
+          shownFrame?.refit()
           return
         }
         let placeholder = document.createElement("div")
@@ -5212,7 +5219,7 @@
         _ = root.getBoundingClientRect()
         root.setAttribute(data("fills-window"), "true")
         guard !still, let last = root.getBoundingClientRect(), last.width > 0, last.height > 0 else {
-          shownCanvas?.refit()
+          shownFrame?.refit()
           return
         }
         // The inverse first, laid out, so that the release transitions from it.
@@ -5263,7 +5270,7 @@
       if leavesWindow {
         clearFillsWindow()
       } else {
-        shownCanvas?.refit()
+        shownFrame?.refit()
       }
     }
 
@@ -5296,7 +5303,7 @@
       if let placeholder = fillsWindowPlaceholder { placeholder.parentElement?.removeChild(placeholder) }
       fillsWindowPlaceholder = nil
       lowerFromTopLayer()
-      shownCanvas?.refit()
+      shownFrame?.refit()
     }
 
     private func labelFullscreenButton(entered: Bool) {
@@ -5304,14 +5311,14 @@
     }
 
     /// Where an image service sits among the pages, if it is there at all.
-    private func canvasIndex(ofService service: String) -> Int? {
+    private func frameIndex(ofService service: String) -> Int? {
       guard !stringIsEmpty(service) else { return nil }
       for (index, id) in serviceIDs.enumerated() where stringEquals(id, service) {
         return index
       }
       // A manifest that names it not (unread, or failed): the pane that
       // reads it, at its own place.
-      for (position, pane) in markupPanes.enumerated() where stringEquals(pane.dataset["service-id"] ?? "", service) {
+      for (position, pane) in parsePanes.enumerated() where stringEquals(pane.dataset["service-id"] ?? "", service) {
         return windowed ? (parseInt(pane.dataset["page-index"] ?? "") ?? position) : position
       }
       return nil
@@ -5324,12 +5331,12 @@
     /// and the markup is the transcriber's. Matching on the service id means a
     /// markup that skips a canvas still lands on the right one; a pane that
     /// names nothing the manifest has simply never shows.
-    private func showMarkup(for index: Int) {
+    private func showParse(for index: Int) {
       let service = index < serviceIDs.count ? serviceIDs[index] : ""
       // The page turned whether or not markup reads it: a host that
       // follows the pager (a roster of the canvases, a prompt preview)
       // hears of it either way.
-      guard !markupPanes.isEmpty else {
+      guard !parsePanes.isEmpty else {
         root.dispatchEvent(CustomEvent(type: "artifact-canvas-change", detail: service))
         return
       }
@@ -5340,10 +5347,10 @@
       // text is its own frames' alone), as the server paints it
       // (`data-markup-shown`). The service its page was drawn with is kept
       // (`data-drawn-service-id`): what its host's slots name it by.
-      if markupFollowsCanvas {
-        let frames = markupFrames
+      if parseFollowsFrame {
+        let frames = parseFrames
         let shown = frames.isEmpty || frames.contains(index + 1)
-        for pane in markupPanes {
+        for pane in parsePanes {
           if case .none = pane.getAttribute(data("drawn-service-id")) {
             pane.setAttribute(data("drawn-service-id"), pane.getAttribute(data("service-id")) ?? "")
           }
@@ -5352,13 +5359,13 @@
         }
         root.setAttribute(data("markup-shown"), shown ? "true" : "false")
         root.dispatchEvent(CustomEvent(type: "artifact-canvas-change", detail: service))
-        reflectPageMarkup()
+        reflectPageParse()
         applyZoom(about: nil)
         scheduleZoom()
         return
       }
       var matched = false
-      for pane in markupPanes {
+      for pane in parsePanes {
         let id = pane.dataset["service-id"] ?? ""
         let isActive = !stringIsEmpty(service) && stringEquals(id, service)
         if isActive { matched = true }
@@ -5369,7 +5376,7 @@
       // place where the markup is windowed, which a pane not drawn yet
       // leaves with none active, for the host to fetch.
       if !matched {
-        for (position, pane) in markupPanes.enumerated() {
+        for (position, pane) in parsePanes.enumerated() {
           let place = windowed ? (parseInt(pane.dataset["page-index"] ?? "") ?? -1) : position
           pane.setAttribute(data("active"), place == index ? "true" : "false")
         }
@@ -5378,7 +5385,7 @@
       // coloring a page of markup, say, which is worth doing for the page on
       // screen and wasteful for the nine hundred behind it.
       root.dispatchEvent(CustomEvent(type: "artifact-canvas-change", detail: service))
-      reflectPageMarkup()
+      reflectPageParse()
       applyZoom(about: nil)
       scheduleZoom()
     }
@@ -5901,9 +5908,10 @@
       /// whose space the print closes share one.
       let words: [(parts: [DOM.Element], boxes: [[Double]])]
       /// Each encoded zone on the image (copy evidence, notes, figures): its
-      /// index in `TEIRenderer.elements(of:)` and its box on the scan (left,
+      /// index in `TEIRenderer.elements(of:)`, any spans it renders in the
+      /// parse layer (`[data-gloss-element]`), and its box on the scan (left,
       /// top, right, bottom in the 0–1000 space).
-      let elements: [(index: Int, box: [Double])]
+      let elements: [(index: Int, parts: [DOM.Element], box: [Double])]
     }
 
     private var wordLinks: WordLinks?
@@ -5937,18 +5945,20 @@
           words.append(([element], word.boxes))
         }
       }
-      var elements: [(index: Int, box: [Double])] = []
+      var elements: [(index: Int, parts: [DOM.Element], box: [Double])] = []
       for entry in stringSplit(page.getAttribute(data("element-zones")) ?? "", separator: ";") {
-        let parts = stringSplit(entry, separator: " ")
-        guard parts.count == 5,
-          let index = parseInt(parts[0]),
-          let x = parseDouble(parts[1]),
-          let y = parseDouble(parts[2]),
-          let w = parseDouble(parts[3]),
-          let h = parseDouble(parts[4]),
+        let headAndRest = stringSplit(entry, separator: ":")
+        guard headAndRest.count == 2, let index = parseInt(headAndRest[0]) else { continue }
+        let coords = stringSplit(headAndRest[1], separator: " ")
+        guard coords.count == 4,
+          let x = parseDouble(coords[0]),
+          let y = parseDouble(coords[1]),
+          let w = parseDouble(coords[2]),
+          let h = parseDouble(coords[3]),
           w > 0, h > 0
         else { continue }
-        elements.append((index, [x, y, x + w, y + h]))
+        let parts = layer.querySelectorAll("[data-gloss-element='" + intToString(index) + "']")
+        elements.append((index, parts, [x, y, x + w, y + h]))
       }
       let made = WordLinks(key: key, words: words, elements: elements)
       wordLinks = made
@@ -5961,7 +5971,7 @@
     /// Whether the word correspondence applies: the scan shown beside the
     /// rendered page, the overlay off.
     private var corresponds: Bool {
-      canvasShown && !overlayOn && !overlayLeaving && !rawVisible && shownCanvas != nil && !selectsSentences
+      frameShown && !overlayOn && !overlayLeaving && !rawVisible && shownFrame != nil && !selectsSentences
     }
 
     /// Whether a form's Source box selects a sentence in this reader (user,
@@ -5979,27 +5989,27 @@
     /// (`WordLinks`), never a reading. A word broken over lines is one: either
     /// part bands both its zones, and either zone marks both its parts.
     private func setupCorrespondence() {
-      guard let pane = markupPane else { return }
+      guard let pane = parsePane else { return }
       _ = pane.addEventListener(.mouseover) { [self] event in
         guard let target = event.target else { return }
-        self.pointEdition(at: target.closest(".tei-word"))
+        self.pointParse(at: target.closest(".tei-word, [data-gloss-element]"))
       }
-      _ = pane.addEventListener(.mouseleave) { [self] _ in self.pointEdition(at: nil) }
+      _ = pane.addEventListener(.mouseleave) { [self] _ in self.pointParse(at: nil) }
       guard let object else { return }
-      _ = object.addEventListener(.mousemove) { [self] event in self.pointScan(x: event.clientX, y: event.clientY) }
+      _ = object.addEventListener(.mousemove) { [self] event in self.pointFrame(x: event.clientX, y: event.clientY) }
       _ = object.addEventListener(.mousedown) { [self] event in
         self.scanPress = (event.clientX, event.clientY)
-        self.pointScan(x: event.clientX, y: event.clientY)
+        self.pointFrame(x: event.clientX, y: event.clientY)
       }
       // A click on a word's band opens the word's gloss (user, 2026-10-18),
       // on the image side, as a click on an encoded zone on the image opens
       // its gloss there (user, 2026-10-30); a click on the word in the text
       // opens it in the text pane.
-      _ = object.addEventListener(.click) { [self] event in self.openScanWord(x: event.clientX, y: event.clientY) }
+      _ = object.addEventListener(.click) { [self] event in self.openFrameWord(x: event.clientX, y: event.clientY) }
       _ = object.addEventListener(.mouseleave) { [self] _ in
-        self.markEdition([])
-        self.shownCanvas?.clearElement()
-        self.shownCanvas?.setClickable(false)
+        self.markParse([])
+        self.shownFrame?.clearElement()
+        self.shownFrame?.setClickable(false)
       }
     }
 
@@ -6008,17 +6018,19 @@
     private var scanPress: (x: Double, y: Double)?
 
     /// The smallest encoded element zone containing `point` (0–1000).
-    private func elementAt(_ point: (x: Double, y: Double), in links: WordLinks) -> (index: Int, box: [Double])? {
-      var best: (index: Int, box: [Double], area: Double)?
+    private func elementAt(
+      _ point: (x: Double, y: Double), in links: WordLinks
+    ) -> (index: Int, parts: [DOM.Element], box: [Double])? {
+      var best: (index: Int, parts: [DOM.Element], box: [Double], area: Double)?
       for element in links.elements {
         let box = element.box
         guard point.x >= box[0], point.x <= box[2], point.y >= box[1], point.y <= box[3] else { continue }
         let area = (box[2] - box[0]) * (box[3] - box[1])
         if best.map({ area < $0.area }) ?? true {
-          best = (element.index, box, area)
+          best = (element.index, element.parts, box, area)
         }
       }
-      return best.map { ($0.index, $0.box) }
+      return best.map { ($0.index, $0.parts, $0.box) }
     }
 
     /// The edition's word of the scan's word at a point of the window: the
@@ -6033,16 +6045,16 @@
     /// `artifact-frame-element` on the image pane with the image's service
     /// and the element's index. A press that moved panned the image:
     /// nothing opens.
-    private func openScanWord(x: Double, y: Double) {
+    private func openFrameWord(x: Double, y: Double) {
       guard let press = scanPress, press.x == x, press.y == y else { return }
       scanPress = nil
-      guard corresponds, let canvas = shownCanvas, let point = canvas.spacePoint(clientX: x, clientY: y),
+      guard corresponds, let canvas = shownFrame, let point = canvas.spacePoint(clientX: x, clientY: y),
         let links = currentWordLinks()
       else { return }
       if let word = links.words.first(where: { linked in
         linked.boxes.contains { point.x >= $0[0] && point.x <= $0[2] && point.y >= $0[1] && point.y <= $0[3] }
       }), let part = word.parts.first {
-        markEdition(word.parts)
+        markParse(word.parts)
         part.dispatchEvent(CustomEvent(type: "artifact-frame-word", detail: canvas.serviceID, bubbles: true))
         return
       }
@@ -6061,7 +6073,7 @@
     /// (`FrameView.showQuote`) for as long as its page is shown; none where
     /// Raw is shown or the tools linked none of its words.
     private func showQuote() {
-      guard let canvas = shownCanvas else { return }
+      guard let canvas = shownFrame else { return }
       var quote: [[Double]] = []
       // The lemma's runs (user, 2026-11-03): its words side by side, of one
       // form where a form names them (`data-quote-form`), each run its own
@@ -6132,32 +6144,45 @@
       return false
     }
 
-    /// The scan's zones of an edition word, banded, and its other parts
-    /// marked; none clears them.
-    private func pointEdition(at word: DOM.Element?) {
-      guard let canvas = shownCanvas else { return }
-      guard let word, corresponds, let links = currentWordLinks(),
-        let linked = links.words.first(where: { $0.parts.contains { $0.id == word.id } })
-      else {
+    /// The scan's zones of an edition word or rendered element, banded, and
+    /// its other parts marked; none clears them.
+    private func pointParse(at item: DOM.Element?) {
+      guard let canvas = shownFrame else { return }
+      guard let item, corresponds, let links = currentWordLinks() else {
         mark([])
         canvas.showWord([])
+        canvas.clearElement()
         return
       }
-      mark(linked.parts.filter { $0.id != word.id })
-      canvas.showWord(linked.boxes)
+      if let linked = links.words.first(where: { $0.parts.contains { $0.id == item.id } }) {
+        canvas.clearElement()
+        mark(linked.parts.filter { $0.id != item.id })
+        canvas.showWord(linked.boxes)
+        return
+      }
+      if let element = links.elements.first(where: { $0.parts.contains { $0.id == item.id } }) {
+        canvas.clearElement()
+        mark(element.parts.filter { $0.id != item.id })
+        canvas.showWord([element.box])
+        return
+      }
+      mark([])
+      canvas.showWord([])
+      canvas.clearElement()
     }
 
     /// The edition's words of the scan's word under a point of the window
     /// (each word whose zones hold it: words whose space the print closes
     /// share one), marked, and their zones banded; or an encoded zone on the
-    /// image outlined in neutral borderColorBase; none clears them.
-    private func pointScan(x: Double, y: Double) {
-      guard corresponds, let canvas = shownCanvas, let point = canvas.spacePoint(clientX: x, clientY: y),
+    /// image (banded with its rendered spans where it has any, else outlined
+    /// in neutral borderColorBase); none clears them.
+    private func pointFrame(x: Double, y: Double) {
+      guard corresponds, let canvas = shownFrame, let point = canvas.spacePoint(clientX: x, clientY: y),
         let links = currentWordLinks()
       else {
-        markEdition([])
-        shownCanvas?.clearElement()
-        shownCanvas?.setClickable(false)
+        markParse([])
+        shownFrame?.clearElement()
+        shownFrame?.setClickable(false)
         return
       }
       let found = links.words.filter { word in
@@ -6166,16 +6191,24 @@
       if !found.isEmpty {
         canvas.clearElement()
         canvas.setClickable(true)
-        markEdition(found.flatMap { $0.parts })
+        markParse(found.flatMap { $0.parts })
         canvas.showWord(found.flatMap { $0.boxes })
         return
       }
-      markEdition([])
       if let element = elementAt(point, in: links) {
-        let box = element.box
-        canvas.setClickable(true)
-        canvas.showElement(x: box[0], y: box[1], width: box[2] - box[0], height: box[3] - box[1])
+        if !element.parts.isEmpty {
+          canvas.clearElement()
+          canvas.setClickable(true)
+          markParse(element.parts)
+          canvas.showWord([element.box])
+        } else {
+          markParse([])
+          let box = element.box
+          canvas.setClickable(true)
+          canvas.showElement(x: box[0], y: box[1], width: box[2] - box[0], height: box[3] - box[1])
+        }
       } else {
+        markParse([])
         canvas.clearElement()
         canvas.setClickable(false)
       }
@@ -6296,13 +6329,13 @@
     /// Edition words marked as corresponding, the first brought into the
     /// pane's view the least it takes; none unmarks them (and the scan's
     /// bands).
-    private func markEdition(_ words: [DOM.Element]) {
+    private func markParse(_ words: [DOM.Element]) {
       mark(words)
       guard let word = words.first else {
-        shownCanvas?.showWord([])
+        shownFrame?.showWord([])
         return
       }
-      guard let pane = markupPane, let paneBox = pane.getBoundingClientRect(), let box = word.getBoundingClientRect()
+      guard let pane = parsePane, let paneBox = pane.getBoundingClientRect(), let box = word.getBoundingClientRect()
       else { return }
       let top = box.top - paneBox.top - pane.clientTop
       let left = box.left - paneBox.left - pane.clientLeft
@@ -6322,10 +6355,11 @@
     }
 
     private func navigate(_ delta: Int) {
-      let next = canvasIndex + delta
+      let next = frameIndex + delta
       guard next >= 0, next < serviceIDs.count else { return }
-      loadCanvas(next)
+      loadFrame(next)
     }
 
+    }
   }
 #endif
