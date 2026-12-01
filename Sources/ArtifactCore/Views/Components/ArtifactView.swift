@@ -5962,25 +5962,33 @@
           points.append(point.x)
           points.append(point.y)
         }
+        let middleX = (points[0] + points[2] + points[4] + points[6]) / 4
+        let middleY = (points[1] + points[3] + points[5] + points[7]) / 4
+        func side(_ ax: Double, _ ay: Double, _ bx: Double, _ by: Double) -> Double {
+          ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).squareRoot()
+        }
+        let wide = (side(points[0], points[1], points[2], points[3]) + side(points[6], points[7], points[4], points[5])) / 4
+        let tall = (side(points[0], points[1], points[6], points[7]) + side(points[2], points[3], points[4], points[5])) / 4
         let scan = StructureRow(
-          left: min(points[0], points[6]), top: min(points[1], points[3]), right: max(points[2], points[4]),
-          bottom: max(points[5], points[7]))
+          left: middleX - wide, top: middleY - tall, right: middleX + wide, bottom: middleY + tall)
+        let upright = [scan.left, scan.top, scan.right, scan.top, scan.right, scan.bottom, scan.left, scan.bottom]
         let edition = StructureRow(
           left: (drawn[0] - box.x) / scale, top: (drawn[1] - box.y) / scale, right: (drawn[2] - box.x) / scale,
           bottom: (drawn[3] - box.y) / scale)
         out.append(
-          (edition, points, StructurePairing.figureWithin(edition, scan, em: em, leading: leading) ? "within" : "off"))
+          (edition, upright, StructurePairing.figureWithin(edition, scan, em: em, leading: leading) ? "within" : "off"))
       }
       return out
     }
 
     /// Where a figure's picture draws its ink, in the window's pixels (left,
-    /// top, right, bottom): an inlined drawing's content box
+    /// top, right, bottom): an inlined or referenced drawing's content box
     /// (`getBBox`, in its viewBox's units) as its viewBox is fitted into its
-    /// box (the default `xMidYMid meet`: one scale, centered), so a drawing
-    /// whose viewBox holds more than its ink is judged where its ink
-    /// lands (gnorium-python `layout_preview._figure_ink`); an image's or a
-    /// crop's own box. Nil where it is not drawn.
+    /// box—stretched both ways where `preserveAspectRatio` is `none`, else
+    /// the default `xMidYMid meet` (one scale, centered)—so a drawing whose
+    /// viewBox holds more than its ink is judged where its ink lands
+    /// (gnorium-python `layout_preview._figure_ink`); an image's or a crop's
+    /// own box. Nil where it is not drawn.
     private func inkBox(of picture: DOM.Element) -> [Double]? {
       guard let rect = picture.getBoundingClientRect(), rect.width > 0, rect.height > 0 else { return nil }
       let whole = [rect.left, rect.top, rect.right, rect.bottom]
@@ -5988,6 +5996,13 @@
       guard let content = picture.getBBox(), content.width > 0, content.height > 0 else { return whole }
       let view = stringSplit(picture.getAttribute("viewBox") ?? "", separator: " ").compactMap { parseDouble($0) }
       guard view.count == 4, view[2] > 0, view[3] > 0 else { return whole }
+      if stringEquals(picture.getAttribute("preserveAspectRatio") ?? "", "none") {
+        let scaleX = rect.width / view[2]
+        let scaleY = rect.height / view[3]
+        let left = rect.left + (content.x - view[0]) * scaleX
+        let top = rect.top + (content.y - view[1]) * scaleY
+        return [left, top, left + content.width * scaleX, top + content.height * scaleY]
+      }
       let fit = min(rect.width / view[2], rect.height / view[3])
       let left = rect.left + (rect.width - view[2] * fit) / 2 + (content.x - view[0]) * fit
       let top = rect.top + (rect.height - view[3] * fit) / 2 + (content.y - view[1]) * fit
