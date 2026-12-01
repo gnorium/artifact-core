@@ -1081,6 +1081,13 @@
       // way in) has no inset either (user, 2026-11-05: "rm padding from
       // xml pane too"), as the frame and the text have none: its lines run
       // from the pane's edge, the first at its top.
+      // Inside `.artifact-markup` (which is itself the zoom/pan scrollport),
+      // a type-area page's outer box is its leaf's size while any unfitted
+      // line overhang remains visible rather than clipped mid-word by a
+      // nested inner horizontal scroll container (`Title page (p. 1)`, 2026-12-01).
+      selector("&:not([data-reflow='true']) .artifact-markup .tei-page-text[data-type-area='true']") {
+        overflowX(.visible)
+      }
       selector("& .artifact-markup .code-view", "& .artifact-document-header .code-view", "& .artifact-xml-handoff .code-view") {
         padding(0)
       }
@@ -5397,6 +5404,7 @@
     private struct ScanRow {
       var box: StructureRow
       var lines: [[Double]]
+      var words: [StructureRow] = []
     }
 
     /// The edition's structure and the scan's, laid in the shown layer's
@@ -5508,11 +5516,24 @@
       // after it): a note pairs with blocks, never with lines alone.
       var marginBlocks: [(box: StructureRow, lines: [ScanRow])] = []
       var scanBlocks: [[Double]] = []
-      for zone in zones where zone.kind < 2 {
+      var lastLineIsMain: Bool? = nil
+      for zone in zones {
         let points = laidPoints(zone.points)
         if zone.kind == 0 {
           scanBlocks.append(points)
           if !zone.main { marginBlocks.append((bounds(points), [])) }
+          lastLineIsMain = nil
+          continue
+        }
+        if zone.kind == 2 {
+          let word = bounds(points)
+          if lastLineIsMain == true, !mainLines.isEmpty {
+            mainLines[mainLines.count - 1].words.append(word)
+          } else if lastLineIsMain == false, !marginBlocks.isEmpty, !marginBlocks[marginBlocks.count - 1].lines.isEmpty {
+            let b = marginBlocks.count - 1
+            let l = marginBlocks[b].lines.count - 1
+            marginBlocks[b].lines[l].words.append(word)
+          }
           continue
         }
         var row = ScanRow(box: bounds(points), lines: [points])
@@ -5527,17 +5548,24 @@
         }
         if zone.main {
           mainLines.append(row)
+          lastLineIsMain = true
         } else if !marginBlocks.isEmpty {
           marginBlocks[marginBlocks.count - 1].lines.append(row)
+          lastLineIsMain = false
+        } else {
+          lastLineIsMain = nil
         }
       }
       // Lines side by side one row (`StructurePairing.rows`).
       func scanRows(_ lines: [ScanRow]) -> [ScanRow] {
         var rows: [ScanRow] = []
-        for line in lines.sorted(by: { $0.box.top < $1.box.top }) {
+        for var line in lines.sorted(by: { $0.box.top < $1.box.top }) {
+          line.words.sort(by: { $0.left < $1.left })
           if let last = rows.last, StructurePairing.beside(last.box, line.box) {
             rows[rows.count - 1].box = last.box.joined(line.box)
             rows[rows.count - 1].lines += line.lines
+            rows[rows.count - 1].words += line.words
+            rows[rows.count - 1].words.sort(by: { $0.left < $1.left })
           } else {
             rows.append(line)
           }
@@ -5728,6 +5756,80 @@
         }
         editionStates += editionState
         scanStates += scanState
+      }
+      // Dropped-initial continuation spacing parity (`structure_check.initial_spaces`):
+      // a dropped initial parted from its word by a space that the scan does
+      // not set beside the same initial block (Hamlet Q1 p. 3: `1. S Tand:`
+      // over `2. Tis I.`) marks the initial's row off.
+      let drops = (textBlockElement ?? layer).querySelectorAll(".tei-drop-initial")
+      if !drops.isEmpty, !editionMain.isEmpty, !scanMain.isEmpty {
+        var mainPaired = [Int](repeating: -1, count: editionMain.count)
+        for match in StructurePairing.pair(edition: editionMain, scan: scanMain.map { $0.box }, leading: leading) {
+          if case .pair(let e, let s, _) = match { mainPaired[e] = s }
+        }
+        var surfaceZones: [StructureRow] = []
+        for entry in stringSplit(page.getAttribute(data("zones")) ?? "", separator: ";") {
+          let parts = stringSplit(entry, separator: " ")
+          guard parts.count == 5, let zx = parseDouble(parts[1]), let zy = parseDouble(parts[2]),
+            let zw = parseDouble(parts[3]), let zh = parseDouble(parts[4]), zw > 0, zh > 0
+          else { continue }
+          surfaceZones.append(bounds(laidPoints([zx, zy, zx + zw, zy, zx + zw, zy + zh, zx, zy + zh])))
+        }
+        func covers(_ initial: StructureRow, _ line: StructureRow) -> Bool {
+          let h = line.bottom - line.top
+          guard h > 0 else { return false }
+          return (min(initial.bottom, line.bottom) - max(initial.top, line.top)) / h >= 0.5
+        }
+        let faceSpace = 0.26 * rem
+        for drop in drops {
+          guard let lineEl = drop.closest(".tei-line") else { continue }
+          let walker = document.createTreeWalker(lineEl, DOM.NodeFilter.SHOW_TEXT)
+          var seenDrop = false
+          var sawSpace = false
+          var foundLetter = false
+          var rowMidY: Double? = nil
+          while let next = walker.nextNode() {
+            guard let node = next as? DOM.Text, let parent = node.parentElement else { continue }
+            if parent.closest(".tei-drop-initial")?.id == drop.id {
+              seenDrop = true
+              continue
+            }
+            guard seenDrop else { continue }
+            for b in node.data.utf8 {
+              if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                if !foundLetter { sawSpace = true }
+              } else if (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b >= 0x80 {
+                foundLetter = true
+                break
+              } else if !foundLetter {
+                break
+              }
+            }
+            if foundLetter, rowMidY == nil, let firstInk = inkLines(of: node, in: parent, context: context, range: range).first {
+              rowMidY = ((firstInk.top + firstInk.bottom) / 2 - box.y) / scale
+            }
+            if foundLetter { break }
+          }
+          guard foundLetter, let midY = rowMidY,
+            let e0 = editionMain.firstIndex(where: { $0.top <= midY && midY <= $0.bottom }),
+            e0 + 1 < editionMain.count
+          else { continue }
+          let s0 = mainPaired[e0]
+          let s1 = mainPaired[e0 + 1]
+          guard s0 >= 0, s1 >= 0,
+            let z = surfaceZones.first(where: { covers($0, scanMain[s0].box) && covers($0, scanMain[s1].box) })
+          else { continue }
+          let minLeft = z.right - 0.15 * max(z.right - z.left, 0)
+          guard
+            let afterA = scanMain[s0].words.first(where: { $0.left >= minLeft && ($0.left + $0.right) / 2 > z.right })?.left,
+            let afterB = scanMain[s1].words.first(where: { $0.left >= minLeft && ($0.left + $0.right) / 2 > z.right })?.left
+          else { continue }
+          let scanShift = (afterA - afterB) * ratio
+          if (sawSpace && scanShift < faceSpace / 2) || (!sawSpace && scanShift > faceSpace) {
+            editionStates[e0] = "off"
+            scanStates[s0] = "off"
+          }
+        }
       }
       let made = Structure(
         key: key, leading: leading, editionRows: editionRowsAll, editionBlocks: blocks.map { $0.box },
