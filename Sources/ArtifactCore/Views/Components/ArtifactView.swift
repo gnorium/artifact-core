@@ -516,6 +516,7 @@
           .ariaLabel("Enter full screen")
         }
         .class("artifact-footer")
+        .data("edge-fade-view", true)
       }
       .class("artifact-view")
       .data("manifest-url", manifestURL)
@@ -1279,6 +1280,7 @@
         boxSizing(.borderBox)
         borderBlockStart(borderWidthBase, .solid, borderColorSubtle)
       }
+      edgeFadeView("& .artifact-footer")
       // At the header row's own padding, nothing added (user, 2026-11-05:
       // "label without padding would look wack, remove additional padding
       // we added but not 0 it, keep header overall padding"): the inset

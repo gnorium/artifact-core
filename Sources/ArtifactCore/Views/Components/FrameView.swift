@@ -110,6 +110,7 @@
           position(.relative)
           cursor(.grab)
           userSelect(.none)
+          CSS.Property("touch-action", "none")
         }
         descendant(".frame-viewport[data-clickable='true']") { cursor(.pointer) }
         descendant(".frame-viewport[data-dragging='true']") { cursor(.grabbing) }
@@ -1452,17 +1453,82 @@
       viewport?.setAttribute(data("dragging"), "false")
     }
 
-    /// A touch on the scan the overlay holds still: taken, so the page
-    /// neither scrolls nor zooms under it.
-    private func lockedTouch(_ event: Event) {
-      guard locked else { return }
-      event.preventDefault()
+    /// A single-finger touch pan in progress on the viewport.
+    private var touchPanStart: (x: Double, y: Double, panX: Double, panY: Double)?
+    /// A two-finger pinch zoom in progress on the viewport.
+    private var touchPinchStart: (distance: Double, zoom: Double)?
+
+    /// Single-finger pan and two-finger pinch-zoom on the scan viewport.
+    private func handleTouchStart(_ event: Event) {
+      if locked {
+        event.preventDefault()
+        return
+      }
+      if event.touchCount == 2 {
+        let x0 = event.touchClientX(0), y0 = event.touchClientY(0)
+        let x1 = event.touchClientX(1), y1 = event.touchClientY(1)
+        let distance = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).squareRoot()
+        if distance > 0 {
+          event.preventDefault()
+          touchPinchStart = (distance, zoom)
+          touchPanStart = nil
+        }
+      } else if event.touchCount == 1 {
+        touchPinchStart = nil
+        touchPanStart = (event.touchClientX(0), event.touchClientY(0), panX, panY)
+      }
+    }
+
+    private func handleTouchMove(_ event: Event) {
+      if locked {
+        event.preventDefault()
+        return
+      }
+      guard let vp = viewport else { return }
+      if event.touchCount == 2 {
+        guard frameW > 0, frameH > 0, let box = vp.getBoundingClientRect() else { return }
+        let x0 = event.touchClientX(0), y0 = event.touchClientY(0)
+        let x1 = event.touchClientX(1), y1 = event.touchClientY(1)
+        let distance = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).squareRoot()
+        guard distance > 0 else { return }
+        event.preventDefault()
+        guard let start = touchPinchStart else {
+          touchPinchStart = (distance, zoom)
+          touchPanStart = nil
+          return
+        }
+        zoom(to: start.zoom * distance / start.distance, aboutX: (x0 + x1) / 2 - box.x, y: (y0 + y1) / 2 - box.y)
+        return
+      }
+      if event.touchCount == 1, let start = touchPanStart {
+        event.preventDefault()
+        panX = start.panX + (event.touchClientX(0) - start.x)
+        panY = start.panY + (event.touchClientY(0) - start.y)
+        clampPan()
+        updateTransform()
+        tellRegion()
+      }
+    }
+
+    private func handleTouchEnd(_ event: Event) {
+      if event.touchCount < 2 { touchPinchStart = nil }
+      if event.touchCount == 1 {
+        touchPanStart = (event.touchClientX(0), event.touchClientY(0), panX, panY)
+      } else if event.touchCount == 0 {
+        touchPanStart = nil
+        if atFit {
+          panX = (viewportW - Double(frameW) * zoom) / 2
+          updateTransform()
+        }
+      }
     }
 
     private func setupGestures() {
       guard let vp = viewport else { return }
-      _ = vp.addEventListener("touchstart", { [self] event in lockedTouch(event) }, capture: false, passive: false)
-      _ = vp.addEventListener("touchmove", { [self] event in lockedTouch(event) }, capture: false, passive: false)
+      _ = vp.addEventListener("touchstart", { [self] event in handleTouchStart(event) }, capture: false, passive: false)
+      _ = vp.addEventListener("touchmove", { [self] event in handleTouchMove(event) }, capture: false, passive: false)
+      _ = vp.addEventListener("touchend", { [self] event in handleTouchEnd(event) }, capture: false, passive: true)
+      _ = vp.addEventListener("touchcancel", { [self] event in handleTouchEnd(event) }, capture: false, passive: true)
 
       vp.addEventListener(.mousedown) { [self] e in
         e.preventDefault()
