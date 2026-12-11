@@ -1517,12 +1517,28 @@
         reader.detach()
         return false
       }
+      // Skip unloaded placeholder shells (e.g. collapsed AttestationView and
+      // RecordNodeView spinner frames whose parent has `data-loaded="false"`)
+      // and hydrate visible viewers before off-screen ones so the reader on
+      // screen scales and fetches its manifest first.
+      let viewportHeight = window.innerHeight
+      var visible: [DOM.Element] = []
+      var offscreen: [DOM.Element] = []
       for viewer in root.querySelectorAll(".artifact-view") {
         guard !stringEquals(viewer.dataset["artifact-hydrated"] ?? "false", "true") else { continue }
+        guard !stringEquals(viewer.parentElement?.dataset["loaded"] ?? "", "false") else { continue }
         let manifestURL = viewer.dataset["manifest-url"] ?? ""
         // An empty viewer—a form with nothing chosen yet—has nothing to
         // read: canvases and no manifest to page them by.
         guard !stringIsEmpty(manifestURL) || viewer.querySelector(".artifact-object") == nil else { continue }
+        if let rect = viewer.getBoundingClientRect(), rect.height > 0, rect.bottom > 0, rect.top < viewportHeight {
+          visible.append(viewer)
+        } else {
+          offscreen.append(viewer)
+        }
+      }
+      for viewer in visible + offscreen {
+        let manifestURL = viewer.dataset["manifest-url"] ?? ""
         viewer.setAttribute(data("artifact-hydrated"), "true")
         hydration.instances.append(
           Instance(
