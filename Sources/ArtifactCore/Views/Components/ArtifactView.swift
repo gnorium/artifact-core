@@ -36,6 +36,8 @@
     /// positional fallback.
     let startCanvas: Int?
     let startService: String?
+    /// Initial canvas label rendered on SSR before client hydration loads the manifest.
+    let startLabel: String?
     /// Markup of the object, shown beside it: a transcription, a
     /// translation, an apparatus. Any descendant carrying `data-service-id` is
     /// shown only while the canvas with that image service is the one on
@@ -163,6 +165,7 @@
       style: CSSStyle = .default,
       startCanvas: Int? = nil,
       startService: String? = nil,
+      startLabel: String? = nil,
       rawSwitch: Bool = false,
       rawSwitchInfo: String? = nil,
       header: String? = nil,
@@ -187,6 +190,7 @@
       self.style = style
       self.startCanvas = startCanvas
       self.startService = startService
+      self.startLabel = startLabel
       self.rawSwitch = rawSwitch
       self.rawSwitchInfo = rawSwitchInfo
       self.documentHeader = header
@@ -249,7 +253,9 @@
     /// The page on screen's label, filled by the reader as it is paged;
     /// alone at the row's start, or the start of its title.
     private var canvasLabel: DOM.Node {
-      span {}
+      span {
+        if let startLabel, !startLabel.isEmpty { startLabel }
+      }
         .id("artifact-canvas-label")
         .class("artifact-canvas-label")
         .data("edge-fade-view", "expand")
@@ -997,6 +1003,30 @@
         }
         CSS.Property("will-change", "width, height, inset-inline-start, inset-block-start")
         media("(prefers-reduced-motion: reduce)") { CSS.Property("transition", "none") }
+      }
+      // Before client hydration scales and centers a page (`applyPageScale`),
+      // keep the raw unscaled 1:1 SSR markup hidden and suppress its premature
+      // scrollbar while script is active (`<html data-js>`), avoiding a zoomed-in
+      // left-aligned flash during HTML streaming and WASM startup. Unblocks
+      // automatically after 5s if hydration never completes; no-JS readers see
+      // the SSR markup immediately.
+      selector("[data-js] &:not([data-artifact-hydrated='true']):not([data-typed-text='true']) .artifact-markup") {
+        overflow(.hidden)
+        animation("artifact-hydrate-overflow 0s linear 5s 1 forwards")
+      }
+      selector("[data-js] &:not([data-artifact-hydrated='true']):not([data-typed-text='true']) .artifact-markup .tei-view") {
+        visibility(.hidden)
+        opacity(0)
+        animation("artifact-hydrate-reveal 0s linear 5s 1 forwards")
+      }
+      keyframes("artifact-hydrate-overflow") {
+        to { overflow(.auto) }
+      }
+      keyframes("artifact-hydrate-reveal") {
+        to {
+          visibility(.visible)
+          opacity(1)
+        }
       }
     }
 
