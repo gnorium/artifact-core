@@ -1569,14 +1569,17 @@
       }
       for viewer in visible + offscreen {
         let manifestURL = viewer.dataset["manifest-url"] ?? ""
+        let instance = Instance(
+          root: viewer,
+          manifestURL: manifestURL,
+          startFrame: parseInt(viewer.dataset["start-canvas"] ?? ""),
+          startService: viewer.dataset["start-service"] ?? ""
+        )
+        // Reveal `.tei-view` only after `Instance.init` has activated and fitted
+        // the initial SSR page (`activateInitialParse` + `applyPageScale`), so
+        // an unscaled 1:1 frame never paints while `/manifest` is in flight.
         viewer.setAttribute(data("artifact-hydrated"), "true")
-        hydration.instances.append(
-          Instance(
-            root: viewer,
-            manifestURL: manifestURL,
-            startFrame: parseInt(viewer.dataset["start-canvas"] ?? ""),
-            startService: viewer.dataset["start-service"] ?? ""
-          ))
+        hydration.instances.append(instance)
       }
     }
   }
@@ -1729,13 +1732,17 @@
         root.querySelector("#artifact-next") ?? root.querySelector(".pagination-next")
 
       setupControls()
-      setupLayers()
       setupHeaderSwitch()
       setupReflowSwitch()
       setupSyncSwitch()
       setupZoom()
       setupFrameSwitch()
       setupOverlay()
+      // Activate the SSR starting `.tei-page` synchronously before `setupLayers()`
+      // calls `applyZoom`, so the initial page scales and centers at 0ms without
+      // waiting on the async `/testaments/manifest` round-trip.
+      activateInitialParse()
+      setupLayers()
       setupCorrespondence()
       setupRegions()
       // A host that marks a quote's words itself (a Source box's sentence,
@@ -2076,6 +2083,13 @@
     }
 
     private func followPointer(x: Double, y: Double) {
+      guard rawVisible else {
+        if regionLine != nil {
+          setRegion(hover: nil)
+          markRegionLine(nil)
+        }
+        return
+      }
       guard let position = document.caretPositionFromPoint(x, y), let node = position.offsetNode else {
         setRegion(hover: nil)
         return
@@ -5120,6 +5134,45 @@
         return
       }
       loadFrame(idx)
+    }
+
+    /// Marks the starting SSR `.tei-page` active before `loadManifest` finishes
+    /// so `setupLayers()` → `applyZoom()` fits and centers the initial sheet
+    /// synchronously during hydration rather than leaving it unscaled while the
+    /// manifest request is in flight.
+    private func activateInitialParse() {
+      let panes = parsePanes
+      guard !panes.isEmpty else { return }
+      let asked = startFrame ?? savedFrameIndex()
+      if parseFollowsFrame {
+        let frames = parseFrames
+        let shown = frames.isEmpty || frames.contains(max(0, asked) + 1)
+        for pane in panes {
+          pane.setAttribute(data("active"), shown ? "true" : "false")
+        }
+        return
+      }
+      var matched = false
+      if !stringIsEmpty(startService) {
+        for pane in panes {
+          let id = pane.dataset["service-id"] ?? ""
+          let isActive = !stringIsEmpty(id) && stringEquals(id, startService)
+          if isActive { matched = true }
+          pane.setAttribute(data("active"), isActive ? "true" : "false")
+        }
+      }
+      if !matched {
+        let target = max(0, asked)
+        for (position, pane) in panes.enumerated() {
+          let place = windowed ? (parseInt(pane.dataset["page-index"] ?? "") ?? -1) : position
+          let isActive = place == target
+          if isActive { matched = true }
+          pane.setAttribute(data("active"), isActive ? "true" : "false")
+        }
+      }
+      if !matched, let first = panes.first {
+        first.setAttribute(data("active"), "true")
+      }
     }
 
     private func setupControls() {
