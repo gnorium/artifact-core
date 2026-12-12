@@ -688,6 +688,7 @@
       descendant(".artifact-footer-start") {
         display(.flex)
         flex("1 0 auto")
+        alignSelf(.stretch)
         alignItems(.center)
         gap(spacing8)
       }
