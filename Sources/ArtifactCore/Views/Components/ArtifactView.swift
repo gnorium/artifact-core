@@ -256,7 +256,6 @@
       span {
         if let startLabel, !startLabel.isEmpty { startLabel }
       }
-        .id("artifact-canvas-label")
         .class("artifact-canvas-label")
         .data("edge-fade-view", "expand")
         .build()
@@ -363,7 +362,6 @@
                 // of what stands under it.
                 div {
                   div { markup }
-                    .id("artifact-markup")
                     .class("artifact-markup")
                 }
                 .class("artifact-markup-box")
@@ -397,7 +395,6 @@
             .data("sheet-host", true)
           }
         }
-        .id("artifact-viewer-container")
         .class("artifact-viewer-container")
 
         // ── Footer ───────────────────────────────────────────────────────────
@@ -497,8 +494,6 @@
             size: .medium,
             showControls: true,
             kind: "artifact",
-            inputID: "artifact-page-input",
-            totalID: "artifact-page-total",
             totalDisplay: pageCount.map { "\($0)" } ?? "—",
             ariaLabel: "Pages",
             inputAriaLabel: "Page number",
@@ -517,7 +512,7 @@
               icon: { size in [MinimizeIconView(size: size)] }, size: lineHeightSmall22,
               class: "artifact-fullscreen-exit")
           }
-          .id("artifact-fullscreen-btn")
+          .type(.button)
           .class("artifact-fullscreen-button")
           .ariaLabel("Enter full screen")
         }
@@ -1708,15 +1703,11 @@
       self.startService = startService
       windowed = stringEquals(root.dataset["windowed"] ?? "false", "true")
       object = root.querySelector(".artifact-object")
-      pageInput = root.querySelector("#artifact-page-input")
-      pageTotal = root.querySelector("#artifact-page-total")
-      frameLabelEl = root.querySelector("#artifact-canvas-label")
-      // The page turns are the pager's buttons now; the ids are kept so a
-      // caller that still renders its own arrows keeps working.
-      prevBtn =
-        root.querySelector("#artifact-prev") ?? root.querySelector(".pagination-prev")
-      nextBtn =
-        root.querySelector("#artifact-next") ?? root.querySelector(".pagination-next")
+      pageInput = root.querySelector(".artifact-page-nav .page-box")
+      pageTotal = root.querySelector(".artifact-page-nav .pagination-total")
+      frameLabelEl = root.querySelector(".artifact-canvas-label")
+      prevBtn = root.querySelector(".pagination-prev")
+      nextBtn = root.querySelector(".pagination-next")
 
       setupControls()
       setupHeaderSwitch()
@@ -5232,7 +5223,7 @@
       }
     }
 
-    private var fullscreenButton: DOM.Element? { root.querySelector("#artifact-fullscreen-btn") }
+    private var fullscreenButton: DOM.Element? { root.querySelector(".artifact-fullscreen-button") }
 
     /// Whether the viewer fills the window in place of full screen.
     private var fillsWindow: Bool { stringEquals(root.dataset["fills-window"] ?? "", "true") }
