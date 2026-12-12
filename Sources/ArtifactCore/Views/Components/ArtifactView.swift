@@ -3035,7 +3035,7 @@
         // is the type area itself, laid on it whole; its marginalia keep their
         // measured offsets from it.
         if let derived = page.getAttribute(data("text-block-derived")), stringEquals(derived, "true"),
-          textBlockElement !== layer, let edges = textBlockElement.getBoundingClientRect(), zoom > 0
+          textBlockElement.id != layer.id, let edges = textBlockElement.getBoundingClientRect(), zoom > 0
         {
           overlayTarget = (
             id,
@@ -3087,7 +3087,7 @@
         // type area's sides within a word space of its face (its lines
         // justified to the measure) spans it (`laid`).
         var spans = false
-        if textBlockElement !== layer, let edges = textBlockElement.getBoundingClientRect() {
+        if textBlockElement.id != layer.id, let edges = textBlockElement.getBoundingClientRect() {
           ink.left = max(ink.left, edges.left)
           ink.right = min(ink.right, edges.right)
           if let context = document.createElement("canvas").getContext("2d") {
