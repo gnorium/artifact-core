@@ -1236,27 +1236,14 @@
       descendant(".artifact-structure [data-state='extra']") { CSS.Property("stroke", colorGreen.value) }
       descendant(".artifact-structure [data-state='missing']") { CSS.Property("stroke", colorRed.value) }
       // The edition's word the scan's under the pointer is (user,
-      // 2026-10-14), as the scan's band marks it: the band's blue at its
-      // opacity (user, 2026-10-29: yellow is Find's alone), a pair.
+      // 2026-10-14; 2026-12-12: blue ink on Parse, matching Parse's own
+      // hover/open state, while the raster scan wears the translucent blue
+      // band).
       selector(
         "& .artifact-markup .tei-word[data-corresponding='true']",
         "& .artifact-markup [data-gloss-element][data-corresponding='true']"
       ) {
-        CSS.Property("background-color", "color-mix(in srgb, " + colorBlue.value + " calc(" + opacityLow.value + " * 100%), transparent)")
-      }
-      // Hugging the word: the fill drawn as one band at the glyphs'
-      // extent (`band`), the span's own box left clear.
-      selector(
-        "& .artifact-markup .tei-word[data-corresponding='true'][data-band='true']",
-        "& .artifact-markup [data-gloss-element][data-corresponding='true'][data-band='true']"
-      ) {
-        backgroundColor(.transparent)
-        CSS.Property(
-          "background-image",
-          "linear-gradient(" + "color-mix(in srgb, " + colorBlue.value + " calc(" + opacityLow.value + " * 100%), transparent)" + ", " + "color-mix(in srgb, " + colorBlue.value + " calc(" + opacityLow.value + " * 100%), transparent)" + ")")
-        CSS.Property("background-repeat", "no-repeat")
-        CSS.Property("background-size", "var(--artifact-band-width) var(--artifact-band-height)")
-        CSS.Property("background-position", "var(--artifact-band-x) var(--artifact-band-y)")
+        color(colorBlue)
       }
       // The code in the pane on the page's ground, gutter and all, as an
       // editor's (Xcode's) is (user, 2026-10-12); a code block in prose
@@ -4437,9 +4424,6 @@
     /// layer has a size: a page not yet drawn is left as it is.
     private func applyZoom(about anchor: (x: Double, y: Double)?, matching: Bool = false) {
       applyZoomLayout(about: anchor, matching: matching)
-      // The words marked as the scan's wear bands measured at the zoom and
-      // size before (`band`): drawn again where the layer now is.
-      for word in correspondingWords { band(word) }
     }
 
     private func applyZoomLayout(about anchor: (x: Double, y: Double)?, matching: Bool = false) {
@@ -6439,112 +6423,11 @@
     private func mark(_ words: [DOM.Element]) {
       for previous in correspondingWords where !words.contains(where: { $0.id == previous.id }) {
         previous.removeAttribute(data("corresponding"))
-        unband(previous)
       }
       for word in words {
         word.setAttribute(data("corresponding"), "true")
-        band(word)
       }
       correspondingWords = words
-    }
-
-    /// A face's ink envelope at the reference size, measured once per face
-    /// (`faceEnvelope`): the font's ascent above the baseline, and the ink
-    /// of the tallest ascenders and deepest descenders it draws.
-    private struct FaceEnvelope {
-      let face: String
-      let fontAscent: Double
-      let inkAscent: Double
-      let inkDescent: Double
-    }
-
-    private var faceEnvelopes: [FaceEnvelope] = []
-
-    /// The size a face is measured at, large enough that its metrics are not
-    /// rounded to pixels; an envelope scales linearly from it.
-    private static let envelopeSize = 200.0
-
-    /// Characters whose ink reaches the face's highest and lowest: accented
-    /// capitals and tall letters above the baseline, descenders and the bar
-    /// below it.
-    private static let envelopeProbe = "ÉÅfhgjpqy|"
-
-    /// The face's envelope, from `measureText` of the probe at the reference
-    /// size, kept per face (style, weight, family, caps) so every word of a
-    /// face shares it.
-    private func faceEnvelope(style: String, weight: String, family: String, caps: String) -> FaceEnvelope? {
-      let face = style + " " + weight + " " + family + " " + caps
-      if let known = faceEnvelopes.first(where: { stringEquals($0.face, face) }) { return known }
-      guard let context = document.createElement("canvas").getContext("2d") else { return nil }
-      context.font = style + " " + weight + " " + doubleToString(Self.envelopeSize) + "px " + family
-      context.fontVariantCaps = caps
-      let metrics = context.measureText(Self.envelopeProbe)
-      guard metrics.fontBoundingBoxAscent > 0, metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent > 0
-      else { return nil }
-      let made = FaceEnvelope(
-        face: face, fontAscent: metrics.fontBoundingBoxAscent, inkAscent: metrics.actualBoundingBoxAscent,
-        inkDescent: metrics.actualBoundingBoxDescent)
-      faceEnvelopes.append(made)
-      return made
-    }
-
-    /// The band a corresponding word wears, drawn to hug the word (user,
-    /// 2026-10-18): across, the glyphs' extent (the word's box, less the
-    /// letter-spacing that trails its last letter); down, a constant of the
-    /// typeface scaled by the word's own font size—the face's ink envelope
-    /// (`faceEnvelope`) set on the baseline—so words of one size on a line
-    /// share one band whatever letters they hold, and a smaller or larger
-    /// span's band is proportionally smaller or larger.
-    /// Set as the word's `--artifact-band-*` in its own pixels (the layer's
-    /// zoom taken out), which the viewer's rule paints; a word set on more
-    /// than one line keeps the plain fill.
-    private func band(_ word: DOM.Element) {
-      unband(word)
-      let range = document.createRange()
-      range.setStart(word, 0)
-      range.setEnd(word, word.childNodes.count)
-      let rects = range.getClientRects().filter { $0.width > 0 && $0.height > 0 }
-      guard let first = rects.first, let own = word.getBoundingClientRect(), word.offsetWidth > 0,
-        rects.allSatisfy({ $0.top < first.bottom && first.top < $0.bottom })
-      else { return }
-      let scale = own.width / word.offsetWidth
-      guard scale > 0 else { return }
-      var left = first.left, right = first.right, top = first.top, bottom = first.bottom
-      for rect in rects {
-        left = min(left, rect.left)
-        right = max(right, rect.right)
-        top = min(top, rect.top)
-        bottom = max(bottom, rect.bottom)
-      }
-      let style = window.getComputedStyle(word)
-      // Down: the face's envelope at the word's font size, as drawn (the
-      // layer's zoom taken in), placed on the baseline the inline box's top
-      // sits a font ascent above.
-      let size = pixels(style.getPropertyValue("font-size")) * scale
-      if size > 0, let face = faceEnvelope(
-        style: style.getPropertyValue("font-style"), weight: style.getPropertyValue("font-weight"),
-        family: style.getPropertyValue("font-family"), caps: style.getPropertyValue("font-variant-caps"))
-      {
-        let unit = size / Self.envelopeSize
-        let baseline = first.top + face.fontAscent * unit
-        top = baseline - face.inkAscent * unit
-        bottom = baseline + face.inkDescent * unit
-      }
-      let spacing = max(0, pixels(style.getPropertyValue("letter-spacing"))) * scale
-      if stringEquals(style.getPropertyValue("direction"), "rtl") { left += spacing } else { right -= spacing }
-      guard right > left else { return }
-      func local(_ value: Double) -> String { doubleToString(value / scale) + "px" }
-      word.style.setProperty("--artifact-band-x", local(left - own.left))
-      word.style.setProperty("--artifact-band-y", local(top - own.top))
-      word.style.setProperty("--artifact-band-width", local(right - left))
-      word.style.setProperty("--artifact-band-height", local(bottom - top))
-      word.setAttribute(data("band"), "true")
-    }
-
-    private func unband(_ word: DOM.Element) {
-      guard word.hasAttribute(data("band")) else { return }
-      word.removeAttribute(data("band"))
-      for name in ["x", "y", "width", "height"] { _ = word.style.removeProperty("--artifact-band-" + name) }
     }
 
     /// Edition words marked as corresponding, the first brought into the
