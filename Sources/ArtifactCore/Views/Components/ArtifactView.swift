@@ -4299,7 +4299,10 @@
         scaleBox.setAttribute(data("page-scale"), "true")
         scaleBox.style.setProperty("position", "relative")
         scaleBox.style.setProperty("flex-shrink", "0")
-        scaleBox.style.setProperty("overflow", "hidden")
+        // Keep overflow visible so unfitted lines overhanging a tight right
+        // margin (e.g. Title page p. 1) paint into the pane's whitespace
+        // rather than getting sliced mid-word at `scaleBoxWidth`.
+        scaleBox.style.setProperty("overflow", "visible")
         parent.insertBefore(scaleBox, layer)
         scaleBox.appendChild(layer)
       }
