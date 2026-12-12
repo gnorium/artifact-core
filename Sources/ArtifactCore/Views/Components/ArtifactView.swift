@@ -1130,7 +1130,14 @@
         // start below it (PassageDiffSyncView).
         CSS.Property("padding-inline-start", Self.readerGutter)
       }
-      selector("& .artifact-markup .code-view[data-lined='true'] .code-line::before", "& .artifact-document-header .code-view[data-lined='true'] .code-line::before", "& .artifact-xml-handoff .code-view[data-lined='true'] .code-line::before") {
+      selector(
+        "& .artifact-markup .code-view[data-lined='true'] .code-line::before",
+        "& .artifact-document-header .code-view[data-lined='true'] .code-line::before",
+        "& .artifact-xml-handoff .code-view[data-lined='true'] .code-line::before",
+        "& .artifact-markup .code-view[data-lined='true'] .code-gutter-lines > span",
+        "& .artifact-document-header .code-view[data-lined='true'] .code-gutter-lines > span",
+        "& .artifact-xml-handoff .code-view[data-lined='true'] .code-gutter-lines > span"
+      ) {
         CSS.Property("inset-inline-start", "0")
         CSS.Property("width", Self.readerGutter)
         CSS.Property("box-sizing", "border-box")
@@ -1729,7 +1736,12 @@
       // A host turns the reader to a page by its image service (a find
       // bar's match): an `artifact-show-service` event on the viewer.
       _ = root.addEventListener("artifact-show-service") { [self] (event: Event) in
-        if let index = self.frameIndex(ofService: event.detail) { self.loadFrame(index) }
+        if let index = self.frameIndex(ofService: event.detail) {
+          self.loadFrame(index)
+        } else if self.serviceIDs.isEmpty {
+          self.startService = event.detail
+          self.startFrame = nil
+        }
       }
       // A crop box (a call's, on an attached canvas): `artifact-crop-mode`
       // names the services, one a line, a box may be drawn on (none: off);
@@ -1749,7 +1761,14 @@
       // Or by its place in the sequence (0-based), as a roster of the
       // canvases names it: `artifact-show-canvas`.
       _ = root.addEventListener("artifact-show-canvas") { [self] (event: Event) in
-        if let index = Int(event.detail) { self.loadFrame(index) }
+        if let index = Int(event.detail) {
+          if self.serviceIDs.isEmpty {
+            self.startService = ""
+            self.startFrame = index
+          } else {
+            self.loadFrame(index)
+          }
+        }
       }
       // Or by a markup page, "<index> <service>", as an evidence roster
       // names it: by its image where the pages hold it, else by its place
@@ -1760,6 +1779,13 @@
         let service = parts.count > 1 ? parts[1] : ""
         if let index = self.frameIndex(ofService: service) {
           self.loadFrame(index)
+        } else if self.serviceIDs.isEmpty {
+          self.startService = service
+          if let first = parts.first, let index = Int(first) {
+            self.startFrame = index
+          } else {
+            self.startFrame = nil
+          }
         } else if let first = parts.first, let index = Int(first) {
           self.loadFrame(index)
         }
