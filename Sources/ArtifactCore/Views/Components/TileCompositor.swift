@@ -266,10 +266,18 @@
       dropTiles { _ in true }
       copyKeys = []
       queue = []
+      let now = ImageServices.now
       while !laterImages.isEmpty {
         let image = laterImages.removeFirst()
         let host = ImageServices.health(forURL: image)
-        if host.gate(.whole, now: ImageServices.now) == .closed { continue }
+        // Only skip a cooling-down host when a remaining copy has an open/probe
+        // host; otherwise queue this copy so `pump()` + `scheduleChange()` retry
+        // it once the breaker cools down.
+        if host.gate(.whole, now: now) == .closed,
+          laterImages.contains(where: { ImageServices.health(forURL: $0).gate(.whole, now: now) != .closed })
+        {
+          continue
+        }
         plainImage = image
         health = host
         let tile = Tile(
@@ -708,7 +716,7 @@
       changeTimer = window.setTimeout(HostHealth.clampedDelay(then - now)) { [self] in
         changeTimer = -1
         changeAt = -1
-        flush()
+        if drawsService { flush() } else { pump() }
       }
     }
 

@@ -1116,8 +1116,16 @@
       // a type-area page's outer box is its leaf's size while any unfitted
       // line overhang remains visible rather than clipped mid-word by a
       // nested inner horizontal scroll container (`Title page (p. 1)`, 2026-12-01).
+      // Because the Parse pane is borderless white with no visible leaf edge
+      // or spine, distribute the leaf's horizontal margins symmetrically
+      // (`(left + right) / 2`, physical left/right for LTR, RTL, and TTB) so
+      // recto/verso gutter asymmetry never reads as lopsided centering while
+      // keeping total leaf width, fit scale, and Overlay scan registration
+      // identical.
       selector("&:not([data-reflow='true']) .artifact-markup .tei-page-text[data-type-area='true']") {
         overflowX(.visible)
+        CSS.Property("padding-left", "calc((var(--tei-type-area-left, 0) + var(--tei-type-area-right, 0)) / 2 * 1em)")
+        CSS.Property("padding-right", "calc((var(--tei-type-area-left, 0) + var(--tei-type-area-right, 0)) / 2 * 1em)")
       }
       selector("& .artifact-markup .code-view", "& .artifact-document-header .code-view", "& .artifact-xml-handoff .code-view") {
         padding(0)
@@ -1714,9 +1722,15 @@
     /// takes the old viewer with it, and nothing tells the reader.
     var isInDocument: Bool { document.body.contains(root) }
 
+    private var figureLoadListeners: [(DOM.Element, Int32)] = []
+
     /// Let go of everything outside the viewer. The viewer's own listeners
     /// went with it; the window's, document's, observers', and timers' did not.
     func detach() {
+      for (image, handle) in figureLoadListeners {
+        image.removeEventListener("load", handle)
+      }
+      figureLoadListeners = []
       if keyDownListener >= 0 {
         window.removeEventListener(.keydown, keyDownListener)
         keyDownListener = -1
@@ -3197,10 +3211,12 @@
         // measured again once it has (as a drawing once inlined).
         for image in textBlockElement.querySelectorAll(".tei-figure-image:not([data-measured-on-load])") {
           image.setAttribute(data("measured-on-load"), "true")
-          _ = image.addEventListener("load", { [self] _ in
+          let handle = image.addEventListener("load", { [self] _ in
+            guard self.isInDocument else { return }
             self.overlayTarget = ("", [], false, 0, .center)
             self.scheduleZoom()
           }, capture: false, passive: true)
+          figureLoadListeners.append((image, handle))
         }
         var ink = InkExtent()
         // How each line is set (`StructureAlignment`, as the structure's

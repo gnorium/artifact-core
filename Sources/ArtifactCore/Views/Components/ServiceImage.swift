@@ -66,8 +66,18 @@
       health.began(.info, probe: probe)
       reading.append((base, [completion]))
       let started = now
-      window.fetch(TileURL.infoURL(from: base)) { response in
-        let parsed = ServiceInfo.parse(response.jsonString)
+      final class Settled: @unchecked Sendable {
+        var done = false
+        var timeoutID: Int32 = -1
+      }
+      let state = Settled()
+      let finish: @Sendable (ServiceInfo?) -> Void = { parsed in
+        guard !state.done else { return }
+        state.done = true
+        if state.timeoutID >= 0 {
+          window.clearTimeout(state.timeoutID)
+          state.timeoutID = -1
+        }
         let elapsed = now - started
         if let parsed {
           infos.append((base, parsed))
@@ -86,6 +96,14 @@
         }
         reading = kept
         for callback in waiting { callback(parsed) }
+      }
+      let timeoutMs = HostHealth.clampedDelay(health.timeout(.info) ?? 15_000)
+      state.timeoutID = window.setTimeout(timeoutMs) {
+        state.timeoutID = -1
+        finish(nil)
+      }
+      window.fetch(TileURL.infoURL(from: base)) { response in
+        finish(ServiceInfo.parse(response.jsonString))
       }
     }
   }
@@ -179,6 +197,17 @@
 
     private func next() {
       guard !stopped else { return }
+      // Stop cleanly if the `<img>` was removed from the DOM so recursive retry
+      // timers and event listeners do not retain `self` indefinitely.
+      guard document.body.contains(image) else {
+        stop()
+        return
+      }
+      unlisten()
+      if timer >= 0 {
+        window.clearTimeout(timer)
+        timer = -1
+      }
       let health = ImageServices.health(forURL: base)
       let now = ImageServices.now
       while index < candidates.count, health.isBad(width: candidates[index], now: now) { index += 1 }

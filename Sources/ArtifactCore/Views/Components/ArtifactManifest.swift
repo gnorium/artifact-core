@@ -46,6 +46,35 @@ struct ArtifactManifest {
   var error: String?
   var unread = false
 
+  /// Strict Embedded-safe URL guard for canvas `id` and `imgs` entries before
+  /// they reach `window.fetch` or SVG `<image href>`: allows only same-origin
+  /// absolute paths (`/...`, rejecting protocol-relative `//...`) or explicit
+  /// `http://` / `https://` URLs with a non-empty host and no control/space bytes.
+  static func isSafeImageURL(_ url: String) -> Bool {
+    let bytes = Array(url.utf8)
+    guard !bytes.isEmpty else { return false }
+    for b in bytes {
+      if b <= 0x20 || b == 0x7F { return false }
+    }
+    if bytes[0] == 47 {  // '/'
+      return bytes.count == 1 || bytes[1] != 47  // reject protocol-relative "//"
+    }
+    func asciiLower(_ b: UInt8) -> UInt8 {
+      (b >= 65 && b <= 90) ? (b + 32) : b
+    }
+    func hasScheme(_ prefix: [UInt8]) -> Bool {
+      guard bytes.count > prefix.count else { return false }
+      for i in 0..<prefix.count {
+        if asciiLower(bytes[i]) != prefix[i] { return false }
+      }
+      let next = bytes[prefix.count]
+      return next != 47  // host must not start with '/'
+    }
+    // "http://" or "https://"
+    return hasScheme([104, 116, 116, 112, 58, 47, 47])
+      || hasScheme([104, 116, 116, 112, 115, 58, 47, 47])
+  }
+
   /// No answer at all (`nil`) reads as unread.
   static func parse(_ json: String?) -> ArtifactManifest {
     var manifest = ArtifactManifest()
@@ -75,8 +104,7 @@ struct ArtifactManifest {
       return manifest
     }
     for entry in jsonArrayElements(canvasesRaw) {
-      guard let id = extractJSONString(entry, key: "id") else { continue }
-      guard stringStartsWith(id, "http") || stringStartsWith(id, "/") else { continue }
+      guard let id = extractJSONString(entry, key: "id"), Self.isSafeImageURL(id) else { continue }
       guard let width = extractJSONInt(entry, key: "w") else { continue }
       guard let height = extractJSONInt(entry, key: "h") else { continue }
       var label = ""
@@ -88,7 +116,7 @@ struct ArtifactManifest {
           label = jsonStringLiteral(raw) ?? ""
         } else if stringEquals(key, "imgs") {
           for element in jsonArrayElements(raw) {
-            if let image = jsonStringLiteral(element), !stringIsEmpty(image) {
+            if let image = jsonStringLiteral(element), Self.isSafeImageURL(image) {
               pageImages.append(image)
             }
           }
