@@ -285,17 +285,27 @@ enum OverlayRegistration {
 
   /// A word's boxes on the scan, as its `<w>`'s `@facs` names its zones
   /// (`ids`; the model's grouping is the authority, never a merging of
-  /// ours): one box a scan line its zones are on, their union (bounding
-  /// box), in reading order. A word the print letter-spaces ("O F", a
-  /// zone a letter) is one box, never its letters apart (user,
-  /// 2026-10-18); a word broken over lines one a line. A zone the layout
-  /// does not hold is left out.
+  /// ours): one box a scan line its zones are on when their heights match,
+  /// their union (bounding box), in reading order. A word the print
+  /// letter-spaces ("O F", a zone a letter) is one box, never its letters
+  /// apart (user, 2026-10-18); a word broken over lines one a line; and a
+  /// multi-line dropped initial paired with its single-line continuation
+  /// (Hamlet Q1 p. 3's "STand") keeps both boxes apart so the highlight
+  /// forms an L/Γ shape rather than swallowing the line below ("Tis I.").
+  /// A zone the layout does not hold is left out.
   static func wordBoxes(_ ids: [String], in zones: [(id: String, line: Int, box: [Double])]) -> [[Double]] {
     var lines: [Int] = []
     var boxes: [[Double]] = []
     for id in ids {
       guard let zone = zones.first(where: { stringEquals($0.id, id) }) else { continue }
-      if let index = lines.firstIndex(of: zone.line) {
+      let zh = zone.box[3] - zone.box[1]
+      if let index = lines.indices.first(where: { i in
+        guard lines[i] == zone.line else { return false }
+        let bh = boxes[i][3] - boxes[i][1]
+        let shorter = min(bh, zh)
+        let taller = max(bh, zh)
+        return shorter > 0 && taller <= 1.5 * shorter
+      }) {
         let box = boxes[index]
         boxes[index] = [
           min(box[0], zone.box[0]), min(box[1], zone.box[1]), max(box[2], zone.box[2]), max(box[3], zone.box[3]),

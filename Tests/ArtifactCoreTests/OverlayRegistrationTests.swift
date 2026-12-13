@@ -178,14 +178,28 @@ final class OverlayRegistrationTests: XCTestCase {
     XCTAssertEqual(the, [[519.64, 455.21, 553.36, 463.22]])
   }
 
-  /// A word whose zones stand on two scan lines (broken over them) is a
-  /// box a line, in reading order; a zone the layout lacks is left out.
+  /// A word broken over lines is a box a line, in reading order; a zone the
+  /// layout lacks is left out.
   func testAWordBrokenOverLinesIsABoxALine() {
     let zones = OverlayRegistration.wordZones(OverlayRegistration.scanLayout(Self.titleLayout))
     XCTAssertEqual(
       OverlayRegistration.wordBoxes(["p3-wz26", "p3-wz34", "p3-wz99"], in: zones),
       [[746.1, 386.4, 897.24, 408.67], [283.2, 513.43, 418.39, 535.4]])
     XCTAssertEqual(OverlayRegistration.wordBoxes(["p3-wz99"], in: zones), [])
+  }
+
+  /// Hamlet Q1 p. 3: a two-line dropped initial ("S") and its single-line
+  /// continuation ("Tand") share one scan line in the facsimile but differ
+  /// sharply in height; keeping both boxes apart prevents the highlight from
+  /// covering "Tis I." on the second line.
+  func testDropCapAndContinuationKeepSeparateBoxesOnSameLine() {
+    let zones: [(id: String, line: Int, box: [Double])] = [
+      ("p9-wz16", 4, [344, 446, 363, 474]),
+      ("p9-wz17", 4, [363, 446, 398, 458]),
+    ]
+    XCTAssertEqual(
+      OverlayRegistration.wordBoxes(["p9-wz16", "p9-wz17"], in: zones),
+      [[344, 446, 363, 474], [363, 446, 398, 458]])
   }
 
   /// Hamlet Q1 p. 4 (user, 2026-10-28): the edition stood half a leading
