@@ -13,8 +13,8 @@ struct StyleSheetEmitter {
       publicDir = "Public"
     }
     StaticStyleSheetEmitter.begin(publicDirectory: publicDir)
-    // ArtifactCore catalog—add representative instances as needed.
-    // Example: _ = ArtifactView(...).build()
+    _ = ArtifactView().build()
+    _ = FrameView(serviceID: "sample").build()
     let paths = StaticStyleSheetEmitter.finish()
     guard !paths.isEmpty else { throw E.missing }
     for p in paths { print("Emitted /\(p)") }

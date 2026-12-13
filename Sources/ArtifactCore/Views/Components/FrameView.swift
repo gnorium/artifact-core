@@ -191,11 +191,11 @@
           pointerEvents(.none)
         }
         descendant(".frame-quote") {
-          backgroundColor(backgroundColorVioletSubtle)
+          backgroundColor(backgroundColorVioletSubtleFixed)
         }
         descendant(".frame-lemma") {
           zIndex(2)
-          backgroundColor(backgroundColorMagentaSubtle)
+          backgroundColor(backgroundColorMagentaSubtleFixed)
         }
         // A selected form's bands ringed (user, 2026-11-03): a 2px line
         // round each, drawn on it, no tint of its own.
