@@ -3700,6 +3700,7 @@
     private var panStart: (x: Double, y: Double, left: Double, top: Double)?
     private var panMoveListener: Int32 = -1
     private var panUpListener: Int32 = -1
+    private var panBlurListener: Int32 = -1
     /// Whether the press under way, or just ended, moved: a pan, not a
     /// click. Any movement counts, as the browser exposes no drag threshold.
     private var panMoved = false
@@ -3750,6 +3751,10 @@
           self.panStart = nil
           self.endPan()
         }
+        panBlurListener = window.addEventListener("blur") { [self] _ in
+          self.panStart = nil
+          self.endPan()
+        }
         return
       }
       // Reflowed, a press selects text as in any text pane: nothing pans.
@@ -3783,13 +3788,19 @@
         self.panStart = nil
         self.endPan()
       }
+      panBlurListener = window.addEventListener("blur") { [self] _ in
+        self.panStart = nil
+        self.endPan()
+      }
     }
 
     private func endPan() {
       if panMoveListener >= 0 { window.removeEventListener(.mousemove, panMoveListener) }
       if panUpListener >= 0 { window.removeEventListener(.mouseup, panUpListener) }
+      if panBlurListener >= 0 { window.removeEventListener("blur", panBlurListener) }
       panMoveListener = -1
       panUpListener = -1
+      panBlurListener = -1
       parsePane?.removeAttribute(data("dragging"))
     }
 
@@ -3797,6 +3808,8 @@
     /// (`ViewerZoom.wheelTravel`), + and − zoom by a wheel's step about the
     /// pane's middle, 0 sets its actual size.
     private func zoomKey(_ event: Event) {
+      // Never hijack browser shortcuts (Cmd/Ctrl/Alt + zoom or navigation).
+      guard !event.metaKey && !event.ctrlKey && !event.altKey else { return }
       // The pane's own keys, when it has the focus: a word's arrows move
       // between words, a field's its caret.
       guard !rawVisible, let pane = parsePane, let target = event.target, target.id == pane.id,
@@ -5280,6 +5293,7 @@
       _ = root.addEventListener(.transitioncancel, settle)
 
       pageInput?.addEventListener(.keydown) { [self] e in
+        if e.metaKey || e.ctrlKey { return }
         let key = e.key
         let isDigit = key.utf8.count == 1 && (key.utf8.first.map { $0 >= 48 && $0 <= 57 } ?? false)
         let allowed = isDigit || stringEquals(key, "Enter") || stringEquals(key, "Backspace")

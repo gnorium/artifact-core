@@ -315,6 +315,7 @@
     let serviceID: String
     private var viewport: DOM.Element?
     private var compositor: TileCompositor?
+    private var accessibleLabel: String = "Frame image"
 
     /// The image's zoom and pan: the model every image zoomed where it
     /// stands shares (`ViewerZoom.Surface`), read and set here by the names
@@ -1201,7 +1202,7 @@
       if on {
         viewport?.setAttribute("aria-label", "Crop box: drag on the frame, or Enter, then the arrow keys")
       } else {
-        viewport?.removeAttribute("aria-label")
+        viewport?.setAttribute("aria-label", accessibleLabel)
       }
       drawCrop()
     }
@@ -1652,8 +1653,13 @@
       // the middle, 0 fits it again; a crop box's keys come first.
       vp.setAttribute("tabindex", "0")
       if !vp.hasAttribute("role") { vp.setAttribute("role", "region") }
-      if !vp.hasAttribute("aria-label") { vp.setAttribute("aria-label", "Frame image") }
+      if let existing = vp.getAttribute("aria-label"), !stringIsEmpty(existing) {
+        accessibleLabel = existing
+      } else {
+        vp.setAttribute("aria-label", accessibleLabel)
+      }
       viewportListeners.append(("keydown", vp.addEventListener(.keydown) { [self] e in
+        if e.metaKey || e.ctrlKey || e.altKey { return }
         if cropKey(e.key, shift: e.shiftKey) {
           e.preventDefault()
           e.stopPropagation()
@@ -1680,7 +1686,10 @@
     func setAccessibleLabel(_ label: String) {
       let trimmed = stringTrim(label)
       let name = stringIsEmpty(trimmed) ? "Frame image" : stringJoin(["Frame ", trimmed], separator: "")
-      viewport?.setAttribute("aria-label", name)
+      accessibleLabel = name
+      if !cropping {
+        viewport?.setAttribute("aria-label", name)
+      }
     }
 
     /// `value`, clamped to the fit and the actual size, about a point of

@@ -55,43 +55,59 @@ struct ArtifactManifest {
     }
     // The manifest's free-text label is shown nowhere: the reader has no
     // title (the page heads it).
-    let parts = stringSplit(json, separator: "\"canvases\":")
+    var canvasesRaw: String?
+    var errorText: String?
+    var unreadFlag = false
+    for (key, raw) in jsonObjectMembers(json) {
+      if stringEquals(key, "canvases") {
+        canvasesRaw = raw
+      } else if stringEquals(key, "error") {
+        errorText = jsonStringLiteral(raw)
+      } else if stringEquals(key, "unread") {
+        unreadFlag = stringEquals(raw, "true")
+      }
+    }
     // The fetch bridge returns an error-only object on network or JSON
     // failure. Only an actual canvases array can settle "no images".
-    guard parts.count > 1 else {
-      manifest.error = extractJSONString(json, key: "error")
+    guard let canvasesRaw, stringStartsWith(canvasesRaw, "[") else {
+      manifest.error = errorText
       manifest.unread = true
       return manifest
     }
-    if parts.count > 1 {
-      for entry in stringSplit(parts[1], separator: "},{") {
-        guard let id = extractJSONString(entry, key: "id") else { continue }
-        guard stringStartsWith(id, "http") || stringStartsWith(id, "/") else { continue }
-        guard let width = extractJSONInt(entry, key: "w") else { continue }
-        guard let height = extractJSONInt(entry, key: "h") else { continue }
-        manifest.pages.append(
-          Page(
-            serviceID: id, width: width, height: height, label: extractJSONString(entry, key: "l") ?? "",
-            images: images(of: entry), live: !stringContains(entry, "\"live\":false"),
-            blank: stringContains(entry, "\"blank\":true")))
+    for entry in jsonArrayElements(canvasesRaw) {
+      guard let id = extractJSONString(entry, key: "id") else { continue }
+      guard stringStartsWith(id, "http") || stringStartsWith(id, "/") else { continue }
+      guard let width = extractJSONInt(entry, key: "w") else { continue }
+      guard let height = extractJSONInt(entry, key: "h") else { continue }
+      var label = ""
+      var pageImages: [String] = []
+      var live = true
+      var blank = false
+      for (key, raw) in jsonObjectMembers(entry) {
+        if stringEquals(key, "l") {
+          label = jsonStringLiteral(raw) ?? ""
+        } else if stringEquals(key, "imgs") {
+          for element in jsonArrayElements(raw) {
+            if let image = jsonStringLiteral(element), !stringIsEmpty(image) {
+              pageImages.append(image)
+            }
+          }
+        } else if stringEquals(key, "live") {
+          live = !stringEquals(raw, "false")
+        } else if stringEquals(key, "blank") {
+          blank = stringEquals(raw, "true")
+        }
       }
+      manifest.pages.append(
+        Page(
+          serviceID: id, width: width, height: height, label: label,
+          images: pageImages, live: live, blank: blank))
     }
     if manifest.pages.isEmpty {
-      manifest.error = extractJSONString(json, key: "error")
-      manifest.unread = stringContains(json, "\"unread\":true")
+      manifest.error = errorText
+      manifest.unread = unreadFlag
     }
     return manifest
-  }
-
-  /// The strings of a canvas's `"imgs"`, in order; none where it names none.
-  private static func images(of entry: String) -> [String] {
-    let parts = stringSplit(entry, separator: "\"imgs\":")
-    guard parts.count > 1 else { return [] }
-    var images: [String] = []
-    for element in jsonArrayElements(parts[1]) {
-      if let image = jsonStringLiteral(element), !stringIsEmpty(image) { images.append(image) }
-    }
-    return images
   }
 
   var canvasSwitch: CanvasSwitch {
@@ -103,14 +119,15 @@ struct ArtifactManifest {
   /// manifest: the first, then twice the one before each time, while the
   /// reader is attached (user, 2026-11-11: a plain doubling, no list).
   static let firstRetryDelay: Double = 2000
+  static let maxRetryDelay: Double = 300_000
 
   static func retryDelay(after attempts: Int) -> Double {
     var delay = firstRetryDelay
     var doubled = 0
-    while doubled < attempts {
+    while doubled < attempts && delay < maxRetryDelay {
       delay *= 2
       doubled += 1
     }
-    return delay
+    return min(delay, maxRetryDelay)
   }
 }

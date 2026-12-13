@@ -26,147 +26,45 @@ struct ServiceInfo {
   /// What `json` advertises; nil where it is not an `info.json` (a refusal,
   /// a network error the fetch bridge answers with an error object).
   static func parse(_ json: String) -> ServiceInfo? {
-    // Its arrays are read apart and taken out, so the top level's own
-    // keys are read from what is left.
-    let sizes = array(json, key: "sizes")
-    let afterSizes = sizes?.rest ?? json
-    let tiles = array(afterSizes, key: "tiles")
-    let top = tiles?.rest ?? afterSizes
-    guard let width = extractJSONInt(top, key: "width"), let height = extractJSONInt(top, key: "height"),
+    guard let width = extractJSONInt(json, key: "width"), let height = extractJSONInt(json, key: "height"),
       width > 0, height > 0
     else { return nil }
+    var sizesRaw: String?
+    var tilesRaw: String?
+    for (key, raw) in jsonObjectMembers(json) {
+      if stringEquals(key, "sizes") {
+        sizesRaw = raw
+      } else if stringEquals(key, "tiles") {
+        tilesRaw = raw
+      }
+    }
     var sizeWidths: [Int] = []
-    if let sizes {
-      for value in allInts(sizes.content, key: "width") where value > 0 {
-        sizeWidths.append(value)
+    if let sizesRaw {
+      for entry in jsonArrayElements(sizesRaw) {
+        if let value = extractJSONInt(entry, key: "width"), value > 0 {
+          sizeWidths.append(value)
+        }
       }
     }
     var tileWidth: Int?
     var factors: [Int] = []
-    if let tiles {
-      if let side = extractJSONInt(tiles.content, key: "width"), side > 0 { tileWidth = side }
-      if let scale = array(tiles.content, key: "scaleFactors") {
-        for piece in stringSplit(scale.content, separator: ",") {
-          if let value = leadingInt(piece), value > 0 { factors.append(value) }
+    if let tilesRaw, let firstTile = jsonArrayElements(tilesRaw).first {
+      if let side = extractJSONInt(firstTile, key: "width"), side > 0 { tileWidth = side }
+      for (key, raw) in jsonObjectMembers(firstTile) where stringEquals(key, "scaleFactors") {
+        for element in jsonArrayElements(raw) {
+          if let value = leadingInt(element), value > 0 { factors.append(value) }
         }
       }
     }
     return ServiceInfo(
       width: width, height: height, tileWidth: tileWidth, scaleFactors: factors, sizes: sizeWidths,
-      maxWidth: extractJSONInt(top, key: "maxWidth"), maxHeight: extractJSONInt(top, key: "maxHeight"),
-      maxArea: extractJSONInt(top, key: "maxArea"),
+      maxWidth: extractJSONInt(json, key: "maxWidth"), maxHeight: extractJSONInt(json, key: "maxHeight"),
+      maxArea: extractJSONInt(json, key: "maxArea"),
       format: stringContains(json, "\"webp\"") ? "webp" : defaultFormat)
   }
 
   private static func isWhitespace(_ byte: UInt8) -> Bool {
     byte == 32 || byte == 9 || byte == 10 || byte == 13
-  }
-
-  /// Advances past a JSON string starting at the opening quote `at`,
-  /// returning the index of the closing quote, or nil if unterminated.
-  private static func stringEnd(_ bytes: [UInt8], from at: Int) -> Int? {
-    var cursor = at + 1
-    while cursor < bytes.count {
-      let byte = bytes[cursor]
-      if byte == 92 {
-        cursor += 2
-        continue
-      }
-      if byte == 34 { return cursor }
-      cursor += 1
-    }
-    return nil
-  }
-
-  /// All integer values for `key` within `json`, skipping JSON string values
-  /// and arbitrary ASCII whitespace around `:`.
-  private static func allInts(_ json: String, key: String) -> [Int] {
-    let bytes = Array(json.utf8)
-    let keyBytes = Array(key.utf8)
-    var values: [Int] = []
-    var at = 0
-    while at < bytes.count {
-      if bytes[at] != 34 {
-        at += 1
-        continue
-      }
-      guard let end = stringEnd(bytes, from: at) else { break }
-      var matches = (end - at - 1) == keyBytes.count
-      if matches {
-        for offset in 0..<keyBytes.count where bytes[at + 1 + offset] != keyBytes[offset] {
-          matches = false
-          break
-        }
-      }
-      var cursor = end + 1
-      if matches {
-        while cursor < bytes.count && isWhitespace(bytes[cursor]) { cursor += 1 }
-        if cursor < bytes.count && bytes[cursor] == 58 {
-          cursor += 1
-          if let value = leadingInt(in: bytes, from: cursor) {
-            values.append(value)
-          }
-        }
-      }
-      at = end + 1
-    }
-    return values
-  }
-
-  /// The array `key` holds (the text between its brackets), and the JSON
-  /// without it; nil where there is none.
-  static func array(_ json: String, key: String) -> (content: String, rest: String)? {
-    let bytes = Array(json.utf8)
-    let keyBytes = Array(key.utf8)
-    var at = 0
-    while at < bytes.count {
-      if bytes[at] != 34 {
-        at += 1
-        continue
-      }
-      guard let end = stringEnd(bytes, from: at) else { return nil }
-      var matches = (end - at - 1) == keyBytes.count
-      if matches {
-        for offset in 0..<keyBytes.count where bytes[at + 1 + offset] != keyBytes[offset] {
-          matches = false
-          break
-        }
-      }
-      if matches {
-        var cursor = end + 1
-        while cursor < bytes.count && isWhitespace(bytes[cursor]) { cursor += 1 }
-        if cursor < bytes.count && bytes[cursor] == 58 {
-          cursor += 1
-          while cursor < bytes.count && isWhitespace(bytes[cursor]) { cursor += 1 }
-          if cursor < bytes.count && bytes[cursor] == 91 {
-            let open = cursor
-            var depth = 0
-            var close = open
-            while close < bytes.count {
-              let byte = bytes[close]
-              if byte == 34 {
-                guard let strEnd = stringEnd(bytes, from: close) else { return nil }
-                close = strEnd + 1
-                continue
-              }
-              if byte == 91 { depth += 1 }
-              if byte == 93 {
-                depth -= 1
-                if depth == 0 { break }
-              }
-              close += 1
-            }
-            guard close < bytes.count else { return nil }
-            let content = String(decoding: bytes[(open + 1)..<close], as: UTF8.self)
-            var rest = Array(bytes[0..<at])
-            if close + 1 < bytes.count { rest.append(contentsOf: bytes[(close + 1)...]) }
-            return (content, String(decoding: rest, as: UTF8.self))
-          }
-        }
-      }
-      at = end + 1
-    }
-    return nil
   }
 
   /// The whole number `text` begins with, ASCII whitespace before it skipped;
