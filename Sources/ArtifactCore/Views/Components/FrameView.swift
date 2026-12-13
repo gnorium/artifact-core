@@ -38,6 +38,8 @@
           .data("visible", "false")
         }
         .class("frame-viewport")
+        .role("region")
+        .ariaLabel("Frame image")
         .data("dragging", "false")
       }
       .class("frame-view")
@@ -528,6 +530,8 @@
       canvas.setAttribute(data("active"), "false")
       let viewport = document.createElement(.div)
       viewport.className = "frame-viewport"
+      viewport.setAttribute("role", "region")
+      viewport.setAttribute("aria-label", "Frame image")
       viewport.setAttribute(data("dragging"), "false")
       let spinner = document.createElement(.div)
       spinner.className = "frame-spinner"
@@ -1647,6 +1651,8 @@
       // arrows pan by a wheel's travel, + and − zoom by a wheel's step about
       // the middle, 0 fits it again; a crop box's keys come first.
       vp.setAttribute("tabindex", "0")
+      if !vp.hasAttribute("role") { vp.setAttribute("role", "region") }
+      if !vp.hasAttribute("aria-label") { vp.setAttribute("aria-label", "Frame image") }
       viewportListeners.append(("keydown", vp.addEventListener(.keydown) { [self] e in
         if cropKey(e.key, shift: e.shiftKey) {
           e.preventDefault()
@@ -1668,6 +1674,13 @@
         e.preventDefault()
         e.stopPropagation()
       }))
+    }
+
+    /// Updates the viewport's accessible name to reflect the shown canvas label.
+    func setAccessibleLabel(_ label: String) {
+      let trimmed = stringTrim(label)
+      let name = stringIsEmpty(trimmed) ? "Frame image" : stringJoin(["Frame ", trimmed], separator: "")
+      viewport?.setAttribute("aria-label", name)
     }
 
     /// `value`, clamped to the fit and the actual size, about a point of

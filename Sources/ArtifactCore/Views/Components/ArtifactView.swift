@@ -5102,7 +5102,9 @@
       var n = total
       while n >= 10 { n /= 10; digits += 1 }
       pageInput?.setAttribute("size", intToString(digits))
-      frameLabelEl?.textContent = label(of: frameIndex)
+      let frameLabel = label(of: frameIndex)
+      frameLabelEl?.textContent = frameLabel
+      shownFrame?.setAccessibleLabel(frameLabel)
       showParse(for: frameIndex)
       // The property AND the class. The pager greys itself with
       // `pagination-disabled`, so setting only the property left a working
