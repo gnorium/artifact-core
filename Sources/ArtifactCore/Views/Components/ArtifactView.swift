@@ -1116,16 +1116,8 @@
       // a type-area page's outer box is its leaf's size while any unfitted
       // line overhang remains visible rather than clipped mid-word by a
       // nested inner horizontal scroll container (`Title page (p. 1)`, 2026-12-01).
-      // Because the Parse pane is borderless white with no visible leaf edge
-      // or spine, distribute the leaf's horizontal margins symmetrically
-      // (`(left + right) / 2`, physical left/right for LTR, RTL, and TTB) so
-      // recto/verso gutter asymmetry never reads as lopsided centering while
-      // keeping total leaf width, fit scale, and Overlay scan registration
-      // identical.
       selector("&:not([data-reflow='true']) .artifact-markup .tei-page-text[data-type-area='true']") {
         overflowX(.visible)
-        CSS.Property("padding-left", "calc((var(--tei-type-area-left, 0) + var(--tei-type-area-right, 0)) / 2 * 1em)")
-        CSS.Property("padding-right", "calc((var(--tei-type-area-left, 0) + var(--tei-type-area-right, 0)) / 2 * 1em)")
       }
       selector("& .artifact-markup .code-view", "& .artifact-document-header .code-view", "& .artifact-xml-handoff .code-view") {
         padding(0)
