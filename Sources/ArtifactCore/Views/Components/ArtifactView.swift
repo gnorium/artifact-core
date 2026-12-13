@@ -6171,14 +6171,20 @@
     private func drawStructure() {
       let shown = overlayRegistered && (overlayOn || overlayLeaving) && !reflowOn
       for drawn in root.querySelectorAll(".artifact-markup .artifact-structure") {
-        if !shown { drawn.remove() }
+        if !shown {
+          drawn.remove()
+          drawn.forgetIfDetached()
+        }
       }
       guard shown, let layer = shownLayer(), let page = layer.closest(".tei-page") else { return }
       // The lines first: their registration (`registrationShift`) lays the figures too.
       let structure = currentStructure()
       let figures = figurePairs(layer, page: page)
       guard structure != nil || !figures.isEmpty else {
-        layer.querySelector(":scope > .artifact-structure")?.remove()
+        if let stale = layer.querySelector(":scope > .artifact-structure") {
+          stale.remove()
+          stale.forgetIfDetached()
+        }
         return
       }
       let key =
@@ -6189,7 +6195,10 @@
       {
         return
       }
-      layer.querySelector(":scope > .artifact-structure")?.remove()
+      if let stale = layer.querySelector(":scope > .artifact-structure") {
+        stale.remove()
+        stale.forgetIfDetached()
+      }
       func number(_ value: Double) -> String { doubleToString((value * 100).rounded() / 100) }
       func rectangle(_ row: StructureRow, side: String, kind: String, state: String, index: Int = -1) -> String {
         stringJoin(

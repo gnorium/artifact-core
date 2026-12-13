@@ -57,7 +57,7 @@ struct ArtifactManifest {
       if b <= 0x20 || b == 0x7F { return false }
     }
     if bytes[0] == 47 {  // '/'
-      return bytes.count == 1 || bytes[1] != 47  // reject protocol-relative "//"
+      return bytes.count == 1 || (bytes[1] != 47 && bytes[1] != 92)  // reject protocol-relative "//" and "/\"
     }
     func asciiLower(_ b: UInt8) -> UInt8 {
       (b >= 65 && b <= 90) ? (b + 32) : b
@@ -68,7 +68,8 @@ struct ArtifactManifest {
         if asciiLower(bytes[i]) != prefix[i] { return false }
       }
       let next = bytes[prefix.count]
-      return next != 47  // host must not start with '/'
+      // Host must not start with '/', '\', '?', or '#'
+      return next != 47 && next != 92 && next != 63 && next != 35
     }
     // "http://" or "https://"
     return hasScheme([104, 116, 116, 112, 58, 47, 47])
