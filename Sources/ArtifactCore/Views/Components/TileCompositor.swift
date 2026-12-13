@@ -24,10 +24,19 @@
   /// while tiles do not, the widest whole image the host serves stands in—
   /// zoomed in past it, the image is that image, larger, never a blank tile.
   final class TileCompositor: @unchecked Sendable {
+    /// Keys: a tile's by its scale factor, column and row; a whole image's
+    /// by its width; a plain image's alone. Pure `Int` payloads avoid both
+    /// WASM32 integer overflow/collisions and `String` hashing.
+    private enum TileKey: Hashable {
+      case plain
+      case whole(Int)
+      case tile(scale: Int, column: Int, row: Int)
+    }
+
     /// One image on the surface: a tile, the whole image at a width, or
     /// a plain image (a copy of what was sent).
     private final class Tile: @unchecked Sendable {
-      let key: Int
+      let key: TileKey
       /// Pixels across the whole image it gives; the higher, the nearer the
       /// top.
       let rank: Int
@@ -61,7 +70,7 @@
       var timeoutTimer: Int32 = -1
 
       init(
-        key: Int, rank: Int, kind: HostHealth.Kind, health: HostHealth, url: String, x: Int, y: Int, width: Int,
+        key: TileKey, rank: Int, kind: HostHealth.Kind, health: HostHealth, url: String, x: Int, y: Int, width: Int,
         height: Int, wholeWidth: Int, isCopy: Bool
       ) {
         self.key = key
@@ -78,30 +87,23 @@
       }
     }
 
-    /// Keys: a tile's by its scale factor, row and column; a whole image's
-    /// by its width, above every tile's; a plain image's alone. An
-    /// encoding, not a tuning: rows and columns below 10 000, scale factors
-    /// below 9.
-    private static let wholeKeyBase = 900_000_000
-    private static let plainKey = -1
-
     private var pyramid = TilePyramid(width: 1, height: 1)
     private var health: HostHealth?
     private var imageFormat = ServiceInfo.defaultFormat
 
     /// Every image on the surface, by key.
-    private var tiles: [Int: Tile] = [:]
+    private var tiles: [TileKey: Tile] = [:]
     /// The first copies' keys (fixed once asked for, but for one that
     /// fails).
-    private var copyKeys: [Int] = []
+    private var copyKeys: [TileKey] = []
     /// The keys the view needs to be settled, and the rank they are.
-    private var needed: [Int] = []
+    private var needed: [TileKey] = []
     private var neededRank = -1
     /// Whether the last view stood in a whole image for tiles the host is
     /// not answering: the finer images already shown stay over it.
     private var degraded = false
     /// The keys waiting for the host's breaker, in the order to ask.
-    private var queue: [Int] = []
+    private var queue: [TileKey] = []
     /// One group a rank, finer over coarser.
     private var rankGroups: [(rank: Int, group: DOM.Element)] = []
 
@@ -224,8 +226,10 @@
       readInfo()
     }
 
-    /// Whether this canvas's `info.json` is being read.
+    /// Whether this canvas's `info.json` is being read, and the generation it
+    /// belongs to so a stale callback never clears a newer canvas's read.
     private var readingInfo = false
+    private var infoGeneration = 0
 
     /// Reads the service's `info.json` where it is not yet read and no read
     /// is under way—again at a later view where its host's breaker held the
@@ -241,7 +245,9 @@
         return
       }
       readingInfo = true
+      let generation = infoGeneration
       ImageServices.read(base) { [self] info in
+        guard self.infoGeneration == generation else { return }
         readingInfo = false
         guard showing, stringEquals(TilePyramid.base(self.serviceID), base), let info else { return }
         imageFormat = info.format
@@ -266,11 +272,11 @@
         if host.gate(.whole, now: ImageServices.now) == .closed { continue }
         plainImage = image
         let tile = Tile(
-          key: Self.plainKey, rank: 0, kind: .whole, health: host, url: image, x: 0, y: 0, width: frameW,
+          key: .plain, rank: 0, kind: .whole, health: host, url: image, x: 0, y: 0, width: frameW,
           height: frameH, wholeWidth: 0, isCopy: true)
-        tiles[Self.plainKey] = tile
-        copyKeys = [Self.plainKey]
-        queue = [Self.plainKey]
+        tiles[.plain] = tile
+        copyKeys = [.plain]
+        queue = [.plain]
         pump()
         return
       }
@@ -365,6 +371,7 @@
       movedThisFrame = false
       movingSince = -1
       readingInfo = false
+      infoGeneration &+= 1
       dropTiles { _ in true }
       for entry in rankGroups { container?.removeChild(entry.group); entry.group.forgetIfDetached() }
       rankGroups = []
@@ -413,6 +420,13 @@
       window.devicePixelRatio > 0 ? window.devicePixelRatio : 1
     }
 
+    private static func safeCeilInt(_ value: Double) -> Int {
+      guard value.isFinite, value > 0 else { return 0 }
+      let rounded = value.rounded(.up)
+      if rounded >= Double(Int.max) { return Int.max }
+      return Int(rounded)
+    }
+
     /// The first copies' widths, the one to show first first: the size
     /// below the fit's, then the fit's—the narrowest the host serves at
     /// least as wide as the fit shows on this screen.
@@ -420,7 +434,7 @@
       pyramid: TilePyramid, viewportW: Double, viewportH: Double, health: HostHealth, now: Double
     ) -> [Int] {
       let fit = min(viewportW / Double(pyramid.width), viewportH / Double(pyramid.height))
-      let fitNeeded = Int((fit * devicePixelRatio * Double(pyramid.width)).rounded(.up))
+      let fitNeeded = safeCeilInt(fit * devicePixelRatio * Double(pyramid.width))
       guard let fitWidth = pyramid.wholeWidth(atLeast: fitNeeded, unusable: { health.isBad(width: $0, now: now) })
       else { return [] }
       var widths = [fitWidth]
@@ -436,11 +450,6 @@
       guard shown != spinnerShown else { return }
       spinnerShown = shown
       spinnerEl?.setAttribute(data("visible"), shown ? "true" : "false")
-    }
-
-    /// A tile's key: its scale factor, row and column.
-    private func tileKey(scale: Int, column: Int, row: Int) -> Int {
-      scale * 100_000_000 + (row + 1) * 10_000 + (column + 1)
     }
 
     /// Asks for what the view needs now and lets go of the requests it no
@@ -463,13 +472,13 @@
           copyKeys.append(requestWhole(width: width, health: health, isCopy: true))
         }
       }
-      let neededWidth = Int((zoom * Self.devicePixelRatio * Double(frameW)).rounded(.up))
+      let neededWidth = Self.safeCeilInt(zoom * Self.devicePixelRatio * Double(frameW))
       let inView =
         (Double(frameW) * zoom).rounded() <= pendingVW.rounded()
         && (Double(frameH) * zoom).rounded() <= pendingVH.rounded()
       let tileGate = health.gate(.tile, now: now)
-      var wanted: [Int] = []
-      var alongside: [Int] = []
+      var wanted: [TileKey] = []
+      var alongside: [TileKey] = []
       var rank = 0
       degraded = false
       let whole = pyramid.wholeWidth(atLeast: neededWidth, unusable: unusable)
@@ -526,13 +535,13 @@
       settle()
     }
 
-    private func contains(_ keys: [Int], _ key: Int) -> Bool {
+    private func contains(_ keys: [TileKey], _ key: TileKey) -> Bool {
       for candidate in keys where candidate == key { return true }
       return false
     }
 
-    private func requestWhole(width: Int, health: HostHealth, isCopy: Bool) -> Int {
-      let key = Self.wholeKeyBase + width
+    private func requestWhole(width: Int, health: HostHealth, isCopy: Bool) -> TileKey {
+      let key = TileKey.whole(width)
       ensure(
         Tile(
           key: key, rank: width, kind: .whole, health: health,
@@ -541,8 +550,8 @@
       return key
     }
 
-    private func requestTile(scale: Int, column: Int, row: Int, health: HostHealth) -> Int {
-      let key = tileKey(scale: scale, column: column, row: row)
+    private func requestTile(scale: Int, column: Int, row: Int, health: HostHealth) -> TileKey {
+      let key = TileKey.tile(scale: scale, column: column, row: row)
       let box = pyramid.region(scale: scale, column: column, row: row)
       // One pixel of its scale over the next tile's edge, where there is a
       // next tile: no seam of the copy beneath between them.
@@ -574,7 +583,7 @@
     private func pump() {
       guard showing else { return }
       let now = ImageServices.now
-      var waiting: [Int] = []
+      var waiting: [TileKey] = []
       for key in queue {
         guard let tile = tiles[key], !tile.started, !tile.loaded, !tile.failed else { continue }
         switch tile.health.gate(tile.kind, now: now) {
@@ -601,7 +610,7 @@
       tile.loadListener = element.addEventListener(.load) { [self] _ in answered(tile) }
       tile.errorListener = element.addEventListener(.error) { [self] _ in failed(tile, timedOut: false) }
       if !probe, let limit = tile.health.timeout(tile.kind) {
-        tile.timeoutTimer = window.setTimeout(limit) { [self] in
+        tile.timeoutTimer = window.setTimeout(HostHealth.clampedDelay(limit)) { [self] in
           tile.timeoutTimer = -1
           guard tile.started else { return }
           // Cancelled, so its connection is free for what would be answered.
@@ -644,7 +653,7 @@
       }
       tile.health.finished(tile.kind, outcome: .failed(after: elapsed), probe: tile.probe, now: now)
       tile.probe = false
-      if tile.key == Self.plainKey {
+      if tile.key == .plain {
         showNextImage()
         return
       }
@@ -691,7 +700,7 @@
         window.clearTimeout(changeTimer)
       }
       changeAt = then
-      changeTimer = window.setTimeout(then - now) { [self] in
+      changeTimer = window.setTimeout(HostHealth.clampedDelay(then - now)) { [self] in
         changeTimer = -1
         changeAt = -1
         flush()
@@ -720,7 +729,7 @@
     }
 
     private func dropTiles(where shouldDrop: (Tile) -> Bool) {
-      var dropped: [Int] = []
+      var dropped: [TileKey] = []
       for (key, tile) in tiles where shouldDrop(tile) {
         release(tile)
         dropped.append(key)

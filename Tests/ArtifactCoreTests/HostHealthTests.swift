@@ -150,4 +150,25 @@ final class HostHealthTests: XCTestCase {
     XCTAssertFalse(host.isBad(width: 2000, now: 10_001))
     XCTAssertNil(host.nextChange(now: 10_001))
   }
+
+  func testTimeoutsAndBackoffAreCappedBelow32BitSetTimeoutLimit() throws {
+    let host = HostHealth(name: "extreme")
+    // Skewed latencies whose raw Tukey log-fence would exceed 2^31 ms.
+    answer(host, .whole, [1, 1, 100_000, 1_000_000])
+    let timeout = try XCTUnwrap(host.timeout(.whole))
+    XCTAssertLessThanOrEqual(timeout, HostHealth.maximumTimeout)
+    XCTAssertLessThan(timeout, 2_147_483_647)
+
+    // Repeated failures must cap cooldown instead of overflowing setTimeout.
+    for i in 0..<40 {
+      host.began(.tile, probe: true)
+      _ = host.finished(.tile, outcome: .failed(after: 60_000), probe: true, now: Double(i) * 1000)
+    }
+    let reopen = try XCTUnwrap(host.reopensAt(.tile))
+    XCTAssertLessThanOrEqual(reopen - 39_000, HostHealth.maximumTimeout)
+    for _ in 0..<40 {
+      host.markBad(width: 1000, now: 0, after: 60_000)
+    }
+    XCTAssertLessThanOrEqual(try XCTUnwrap(host.nextChange(now: 0)), HostHealth.maximumTimeout)
+  }
 }

@@ -97,6 +97,15 @@ final class HostHealth: @unchecked Sendable {
   /// rounding of a computed retransmission timeout up to one second, so a
   /// host whose answers barely vary is not cut off by its own jitter.
   static let minimumTimeout = 1000.0
+  /// The most a measured timeout or backoff wait is, in milliseconds (24 h):
+  /// well below the browser 32-bit signed `setTimeout` limit (2_147_483_647 ms)
+  /// so a timer never overflows and wraps to 0 ms.
+  static let maximumTimeout = 86_400_000.0
+
+  static func clampedDelay(_ ms: Double) -> Double {
+    guard ms.isFinite else { return maximumTimeout }
+    return min(maximumTimeout, max(0, ms))
+  }
 
   let name: String
   /// Requests out now, of every class.
@@ -148,18 +157,20 @@ final class HostHealth: @unchecked Sendable {
     let times = samples(kind, minimum: Self.fenceSamples)
     guard !times.isEmpty else { return nil }
     var logs: [Double] = []
-    for time in times { logs.append(log(max(time, 1))) }
+    for time in times { logs.append(log(max(time.isFinite ? time : 1, 1))) }
     logs.sort()
     let first = Self.quantile(logs, 0.25)
     let third = Self.quantile(logs, 0.75)
-    return exp(third + Self.fenceReach * (third - first))
+    let raw = exp(third + Self.fenceReach * (third - first))
+    return raw.isFinite ? min(raw, Self.maximumTimeout) : Self.maximumTimeout
   }
 
   /// How long a request of the class may go unanswered: its fence, never
-  /// under `minimumTimeout`; nil for no limit of this page's.
+  /// under `minimumTimeout` and never over `maximumTimeout`; nil for no limit
+  /// of this page's.
   func timeout(_ kind: Kind) -> Double? {
     guard let fence = fence(kind) else { return nil }
-    return max(fence, Self.minimumTimeout)
+    return min(Self.maximumTimeout, max(fence, Self.minimumTimeout))
   }
 
   /// The class's median answer time (the host's, where the class has none);
@@ -266,10 +277,11 @@ final class HostHealth: @unchecked Sendable {
   private func open(_ kind: Kind, now: Double, after: Double) {
     let index = kind.rawValue
     opens[index] += 1
-    var coolDown = fence(kind) ?? max(after, 1)
+    let fallback = after.isFinite ? max(after, 1) : Self.minimumTimeout
+    var coolDown = min(Self.maximumTimeout, fence(kind) ?? fallback)
     var doublings = opens[index] - 1
-    while doublings > 0 {
-      coolDown *= 2
+    while doublings > 0 && coolDown < Self.maximumTimeout {
+      coolDown = min(Self.maximumTimeout, coolDown * 2)
       doublings -= 1
     }
     coolDowns[index] = coolDown
@@ -282,13 +294,14 @@ final class HostHealth: @unchecked Sendable {
   /// for again for the whole images' fence (or that time), doubled each time
   /// it fails again.
   func markBad(width: Int, now: Double, after: Double) {
-    let base = fence(.whole) ?? max(after, 1)
+    let fallback = after.isFinite ? max(after, 1) : Self.minimumTimeout
+    let base = min(Self.maximumTimeout, fence(.whole) ?? fallback)
     for index in badWidths.indices where badWidths[index].width == width {
       let failures = badWidths[index].failures + 1
       var wait = base
       var doublings = failures - 1
-      while doublings > 0 {
-        wait *= 2
+      while doublings > 0 && wait < Self.maximumTimeout {
+        wait = min(Self.maximumTimeout, wait * 2)
         doublings -= 1
       }
       badWidths[index].failures = failures
@@ -313,7 +326,7 @@ final class HostHealth: @unchecked Sendable {
   func nextChange(now: Double) -> Double? {
     var soonest: Double?
     func consider(_ time: Double) {
-      guard time > now else { return }
+      guard time.isFinite, time > now else { return }
       if let current = soonest, current <= time { return }
       soonest = time
     }

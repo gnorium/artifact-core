@@ -255,4 +255,20 @@ final class ViewerZoomTests: XCTestCase {
     XCTAssertEqual(laid * 64, (laid * 64).rounded(), accuracy: 1e-9, "a whole number of 64ths")
     XCTAssertEqual(ViewerZoom.layoutFloor(456), 456, accuracy: 1e-12)
   }
+
+  func testZeroZoomAndZeroFrameNeverProduceNaNOrInfinity() {
+    var surface = ViewerZoom.Surface()
+    surface.frameWidth = 1000
+    surface.frameHeight = 800
+    surface.viewportWidth = 500
+    surface.viewportHeight = 400
+    surface.minZoom = 0.5
+    surface.zoom = 0
+    XCTAssertNil(surface.region)
+    surface.zoom(to: 0.75, aboutX: 250, y: 200)
+    XCTAssertTrue(surface.panX.isFinite)
+    XCTAssertTrue(surface.panY.isFinite)
+    XCTAssertEqual(surface.zoom, 0.75, accuracy: 1e-12)
+    XCTAssertEqual(ViewerZoom.Surface.fit(frameWidth: 0, frameHeight: 800, viewportWidth: 500, viewportHeight: 400), 1)
+  }
 }

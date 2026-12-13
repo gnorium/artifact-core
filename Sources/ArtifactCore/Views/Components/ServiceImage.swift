@@ -105,6 +105,8 @@
     private var index = 0
     private var started: Double = 0
     private var probe = false
+    private var active = false
+    private var stopped = false
     private var loadListener: Int32 = -1
     private var errorListener: Int32 = -1
     private var timer: Int32 = -1
@@ -142,6 +144,7 @@
     public static func showLargest(_ image: DOM.Element, service: String, fallbackWidth: Int) -> ServiceImage {
       let shown = ServiceImage(image: image, service: service, measured: true)
       ImageServices.read(service) { info in
+        guard !shown.stopped else { return }
         if let info {
           shown.candidates = TilePyramid(width: info.width, height: info.height, info: info).wholeLadder
         } else {
@@ -160,6 +163,13 @@
 
     /// Lets go of its request, its listeners and its timer.
     public func stop() {
+      stopped = true
+      if active {
+        active = false
+        if measured { ImageServices.health(forURL: base).cancelled(.whole, probe: probe) }
+        probe = false
+        image.removeAttribute("src")
+      }
       unlisten()
       if timer >= 0 {
         window.clearTimeout(timer)
@@ -168,6 +178,7 @@
     }
 
     private func next() {
+      guard !stopped else { return }
       let health = ImageServices.health(forURL: base)
       let now = ImageServices.now
       while index < candidates.count, health.isBad(width: candidates[index], now: now) { index += 1 }
@@ -176,7 +187,7 @@
         // over (a thumbnail, not measured, is left empty).
         if measured, let then = health.nextChange(now: now) {
           index = 0
-          timer = window.setTimeout(then - now) { [self] in
+          timer = window.setTimeout(HostHealth.clampedDelay(then - now)) { [self] in
             timer = -1
             next()
           }
@@ -186,25 +197,28 @@
       if measured {
         switch health.gate(.whole, now: now) {
         case .closed:
-          if let then = health.nextChange(now: now) {
-            timer = window.setTimeout(then - now) { [self] in
-              timer = -1
-              next()
-            }
+          let delay = health.nextChange(now: now).map { HostHealth.clampedDelay($0 - now) } ?? HostHealth.minimumTimeout
+          timer = window.setTimeout(delay) { [self] in
+            timer = -1
+            next()
           }
           return
         case .probe: probe = true
         case .open: probe = false
         }
         started = now
+        active = true
         health.began(.whole, probe: probe)
         if !probe, let limit = health.timeout(.whole) {
-          timer = window.setTimeout(limit) { [self] in
+          timer = window.setTimeout(HostHealth.clampedDelay(limit)) { [self] in
             timer = -1
+            guard !stopped, active else { return }
             image.removeAttribute("src")
             finish(answered: false)
           }
         }
+      } else {
+        active = true
       }
       loadListener = image.addEventListener(.load) { [self] _ in finish(answered: true) }
       errorListener = image.addEventListener(.error) { [self] _ in finish(answered: false) }
@@ -222,7 +236,8 @@
     }
 
     private func finish(answered: Bool) {
-      guard loadListener >= 0 else { return }
+      guard !stopped, loadListener >= 0 else { return }
+      active = false
       unlisten()
       if timer >= 0 {
         window.clearTimeout(timer)
@@ -231,14 +246,16 @@
       let health = ImageServices.health(forURL: base)
       let now = ImageServices.now
       let width = candidates[index]
+      let wasProbe = probe
+      probe = false
       if answered {
         health.clearBad(width: width)
-        if measured { health.finished(.whole, outcome: .answered(latency: now - started), probe: probe, now: now) }
+        if measured { health.finished(.whole, outcome: .answered(latency: now - started), probe: wasProbe, now: now) }
         return
       }
       if measured {
         let elapsed = now - started
-        health.finished(.whole, outcome: .failed(after: elapsed), probe: probe, now: now)
+        health.finished(.whole, outcome: .failed(after: elapsed), probe: wasProbe, now: now)
         health.markBad(width: width, now: now, after: elapsed)
       }
       index += 1

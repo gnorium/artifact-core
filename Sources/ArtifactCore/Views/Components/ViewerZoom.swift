@@ -144,12 +144,13 @@ public enum ViewerZoom {
     public static func fit(
       frameWidth: Double, frameHeight: Double, viewportWidth: Double, viewportHeight: Double
     ) -> Double {
-      min(viewportWidth / frameWidth, viewportHeight / frameHeight)
+      guard frameWidth > 0, frameHeight > 0 else { return 1 }
+      return min(viewportWidth / frameWidth, viewportHeight / frameHeight)
     }
 
     /// What the surface shows now, nil until the image has a size.
     var region: Region? {
-      guard frameWidth > 0, frameHeight > 0, minZoom > 0 else { return nil }
+      guard frameWidth > 0, frameHeight > 0, minZoom > 0, zoom > 0 else { return nil }
       let width = frameWidth * zoom
       let height = frameHeight * zoom
       return Region(
@@ -214,8 +215,13 @@ public enum ViewerZoom {
     /// the viewport (which stays where it is under the pointer).
     public mutating func zoom(to value: Double, aboutX cx: Double, y cy: Double) {
       let newZoom = clamped(value)
-      panX = cx - (cx - panX) * (newZoom / zoom)
-      panY = cy - (cy - panY) * (newZoom / zoom)
+      if zoom > 0 {
+        panX = cx - (cx - panX) * (newZoom / zoom)
+        panY = cy - (cy - panY) * (newZoom / zoom)
+      } else {
+        panX = (viewportWidth - frameWidth * newZoom) / 2
+        panY = (viewportHeight - frameHeight * newZoom) / 2
+      }
       zoom = newZoom
       atFit = isFit(zoom)
       clampPan()

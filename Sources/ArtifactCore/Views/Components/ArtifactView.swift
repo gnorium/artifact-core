@@ -1478,6 +1478,7 @@
     /// One reader per viewer: a page may hold several (a record's rows each
     /// load their own), and a form may swap its viewer for another.
     private var instances: [Instance] = []
+    static var activeCount: Int { instance?.instances.count ?? 0 }
 
     public static func hydrateIfPresent() {
       guard document.querySelector(".artifact-view") != nil
@@ -1676,10 +1677,14 @@
       return parseInt(localStorage.getItem(storageKey()) ?? "") ?? 0
     }
 
-    /// The window and document listeners, so a reader whose viewer has left
-    /// the page can let go of them.
+    /// The window and document listeners, observers, and timers, so a reader
+    /// whose viewer has left the page can let go of them.
     private var keyDownListener: Int32 = -1
     private var fullscreenListener: Int32 = -1
+    private var paneResizeHandle: Int32 = -1
+    private var paneMutationHandle: Int32 = -1
+    private var manifestRetryTimer: Int32 = -1
+    private var wasFullscreen = false
     private let root: DOM.Element
 
     /// Whether the viewer is still on the page. A form that swaps its body
@@ -1687,11 +1692,42 @@
     var isInDocument: Bool { document.body.contains(root) }
 
     /// Let go of everything outside the viewer. The viewer's own listeners
-    /// went with it; the window's and the document's did not.
+    /// went with it; the window's, document's, observers', and timers' did not.
     func detach() {
-      window.removeEventListener(.keydown, keyDownListener)
-      document.removeEventListener(.fullscreenchange, fullscreenListener)
-      if selectionListener >= 0 { document.removeEventListener("selectionchange", selectionListener) }
+      if keyDownListener >= 0 {
+        window.removeEventListener(.keydown, keyDownListener)
+        keyDownListener = -1
+      }
+      if fullscreenListener >= 0 {
+        document.removeEventListener(.fullscreenchange, fullscreenListener)
+        fullscreenListener = -1
+      }
+      if selectionListener >= 0 {
+        document.removeEventListener("selectionchange", selectionListener)
+        selectionListener = -1
+      }
+      endPan()
+      cancelDrag()
+      if nearHandle >= 0 {
+        root.unobserveIntersection(nearHandle)
+        nearHandle = -1
+      }
+      if paneResizeHandle >= 0 {
+        parsePane?.unobserveResize(paneResizeHandle)
+        paneResizeHandle = -1
+      }
+      if paneMutationHandle >= 0 {
+        parsePane?.unobserveMutations(paneMutationHandle)
+        paneMutationHandle = -1
+      }
+      if let watch = leafWatch {
+        watch.leaf.unobserveResize(watch.handle)
+        leafWatch = nil
+      }
+      if manifestRetryTimer >= 0 {
+        window.clearTimeout(manifestRetryTimer)
+        manifestRetryTimer = -1
+      }
       if let placeholder = fillsWindowPlaceholder { placeholder.parentElement?.removeChild(placeholder) }
       fillsWindowPlaceholder = nil
       for canvas in frameViews { canvas.detach() }
@@ -2097,6 +2133,7 @@
       }
       guard let position = document.caretPositionFromPoint(x, y), let node = position.offsetNode else {
         setRegion(hover: nil)
+        markRegionLine(nil)
         return
       }
       for code in root.querySelectorAll(Self.rawCode) where !code.hasAttribute("data-code-editing") && code.contains(node) {
@@ -2281,7 +2318,19 @@
       node.replaceData(dragStart, dragLength, dragOriginal)
       let start = dragStart
       dragNode = nil
+      dragRegion = nil
       write(value, node: node, start: start, length: originalLength)
+    }
+
+    private func cancelDrag() {
+      guard let node = dragNode else { return }
+      node.replaceData(dragStart, dragLength, dragOriginal)
+      dragNode = nil
+      dragRegion = nil
+      dragOriginal = ""
+      dragStart = 0
+      dragLength = 0
+      drawRegion()
     }
 
     /// The arrows, with the caret in an editor's bbox value: 1 a press
@@ -2374,7 +2423,7 @@
         if frameIndex < serviceIDs.count { showFrame(frameIndex) }
         if overlayBeforeFramesOff {
           overlayBeforeFramesOff = false
-          if overlayApplies && !rawVisible && !reflowOn {
+          if overlayApplies && !codeShown && !reflowOn {
             pressOverlay(true)
             setOverlay(true)
           }
@@ -3503,7 +3552,7 @@
       guard let pane = parsePane else { return }
       // The fit follows the pane's size and the page's content: a page
       // fetched in, a page turned, the pane resized.
-      pane.observeResize { [self] _, _ in
+      paneResizeHandle = pane.observeResize { [self] _, _ in
         if let box = self.parsePane?.getBoundingClientRect() {
           if abs(box.width - self.lastPaneSize.width) < 0.5 && abs(box.height - self.lastPaneSize.height) < 0.5 {
             return
@@ -3512,7 +3561,7 @@
         }
         self.scheduleZoom()
       }
-      pane.observeMutations(childList: true, subtree: true) { [self] in self.scheduleZoom() }
+      paneMutationHandle = pane.observeMutations(childList: true, subtree: true) { [self] in self.scheduleZoom() }
       _ = pane.addEventListener("wheel", { [self] e in self.wheel(e) }, capture: false, passive: false)
       // A drag from the text selects it, as text is selected; a drag from
       // anywhere else (between lines, the margins, the ground) pans it, as
@@ -3956,7 +4005,7 @@
 
     /// Whether the two are matched now.
     private var syncs: Bool {
-      tracesFrame && !overlayOn && !overlayLeaving && syncOn && !reflowOn && !rawVisible && frameShown
+      tracesFrame && !overlayOn && !overlayLeaving && syncOn && !reflowOn && !codeShown && frameShown
         && shownFrame != nil
     }
 
@@ -4848,9 +4897,14 @@
     /// doubling waits while the viewer remains in the document.
     private func retryManifest(url: String) {
       guard isInDocument else { return }
+      if manifestRetryTimer >= 0 {
+        window.clearTimeout(manifestRetryTimer)
+        manifestRetryTimer = -1
+      }
       let delay = ArtifactManifest.retryDelay(after: manifestRetries)
       manifestRetries += 1
-      _ = window.setTimeout(delay) { [self] in
+      manifestRetryTimer = window.setTimeout(delay) { [self] in
+        self.manifestRetryTimer = -1
         guard self.isInDocument else { return }
         self.loadManifest(url: url)
       }
@@ -5020,6 +5074,9 @@
       canvas.onVertexEdit = { [self] index, x, y, done in
         self.vertexEdited(index, x: x, y: y, done: done)
       }
+      canvas.onEditCancel = { [self] in
+        self.cancelDrag()
+      }
       canvas.onNoImage = { [self] in self.showNoImage(ofService: service) }
       canvas.setCropping(mayCrop(service))
       canvas.onRegion = { [self] region in self.matchText(to: region) }
@@ -5120,10 +5177,20 @@
       let valStr = input.inputValue
       var page = 0
       var hasDigit = false
+      var overflowed = false
       for ch in valStr.utf8 {
         guard ch >= 48 && ch <= 57 else { continue }
         hasDigit = true
-        page = page * 10 + Int(ch - 48)
+        if !overflowed {
+          let (timesTen, mulOverflow) = page.multipliedReportingOverflow(by: 10)
+          let (next, addOverflow) = timesTen.addingReportingOverflow(Int(ch - 48))
+          if mulOverflow || addOverflow || next > total {
+            page = total
+            overflowed = true
+          } else {
+            page = next
+          }
+        }
       }
       // Invalid (empty, 0, non-numeric): snap input back to the current page (1-based)
       if !hasDigit || page < 1 {
@@ -5189,9 +5256,13 @@
       fullscreenListener = document.addEventListener(.fullscreenchange) { [self] _ in
         // A request taken as refused and granted after all: full screen
         // replaces the window-filling mode.
-        if document.isFullscreen && (fillsWindow || leavesWindow) { clearFillsWindow() }
-        labelFullscreenButton(entered: document.isFullscreen)
-        self.shownFrame?.refit()
+        let entered = isRootFullscreen
+        if entered && (fillsWindow || leavesWindow) { clearFillsWindow() }
+        if entered != wasFullscreen {
+          wasFullscreen = entered
+          labelFullscreenButton(entered: entered)
+          self.shownFrame?.refit()
+        }
       }
 
       // The reader's move into or out of the window ends with its
@@ -5235,6 +5306,8 @@
           setFillsWindow(false)
           return
         }
+        // Ignore modified shortcuts (Cmd/Ctrl/Alt + Arrow for browser history or word jump).
+        if e.metaKey || e.ctrlKey || e.altKey { return }
         // An arrow typed in a field moves its caret, never the pages: a
         // form may hold a viewer among its fields.
         // (Text typed in is `plaintext-only`: a quote's pane, a page's code.)
@@ -5245,9 +5318,21 @@
         if let target = e.target, let pane = target.closest(".artifact-markup, .frame-viewport"), pane.id == target.id {
           return
         }
+        // When multiple viewers share a page, scope page-turn arrows to the
+        // focused, fullscreen, or window-filling viewer.
+        if ArtifactHydration.activeCount > 1 && !fillsWindow && !isRootFullscreen {
+          let targetInside = e.target.map { root.contains($0) } ?? false
+          let focusInside = document.activeElement.map { root.contains($0) } ?? false
+          if !targetInside && !focusInside { return }
+        }
         if stringEquals(e.key, "ArrowLeft") { navigate(-1) }
         if stringEquals(e.key, "ArrowRight") { navigate(1) }
       }
+    }
+
+    private var isRootFullscreen: Bool {
+      guard let element = document.fullscreenElement else { return false }
+      return element.id == root.id || root.contains(element)
     }
 
     private var fullscreenButton: DOM.Element? { root.querySelector(".artifact-fullscreen-button") }
@@ -5284,7 +5369,7 @@
         setFillsWindow(false)
       } else if leavesWindow {
         setFillsWindow(true)
-      } else if document.isFullscreen {
+      } else if isRootFullscreen {
         document.exitFullscreen()
       } else if !document.fullscreenEnabled {
         setFillsWindow(true)
@@ -6194,7 +6279,7 @@
     /// Whether the word correspondence applies: the scan shown beside the
     /// rendered page, the overlay off.
     private var corresponds: Bool {
-      frameShown && !overlayOn && !overlayLeaving && !rawVisible && shownFrame != nil && !selectsSentences
+      frameShown && !overlayOn && !overlayLeaving && !codeShown && shownFrame != nil && !selectsSentences
     }
 
     /// Whether a form's Source box selects a sentence in this reader (user,

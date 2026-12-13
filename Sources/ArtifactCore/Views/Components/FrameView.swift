@@ -420,6 +420,10 @@
     /// The window's listeners while a drag is under way, and only then.
     private var mouseMoveListener: Int32 = -1
     private var mouseUpListener: Int32 = -1
+    private var blurListener: Int32 = -1
+    private var dragEditing = false
+    private var resizeHandle: Int32 = -1
+    private var viewportListeners: [(type: StaticString, id: Int32)] = []
 
     /// Whether a drag draws a crop box rather than pans (a host's call, on
     /// an attached image), the box in image pixels (width 0: none), the
@@ -473,6 +477,9 @@
     /// Told the vertex, its x and y (0–1000, whole) as one is dragged,
     /// `true` once the drag ends.
     var onVertexEdit: ((Int, Int, Int, Bool) -> Void)?
+    /// Told when an edit drag is aborted (canvas hidden, detached, or window
+    /// blurred before mouseup) so live DOM mutations can be reverted.
+    var onEditCancel: (() -> Void)?
     /// What a drag on the box does: draws a new one, moves it, or resizes
     /// it from the corner it holds still (`anchorX`, `anchorY`).
     private enum CropDrag { case draw, move, resize }
@@ -497,7 +504,7 @@
       // held its size as the overlay's panes parted). An image put away
       // measures nothing, and some browsers call back on scroll with the
       // size unchanged.
-      vp?.observeResize { [self] w, h in
+      resizeHandle = vp?.observeResize { [self] w, h in
         guard w > 0, h > 0 else { return }
         guard w != viewportW || h != viewportH else { return }
         // Moving with the overlay, it is the overlay's to place.
@@ -508,7 +515,7 @@
             frameWidth: surface.frameWidth, frameHeight: surface.frameHeight, viewportWidth: w, viewportHeight: h))
         guard frameW > 0, frameH > 0 else { return }
         updateTransform()
-      }
+      } ?? -1
       setupGestures()
     }
 
@@ -565,6 +572,18 @@
     /// Let go of everything outside the image.
     func detach() {
       endDrag()
+      if resizeHandle >= 0 {
+        viewport?.unobserveResize(resizeHandle)
+        resizeHandle = -1
+      }
+      if let vp = viewport {
+        for listener in viewportListeners where listener.id >= 0 {
+          vp.removeEventListener(listener.type, listener.id)
+        }
+      }
+      viewportListeners = []
+      zoomInput?.unbind()
+      zoomInput = nil
       compositor?.detach()
     }
 
@@ -722,7 +741,7 @@
       // its pan held to its viewport. Unheld, the blend aimed past where the
       // image then stops, and it jumped there once the overlay was off
       // (user, 2026-10-26).
-      let ownZoom = max(minZoom, min(max(maxZoom, own.zoom), own.zoom))
+      let ownZoom = max(minZoom, min(maxZoom, own.zoom))
       let width = Double(frameW) * ownZoom, height = Double(frameH) * ownZoom
       var ownX = viewportW / 2 - own.centerX * width
       var ownY = viewportH / 2 - own.centerY * height
@@ -747,7 +766,7 @@
     /// text's spot, matched.
     func showSpot(centerX: Double, centerY: Double, zoom value: Double) {
       guard frameW > 0, frameH > 0, minZoom > 0 else { return }
-      zoom = max(minZoom, min(max(maxZoom, value), value))
+      zoom = max(minZoom, min(maxZoom, value))
       atFit = surface.isFit(zoom)
       panX = viewportW / 2 - centerX * Double(frameW) * zoom
       panY = viewportH / 2 - centerY * Double(frameH) * zoom
@@ -1279,6 +1298,7 @@
     /// inside the image, the box around the polygon with it; told live and
     /// once more when the drag ends.
     private func beginVertex(_ index: Int) {
+      dragEditing = true
       viewport?.setAttribute(data("dragging"), "true")
       mouseMoveListener = window.addEventListener(.mousemove) { [self] e in
         let point = framePoint(clientX: e.clientX, clientY: e.clientY)
@@ -1286,8 +1306,12 @@
         onVertexEdit?(index, vertices[index * 2], vertices[index * 2 + 1], false)
       }
       mouseUpListener = window.addEventListener(.mouseup) { [self] _ in
+        dragEditing = false
         endDrag()
         onVertexEdit?(index, vertices[index * 2], vertices[index * 2 + 1], true)
+      }
+      blurListener = window.addEventListener("blur") { [self] _ in
+        endDrag()
       }
     }
 
@@ -1367,6 +1391,7 @@
         cropW = 0
         cropH = 0
       }
+      dragEditing = editing
       viewport?.setAttribute(data("dragging"), "true")
       mouseMoveListener = window.addEventListener(.mousemove) { [self] e in
         let point = framePoint(clientX: e.clientX, clientY: e.clientY)
@@ -1384,6 +1409,7 @@
         if editing { reportRegion(done: false) }
       }
       mouseUpListener = window.addEventListener(.mouseup) { [self] _ in
+        dragEditing = false
         endDrag()
         if editing {
           reportRegion(done: true)
@@ -1394,6 +1420,9 @@
           drawCrop()
           reportCrop()
         }
+      }
+      blurListener = window.addEventListener("blur") { [self] _ in
+        endDrag()
       }
     }
 
@@ -1448,9 +1477,14 @@
     private func endDrag() {
       if mouseMoveListener >= 0 { window.removeEventListener(.mousemove, mouseMoveListener) }
       if mouseUpListener >= 0 { window.removeEventListener(.mouseup, mouseUpListener) }
+      if blurListener >= 0 { window.removeEventListener("blur", blurListener) }
       mouseMoveListener = -1
       mouseUpListener = -1
+      blurListener = -1
+      let abortedEdit = dragEditing
+      dragEditing = false
       viewport?.setAttribute(data("dragging"), "false")
+      if abortedEdit { onEditCancel?() }
     }
 
     /// A single-finger touch pan in progress on the viewport.
@@ -1525,14 +1559,18 @@
 
     private func setupGestures() {
       guard let vp = viewport else { return }
-      _ = vp.addEventListener("touchstart", { [self] event in handleTouchStart(event) }, capture: false, passive: false)
-      _ = vp.addEventListener("touchmove", { [self] event in handleTouchMove(event) }, capture: false, passive: false)
-      _ = vp.addEventListener("touchend", { [self] event in handleTouchEnd(event) }, capture: false, passive: true)
-      _ = vp.addEventListener("touchcancel", { [self] event in handleTouchEnd(event) }, capture: false, passive: true)
+      viewportListeners.append(
+        ("touchstart", vp.addEventListener("touchstart", { [self] event in handleTouchStart(event) }, capture: false, passive: false)))
+      viewportListeners.append(
+        ("touchmove", vp.addEventListener("touchmove", { [self] event in handleTouchMove(event) }, capture: false, passive: false)))
+      viewportListeners.append(
+        ("touchend", vp.addEventListener("touchend", { [self] event in handleTouchEnd(event) }, capture: false, passive: true)))
+      viewportListeners.append(
+        ("touchcancel", vp.addEventListener("touchcancel", { [self] event in handleTouchEnd(event) }, capture: false, passive: true)))
 
-      vp.addEventListener(.mousedown) { [self] e in
+      viewportListeners.append(("mousedown", vp.addEventListener(.mousedown) { [self] e in
         e.preventDefault()
-        vp.focus(DOM.FocusOptions(preventScroll: true))
+        if !editing { vp.focus(DOM.FocusOptions(preventScroll: true)) }
         endDrag()
         if cropping, frameW > 0, frameH > 0 {
           // Focused above without a scroll; a second focus scrolled the
@@ -1574,10 +1612,13 @@
             updateTransform()
           }
         }
-      }
+        blurListener = window.addEventListener("blur") { [self] _ in
+          endDrag()
+        }
+      }))
 
       // The pointer over a box's corner or body says what a drag would do.
-      vp.addEventListener(.mousemove) { [self] e in
+      viewportListeners.append(("mousemove", vp.addEventListener(.mousemove) { [self] e in
         showReadout(clientX: e.clientX, clientY: e.clientY)
         guard mouseMoveListener < 0, cropping || editing else { return }
         let part = vertexAt(clientX: e.clientX, clientY: e.clientY) >= 0
@@ -1587,9 +1628,9 @@
         } else {
           vp.setAttribute(data("crop-hover"), part)
         }
-      }
+      }))
 
-      vp.addEventListener(.mouseleave) { [self] _ in readout?.setAttribute(.hidden, "") }
+      viewportListeners.append(("mouseleave", vp.addEventListener(.mouseleave) { [self] _ in readout?.setAttribute(.hidden, "") }))
 
       // The wheel, and Safari's trackpad pinch (WebKit's gesture events, not
       // the ctrl+wheel other browsers send, which the wheel zooms by): the
@@ -1606,7 +1647,7 @@
       // arrows pan by a wheel's travel, + and − zoom by a wheel's step about
       // the middle, 0 fits it again; a crop box's keys come first.
       vp.setAttribute("tabindex", "0")
-      vp.addEventListener(.keydown) { [self] e in
+      viewportListeners.append(("keydown", vp.addEventListener(.keydown) { [self] e in
         if cropKey(e.key, shift: e.shiftKey) {
           e.preventDefault()
           e.stopPropagation()
@@ -1626,7 +1667,7 @@
         }
         e.preventDefault()
         e.stopPropagation()
-      }
+      }))
     }
 
     /// `value`, clamped to the fit and the actual size, about a point of

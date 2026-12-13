@@ -132,4 +132,41 @@ final class TilePyramidTests: XCTestCase {
       serviceID: service, tileWidth: 512, scaleFactor: 2, x: 2, y: 0, frameWidth: 2346, frameHeight: 3140)
     XCTAssertEqual(url, service + "/2048,0,298,1024/149,/0/default.jpg")
   }
+
+  func testPrettyPrintedInfoJSONAndLargeDimensionArithmeticDoNotOverflow() throws {
+    let pretty = """
+      {
+        "width" : 60000,
+        "height" : 50000,
+        "maxArea" : 1000000000,
+        "sizes" : [
+          { "width" : 1000, "height" : 834 },
+          { "width" : 2000, "height" : 1667 }
+        ],
+        "tiles" : [
+          {
+            "width" : 512,
+            "scaleFactors" : [
+              1,
+              2,
+              4,
+              32
+            ]
+          }
+        ]
+      }
+      """
+    let info = try XCTUnwrap(ServiceInfo.parse(pretty))
+    XCTAssertEqual(info.width, 60_000)
+    XCTAssertEqual(info.height, 50_000)
+    XCTAssertEqual(info.tileWidth, 512)
+    XCTAssertEqual(info.scaleFactors, [1, 2, 4, 32])
+    XCTAssertEqual(info.sizes, [1000, 2000])
+    XCTAssertNil(ServiceInfo.leadingInt("99999999999999999999999999999"))
+    let huge = TilePyramid(width: 60_000, height: 50_000, info: info)
+    XCTAssertEqual(huge.height(atWidth: 60_000), 50_000)
+    XCTAssertFalse(huge.serves(width: 60_000))
+    XCTAssertTrue(huge.serves(width: 2000))
+    XCTAssertTrue(huge.visibleTiles(scale: 32, panX: -1e15, panY: 0, zoom: 1, viewportWidth: 800, viewportHeight: 600).isEmpty)
+  }
 }
