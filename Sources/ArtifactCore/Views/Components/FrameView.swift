@@ -1574,6 +1574,7 @@
         ("touchcancel", vp.addEventListener("touchcancel", { [self] event in handleTouchEnd(event) }, capture: false, passive: true)))
 
       viewportListeners.append(("mousedown", vp.addEventListener(.mousedown) { [self] e in
+        guard e.button == 0 else { return }
         e.preventDefault()
         if !editing { vp.focus(DOM.FocusOptions(preventScroll: true)) }
         endDrag()

@@ -1530,14 +1530,20 @@
     /// page's own pass. A viewer already reading is left alone, and a reader
     /// whose viewer has left the document lets go of the window it listened
     /// to—its arrow keys would otherwise turn the pages of nothing.
-    public static func hydrate(in root: DOM.Element) {
-      let hydration = instance ?? ArtifactHydration()
-      instance = hydration
+    /// Detaches any viewer whose root element has left the document.
+    public static func prune() {
+      guard let hydration = instance else { return }
       hydration.instances = hydration.instances.filter { reader in
         if reader.isInDocument { return true }
         reader.detach()
         return false
       }
+    }
+
+    public static func hydrate(in root: DOM.Element) {
+      let hydration = instance ?? ArtifactHydration()
+      instance = hydration
+      prune()
       // Skip unloaded placeholder shells (e.g. collapsed AttestationView and
       // RecordNodeView spinner frames whose parent has `data-loaded="false"`)
       // and hydrate visible viewers before off-screen ones so the reader on
@@ -1686,6 +1692,19 @@
     private var manifestRetryTimer: Int32 = -1
     private var wasFullscreen = false
     private let root: DOM.Element
+    /// Reused off-screen `<canvas>` and 2D context for ink/space measurement so
+    /// repeated overlays never leak detached elements in `loader.js`.
+    private var measureCanvas: DOM.Element?
+    private var measureContext2D: DOM.CanvasRenderingContext2D?
+
+    private func measurementContext() -> DOM.CanvasRenderingContext2D? {
+      if let ctx = measureContext2D { return ctx }
+      let canvas = measureCanvas ?? document.createElement("canvas")
+      measureCanvas = canvas
+      let ctx = canvas.getContext("2d")
+      measureContext2D = ctx
+      return ctx
+    }
 
     /// Whether the viewer is still on the page. A form that swaps its body
     /// takes the old viewer with it, and nothing tells the reader.
@@ -1730,6 +1749,9 @@
       }
       if let placeholder = fillsWindowPlaceholder { placeholder.parentElement?.removeChild(placeholder) }
       fillsWindowPlaceholder = nil
+      measureContext2D = nil
+      measureCanvas?.forgetIfDetached()
+      measureCanvas = nil
       for canvas in frameViews { canvas.detach() }
     }
 
@@ -2077,6 +2099,7 @@
       _ = root.addEventListener(
         .keydown,
         { [self] e in
+          guard !e.metaKey && !e.ctrlKey else { return }
           if self.nudge(key: e.key, shift: e.shiftKey, alt: e.altKey) {
             e.preventDefault()
             e.stopPropagation()
@@ -3117,7 +3140,7 @@
         // edition rows read it): the edge the scan is laid on across
         // (`OverlayRegistration.anchor`).
         var alignments: [StructureAlignment] = []
-        if let context = document.createElement("canvas").getContext("2d") {
+        if let context = measurementContext() {
           let walker = document.createTreeWalker(textBlockElement, DOM.NodeFilter.SHOW_TEXT)
           let range = document.createRange()
           while let next = walker.nextNode() {
@@ -3144,7 +3167,7 @@
         if textBlockElement.id != layer.id, let edges = textBlockElement.getBoundingClientRect() {
           ink.left = max(ink.left, edges.left)
           ink.right = min(ink.right, edges.right)
-          if let context = document.createElement("canvas").getContext("2d") {
+          if let context = measurementContext() {
             let style = window.getComputedStyle(textBlockElement)
             context.font =
               style.getPropertyValue("font-style") + " " + style.getPropertyValue("font-weight") + " "
@@ -4847,6 +4870,7 @@
     private func loadManifest(url: String) {
       // Read once a page, whichever reader asks first (`ManifestReads`).
       ManifestReads.read(url) { [self] jsonStr in
+        guard self.isInDocument else { return }
         let manifest = ArtifactManifest.parse(jsonStr)
         let first = manifestRetries == 0
         switch manifest.canvasSwitch {
@@ -5002,6 +5026,7 @@
       }
       if let shown = shownFrame, shown !== canvas { shown.hide() }
       shownFrame = canvas
+      canvas.setAccessibleLabel(label(of: idx))
       canvas.show(
         width: frameWidths[idx], height: frameHeights[idx], images: idx < plainImages.count ? plainImages[idx] : [],
         live: idx >= liveImages.count || liveImages[idx])
@@ -5693,7 +5718,7 @@
       let zones = scanLayout(of: page)
       guard !zones.isEmpty, let leadingRem = parseDouble(page.getAttribute(data("body-leading")) ?? ""),
         let scale = drawnScale(of: layer), let size = shownFrameSize, let map = scanToLayer(layer, drawnAt: scale),
-        let box = layer.getBoundingClientRect(), let context = document.createElement("canvas").getContext("2d")
+        let box = layer.getBoundingClientRect(), let context = measurementContext()
       else { return nil }
       // The body's leading in the layer's pixels: the body type's (the
       // type area's em) times the scale's leading in rem.

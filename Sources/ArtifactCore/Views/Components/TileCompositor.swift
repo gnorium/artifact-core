@@ -271,6 +271,7 @@
         let host = ImageServices.health(forURL: image)
         if host.gate(.whole, now: ImageServices.now) == .closed { continue }
         plainImage = image
+        health = host
         let tile = Tile(
           key: .plain, rank: 0, kind: .whole, health: host, url: image, x: 0, y: 0, width: frameW,
           height: frameH, wholeWidth: 0, isCopy: true)
@@ -281,6 +282,7 @@
         return
       }
       plainImage = ""
+      health = nil
       guard serviceAllowed else {
         // Nothing drawn: whoever waits for the view is told it has all it
         // will, and the reader that the page has no image.
@@ -381,6 +383,9 @@
       neededRank = -1
       degraded = false
       flushed = false
+      health = nil
+      plainImage = ""
+      laterImages = []
       settledCallbacks = []
       setSpinner(false)
     }
