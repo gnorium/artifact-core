@@ -22,6 +22,12 @@ struct ServiceInfo {
   /// The format every IIIF image service serves (the API requires `jpg`
   /// at every compliance level).
   static let defaultFormat = "jpg"
+  /// Smallest sane IIIF tile width in pixels: refuses degenerate `tileWidth: 1`
+  /// feeds from external `info.json` documents that would blow up tile grids.
+  static let minimumTileWidth = 64
+  /// Maximum tiles `visibleTiles` will allocate in one pass (256 covers a 4K
+  /// viewport at 256 px tiles with headroom while preventing OOM grids).
+  static let maxVisibleTiles = 256
 
   /// What `json` advertises; nil where it is not an `info.json` (a refusal,
   /// a network error the fetch bridge answers with an error object).
@@ -49,7 +55,7 @@ struct ServiceInfo {
     var tileWidth: Int?
     var factors: [Int] = []
     if let tilesRaw, let firstTile = jsonArrayElements(tilesRaw).first {
-      if let side = extractJSONInt(firstTile, key: "width"), side > 0 { tileWidth = side }
+      if let side = extractJSONInt(firstTile, key: "width"), side >= Self.minimumTileWidth { tileWidth = side }
       for (key, raw) in jsonObjectMembers(firstTile) where stringEquals(key, "scaleFactors") {
         for element in jsonArrayElements(raw) {
           if let value = leadingInt(element), value > 0 { factors.append(value) }
@@ -289,6 +295,10 @@ struct TilePyramid {
     let firstRow = Self.clampedFloorInt((0 - panY) / span, min: 0, max: rows)
     let lastRow = Self.clampedCeilInt((viewportHeight - panY) / span, min: 0, max: rows) - 1
     guard firstColumn <= lastColumn, firstRow <= lastRow else { return [] }
+    let colCount = lastColumn - firstColumn + 1
+    let rowCount = lastRow - firstRow + 1
+    let (tileCount, overflow) = colCount.multipliedReportingOverflow(by: rowCount)
+    guard !overflow, tileCount <= ServiceInfo.maxVisibleTiles else { return [] }
     let middleX = viewportWidth / 2 - panX
     let middleY = viewportHeight / 2 - panY
     var found: [(column: Int, row: Int, distance: Double)] = []

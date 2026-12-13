@@ -1141,13 +1141,15 @@
     /// The pointer's place in the 0–1000 space beside it, while a region
     /// is drawn and the pointer is on the image.
     private func showReadout(clientX: Double, clientY: Double) {
-      guard regionW > 0, regionH > 0, frameW > 0, frameH > 0, let rect = viewport?.getBoundingClientRect() else {
+      guard regionW > 0, regionH > 0, frameW > 0, frameH > 0, zoom > 0, zoom.isFinite,
+        let rect = viewport?.getBoundingClientRect()
+      else {
         readout?.setAttribute(.hidden, "")
         return
       }
       let x = (clientX - rect.x - panX) / zoom
       let y = (clientY - rect.y - panY) / zoom
-      guard x >= 0, y >= 0, x <= Double(frameW), y <= Double(frameH) else {
+      guard x.isFinite, y.isFinite, x >= 0, y >= 0, x <= Double(frameW), y <= Double(frameH) else {
         readout?.setAttribute(.hidden, "")
         return
       }
@@ -1218,7 +1220,9 @@
 
     /// The box in the 0–1000 space, rounded, kept inside it.
     private var cropBox1000: (x: Int, y: Int, w: Int, h: Int) {
-      guard frameW > 0, frameH > 0 else { return (0, 0, 0, 0) }
+      guard frameW > 0, frameH > 0, cropX.isFinite, cropY.isFinite, cropW.isFinite, cropH.isFinite else {
+        return (0, 0, 0, 0)
+      }
       let x = max(0, min(999, Int((cropX / Double(frameW) * 1000).rounded())))
       let y = max(0, min(999, Int((cropY / Double(frameH) * 1000).rounded())))
       let w = max(1, min(1000 - x, Int((cropW / Double(frameW) * 1000).rounded())))
@@ -1303,16 +1307,21 @@
     /// inside the image, the box around the polygon with it; told live and
     /// once more when the drag ends.
     private func beginVertex(_ index: Int) {
+      guard index >= 0, index * 2 + 1 < vertices.count else { return }
+      endDrag()
       dragEditing = true
       viewport?.setAttribute(data("dragging"), "true")
       mouseMoveListener = window.addEventListener(.mousemove) { [self] e in
+        guard index >= 0, index * 2 + 1 < vertices.count else { return }
         let point = framePoint(clientX: e.clientX, clientY: e.clientY)
         moveVertex(index, toX: point.x, y: point.y)
+        guard index * 2 + 1 < vertices.count else { return }
         onVertexEdit?(index, vertices[index * 2], vertices[index * 2 + 1], false)
       }
       mouseUpListener = window.addEventListener(.mouseup) { [self] _ in
         dragEditing = false
         endDrag()
+        guard index >= 0, index * 2 + 1 < vertices.count else { return }
         onVertexEdit?(index, vertices[index * 2], vertices[index * 2 + 1], true)
       }
       blurListener = window.addEventListener("blur") { [self] _ in
@@ -1323,7 +1332,9 @@
     /// Vertex `index` at a point of the image (pixels), whole in the
     /// 0–1000 space; the region's box and the crop box follow.
     private func moveVertex(_ index: Int, toX px: Double, y py: Double) {
-      guard index * 2 + 1 < vertices.count, frameW > 0, frameH > 0 else { return }
+      guard index >= 0, index * 2 + 1 < vertices.count, frameW > 0, frameH > 0, px.isFinite, py.isFinite else {
+        return
+      }
       vertices[index * 2] = max(0, min(1000, Int((px / Double(frameW) * 1000).rounded())))
       vertices[index * 2 + 1] = max(0, min(1000, Int((py / Double(frameH) * 1000).rounded())))
       if let box = MarkupRegion.box(around: vertices) {
@@ -1343,9 +1354,11 @@
 
     /// A point of the viewport in image pixels, kept on the image.
     private func framePoint(clientX: Double, clientY: Double) -> (x: Double, y: Double) {
+      guard zoom > 0, zoom.isFinite, frameW > 0, frameH > 0 else { return (0, 0) }
       let rect = viewport?.getBoundingClientRect()
       let x = (clientX - (rect?.x ?? 0) - panX) / zoom
       let y = (clientY - (rect?.y ?? 0) - panY) / zoom
+      guard x.isFinite, y.isFinite else { return (0, 0) }
       return (max(0, min(Double(frameW), x)), max(0, min(Double(frameH), y)))
     }
 
@@ -1375,6 +1388,7 @@
     /// A drag on the box: a handle resizes it, its body moves it, and
     /// anywhere else draws a new one.
     private func beginCrop(clientX: Double, clientY: Double, part: String) {
+      endDrag()
       let start = framePoint(clientX: clientX, clientY: clientY)
       cropStartX = start.x
       cropStartY = start.y

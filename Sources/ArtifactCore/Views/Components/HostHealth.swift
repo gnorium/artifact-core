@@ -101,6 +101,10 @@ final class HostHealth: @unchecked Sendable {
   /// well below the browser 32-bit signed `setTimeout` limit (2_147_483_647 ms)
   /// so a timer never overflows and wraps to 0 ms.
   static let maximumTimeout = 86_400_000.0
+  /// Rolling sample cap per request class so memory and fence sorting stay bounded.
+  static let maxLatencySamples = 256
+  /// Maximum distinct failed widths tracked per host.
+  static let maxBadWidths = 64
 
   static func clampedDelay(_ ms: Double) -> Double {
     guard ms.isFinite else { return maximumTimeout }
@@ -255,6 +259,9 @@ final class HostHealth: @unchecked Sendable {
         return true
       }
       latencies[index].append(latency)
+      if latencies[index].count > Self.maxLatencySamples * 2 {
+        latencies[index].removeFirst(latencies[index].count - Self.maxLatencySamples)
+      }
       return first && Self.hasFallback(kind)
     case let .failed(after):
       failures[index] += 1
@@ -294,6 +301,7 @@ final class HostHealth: @unchecked Sendable {
   /// for again for the whole images' fence (or that time), doubled each time
   /// it fails again.
   func markBad(width: Int, now: Double, after: Double) {
+    badWidths.removeAll { $0.until <= now }
     let fallback = after.isFinite ? max(after, 1) : Self.minimumTimeout
     let base = min(Self.maximumTimeout, fence(.whole) ?? fallback)
     for index in badWidths.indices where badWidths[index].width == width {
@@ -307,6 +315,13 @@ final class HostHealth: @unchecked Sendable {
       badWidths[index].failures = failures
       badWidths[index].until = now + wait
       return
+    }
+    if badWidths.count >= Self.maxBadWidths {
+      var oldestIndex = 0
+      for i in 1..<badWidths.count where badWidths[i].until < badWidths[oldestIndex].until {
+        oldestIndex = i
+      }
+      badWidths.remove(at: oldestIndex)
     }
     badWidths.append((width, now + base, 1))
   }

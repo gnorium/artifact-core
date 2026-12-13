@@ -1002,18 +1002,22 @@
       }
       // Before client hydration scales and centers a page (`applyPageScale`),
       // keep the raw unscaled 1:1 SSR markup hidden and suppress its premature
-      // scrollbar while script is active (`<html data-js>`), avoiding a zoomed-in
-      // left-aligned flash during HTML streaming and WASM startup. Unblocks
-      // automatically after 5s if hydration never completes; no-JS readers see
-      // the SSR markup immediately.
-      selector("[data-js] &:not([data-artifact-hydrated='true']):not([data-typed-text='true']) .artifact-markup") {
-        overflow(.hidden)
-        animation("artifact-hydrate-overflow 0s linear 5s 1 forwards")
+      // scrollbar while script is active (`<html data-js>`) and WASM has not
+      // failed (`data-wasm-status='failed'`), avoiding a zoomed-in left-aligned
+      // flash during HTML streaming and slow WASM downloads. Unblocks immediately
+      // if WASM reports `failed`, or after 45s as a safety cap; no-JS readers
+      // see the centered SSR markup immediately.
+      selector("&:not([data-artifact-hydrated='true']):not([data-typed-text='true']) .artifact-markup .tei-page") {
+        CSS.Property("margin-inline", "auto")
       }
-      selector("[data-js] &:not([data-artifact-hydrated='true']):not([data-typed-text='true']) .artifact-markup .tei-view") {
+      selector("[data-js]:not([data-wasm-status='failed']) &:not([data-artifact-hydrated='true']):not([data-typed-text='true']) .artifact-markup") {
+        overflow(.hidden)
+        animation("artifact-hydrate-overflow 0s linear 45s 1 forwards")
+      }
+      selector("[data-js]:not([data-wasm-status='failed']) &:not([data-artifact-hydrated='true']):not([data-typed-text='true']) .artifact-markup .tei-view") {
         visibility(.hidden)
         opacity(0)
-        animation("artifact-hydrate-reveal 0s linear 5s 1 forwards")
+        animation("artifact-hydrate-reveal 0s linear 45s 1 forwards")
       }
       keyframes("artifact-hydrate-overflow") {
         to { overflow(.auto) }
@@ -1924,8 +1928,16 @@
       showLayers()
       _ = raw?.addEventListener("toggle-button-update") { [self] (event: Event) in
         self.rawVisible = stringEquals(event.detail, "true")
-        self.overlayAside()
-        self.showLayers()
+        if self.rawVisible {
+          self.overlayAside()
+          self.showLayers()
+        } else {
+          // Restore the rendering layer before `overlayAside` re-enters the
+          // overlay, so `layerPlace()` measures the visible layer rather than a
+          // hidden `(0, 0, 0, 0)` box.
+          self.showLayers()
+          self.overlayAside()
+        }
         self.showQuote()
         // The XML and the header share the column (user, 2026-10-21): the
         // XML on turns the header off, by its own switch's press, so every
@@ -2585,11 +2597,19 @@
       }
       toggle.setAttribute("aria-pressed", on ? "true" : "false")
       toggle.querySelector("button")?.setAttribute("aria-pressed", on ? "true" : "false")
-      overlayAside()
-      // The overlay's structure is the unreflowed page's alone (`drawStructure`).
-      drawStructure()
-      // The grid of a page set in its type area is Reflow off's alone.
-      showLayers()
+      if on {
+        overlayAside()
+        // The overlay's structure is the unreflowed page's alone (`drawStructure`).
+        drawStructure()
+        // The grid of a page set in its type area is Reflow off's alone.
+        showLayers()
+      } else {
+        // Restore the unreflowed scaled page layout before `overlayAside`
+        // re-enters the overlay so `editionBefore` captures the true box.
+        showLayers()
+        overlayAside()
+        drawStructure()
+      }
     }
 
     private var rawVisible = false
@@ -2779,12 +2799,30 @@
     /// the text shows alone and the images switch is disabled; back on one
     /// with an image, the images show as the switch was left
     /// (`reflectCanvasShown`, user, 2026-10-17).
+    /// The active page's identifier when the overlay was entered, so turning
+    /// to a different page while the overlay is on invalidates the old page's
+    /// saved pre-overlay zoom, scroll, and box (`reflectPageParse`).
+    private var overlayPage = ""
+
+    private var activePageKey: String {
+      guard let page = root.querySelector(".artifact-markup .tei-page[data-active='true']") else { return "" }
+      let service = page.getAttribute(data("service-id")) ?? ""
+      return stringIsEmpty(service) ? (page.getAttribute("id") ?? "") : service
+    }
+
     private func reflectPageParse() {
       if overlayOn && !overlayApplies {
         pressOverlay(false)
         setOverlay(false)
       } else if overlayOn {
         overlayZoomed = false
+        let current = activePageKey
+        if !stringIsEmpty(current) && !stringEquals(current, overlayPage) {
+          overlayPage = current
+          beforeOverlay = (nil, true)
+          overlayScrollStart = (0, 0)
+          editionBefore = nil
+        }
         setOverlayRegistered(overlayZone() != nil)
       }
       reflectFrameShown()
@@ -2801,28 +2839,46 @@
         _ = self.currentStructure()
       }
       if on && !self.overlayOn {
+        let wasLeaving = self.overlayLeaving
         self.overlayTarget = ("", [], false, 0, .center)
         self.overlayZoomed = false
         self.overlayZoomStart = self.currentZoom()
-        self.overlayScrollStart = (self.parsePane?.scrollLeft ?? 0, self.parsePane?.scrollTop ?? 0)
         self.overlayZoomBegan = window.performance.now()
         self.overlayLeaving = false
-        self.beforeOverlay = self.storedZoom()
-        if let _ = self.overlayZone() {
-          // Laid by the page's text block, from what the text shows now,
-          // the pane's zoom and scroll kept for the way back; the image
-          // leaving from what it shows.
-          // The edition leaves from where the reader had it, in its pane,
-          // and comes back there; the image stays as its pane shows it.
-          self.overlayFrom = self.layerPlace()
-          if let from = self.overlayFrom, let paneBox = self.parsePane?.getBoundingClientRect() {
-            self.editionBefore = (from.zoom, from.x - paneBox.x, from.y - paneBox.y)
+        self.overlayPage = self.activePageKey
+        if wasLeaving {
+          // Re-entering overlay mid-exit: preserve the original pre-overlay
+          // zoom, scroll, and box rather than overwriting them with the
+          // mid-exit overlay coordinates.
+          if case .none = self.beforeOverlay {
+            self.beforeOverlay = self.leavingBefore ?? (nil, true)
           }
-          self.setOverlayRegistered(true)
+          if let _ = self.overlayZone() {
+            self.overlayFrom = self.layerPlace()
+            self.setOverlayRegistered(true)
+          } else {
+            self.setZoom(nil, atFit: true)
+          }
         } else {
-          // Without one, the text fits its whole page and the scan stays
-          // as the reader left it.
-          self.setZoom(nil, atFit: true)
+          self.overlayScrollStart = (self.parsePane?.scrollLeft ?? 0, self.parsePane?.scrollTop ?? 0)
+          self.beforeOverlay = self.storedZoom()
+          if let _ = self.overlayZone() {
+            // Laid by the page's text block, from what the text shows now,
+            // the pane's zoom and scroll kept for the way back; the image
+            // leaving from what it shows.
+            // The edition leaves from where the reader had it, in its pane,
+            // and comes back there; the image stays as its pane shows it.
+            self.overlayFrom = self.layerPlace()
+            if let from = self.overlayFrom, let paneBox = self.parsePane?.getBoundingClientRect() {
+              self.editionBefore = (from.zoom, from.x - paneBox.x, from.y - paneBox.y)
+            }
+            self.setOverlayRegistered(true)
+          } else {
+            // Without one, the text fits its whole page and the scan stays
+            // as the reader left it.
+            self.editionBefore = nil
+            self.setZoom(nil, atFit: true)
+          }
         }
       } else if !on, let before = self.beforeOverlay {
         self.leavingBefore = before
@@ -2852,12 +2908,15 @@
         guard self.overlayOn == on, self.overlayMotion == ticket, self.isInDocument else { return }
         self.applyZoom(about: nil)
         // Run until the motion has, and the panes' own move with it (its
-        // CSS transition starts a frame later): its end is then exact.
+        // CSS transition starts a frame later): its end is then exact. Use a
+        // half-pixel epsilon and a generous deadline so subpixel jitter at
+        // fractional DPR can never stall exit cleanup in `overlayLeaving`.
         let box = self.root.querySelector(".artifact-object")?.getBoundingClientRect()
         let size = (box?.width ?? 0, box?.height ?? 0)
-        let moving = size.0 != self.overlayPanes.0 || size.1 != self.overlayPanes.1
+        let moving = abs(size.0 - self.overlayPanes.0) > 0.5 || abs(size.1 - self.overlayPanes.1) > 0.5
         self.overlayPanes = size
-        if self.overlayProgress < 1 || moving {
+        let overdue = window.performance.now() - self.overlayZoomBegan >= OverlayMotion.milliseconds * 3
+        if (self.overlayProgress < 1 || moving) && !overdue {
           _ = window.requestAnimationFrame { frame() }
         } else if !on {
           // The panes apart at their normal sizes: the text at the
@@ -2878,6 +2937,8 @@
           self.setOverlayRegistered(false)
           if registered, let before = self.leavingBefore {
             self.setZoom(before.zoom, atFit: before.atFit)
+          } else if registered {
+            self.setZoom(nil, atFit: true)
           }
           self.applyZoom(about: nil)
           if registered, let pane = self.parsePane {
@@ -2889,6 +2950,7 @@
           }
           self.leavingBefore = nil
           self.editionBefore = nil
+          self.overlayPage = ""
         } else {
           // Back on the scan: an edition that faded out as a pane took its
           // place has faded back in (`overlayAside`).
@@ -3014,6 +3076,11 @@
       root.setAttribute(data("overlay-registered"), registered ? "true" : "false")
       if !registered {
         overlayFrom = nil
+        overlayWarp = nil
+        for scaleBox in root.querySelectorAll(".artifact-markup [data-page-scale='true']") {
+          _ = scaleBox.style.removeProperty("transform")
+          _ = scaleBox.style.removeProperty("transform-origin")
+        }
       }
     }
 
@@ -3393,8 +3460,15 @@
       } else {
         // Out: from where it lay on the image back to where the reader had
         // it in its pane (`editionBefore`), the pane sliding back on the
-        // same clock.
-        let back = editionBefore.map { (zoom: $0.zoom, x: paneBox.x + $0.x - origin.x, y: paneBox.y + $0.y - origin.y) } ?? from
+        // same clock. When `editionBefore` is absent (e.g., after turning pages
+        // while Overlay was on), slide toward the centered fit in the pane
+        // rather than freezing at the 100%-wide overlay coordinates (`from`).
+        let fittedBack = (
+          zoom: fit,
+          x: max(0.0, (room.width - natural.width * fit) / 2),
+          y: max(0.0, (room.height - natural.height * fit) / 2)
+        )
+        let back = editionBefore.map { (zoom: $0.zoom, x: paneBox.x + $0.x - origin.x, y: paneBox.y + $0.y - origin.y) } ?? fittedBack
         view = (between(from.zoom, back.zoom), between(from.x, back.x), between(from.y, back.y))
       }
       scaleBox.style.setProperty("width", doubleToString(natural.width * view.zoom) + "px")
