@@ -128,11 +128,15 @@
     private var loadListener: Int32 = -1
     private var errorListener: Int32 = -1
     private var timer: Int32 = -1
+    private let onExhausted: (@Sendable () -> Void)?
 
-    private init(image: DOM.Element, service: String, measured: Bool) {
+    private init(
+      image: DOM.Element, service: String, measured: Bool, onExhausted: (@Sendable () -> Void)? = nil
+    ) {
       self.image = image
       self.base = TilePyramid.base(service)
       self.measured = measured
+      self.onExhausted = onExhausted
     }
 
     /// A thumbnail `deviceWidth` device pixels wide: the narrowest size the
@@ -140,8 +144,10 @@
     /// it advertises (the reader reads it for the page on screen); else that
     /// width itself, which any service past IIIF's level 0 answers.
     @discardableResult
-    public static func showThumbnail(_ image: DOM.Element, service: String, deviceWidth: Int) -> ServiceImage {
-      let shown = ServiceImage(image: image, service: service, measured: false)
+    public static func showThumbnail(
+      _ image: DOM.Element, service: String, deviceWidth: Int, onExhausted: (@Sendable () -> Void)? = nil
+    ) -> ServiceImage {
+      let shown = ServiceImage(image: image, service: service, measured: false, onExhausted: onExhausted)
       let wanted = max(1, deviceWidth)
       if let info = ImageServices.info(of: service) {
         let ladder = TilePyramid(width: info.width, height: info.height, info: info).wholeLadder
@@ -159,8 +165,10 @@
     /// each time one fails; where what it advertises cannot be read,
     /// `fallbackWidth` (the device pixels it is shown across) and its halves.
     @discardableResult
-    public static func showLargest(_ image: DOM.Element, service: String, fallbackWidth: Int) -> ServiceImage {
-      let shown = ServiceImage(image: image, service: service, measured: true)
+    public static func showLargest(
+      _ image: DOM.Element, service: String, fallbackWidth: Int, onExhausted: (@Sendable () -> Void)? = nil
+    ) -> ServiceImage {
+      let shown = ServiceImage(image: image, service: service, measured: true, onExhausted: onExhausted)
       ImageServices.read(service) { info in
         guard !shown.stopped else { return }
         if let info {
@@ -220,6 +228,8 @@
             timer = -1
             next()
           }
+        } else {
+          onExhausted?()
         }
         return
       }

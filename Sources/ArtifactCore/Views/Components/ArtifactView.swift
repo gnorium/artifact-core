@@ -1757,8 +1757,12 @@
         window.clearTimeout(manifestRetryTimer)
         manifestRetryTimer = -1
       }
-      if let placeholder = fillsWindowPlaceholder { placeholder.parentElement?.removeChild(placeholder) }
+      if let placeholder = fillsWindowPlaceholder {
+        placeholder.parentElement?.removeChild(placeholder)
+        placeholder.forgetIfDetached()
+      }
       fillsWindowPlaceholder = nil
+      xmlHandoff(false)
       measureContext2D = nil
       measureCanvas?.forgetIfDetached()
       measureCanvas = nil
@@ -2048,7 +2052,10 @@
     /// laid out where they will rest), gone once it has landed and the
     /// column shows the page's own.
     private func xmlHandoff(_ on: Bool) {
-      for old in root.querySelectorAll(".artifact-xml-handoff") { old.remove() }
+      for old in root.querySelectorAll(".artifact-xml-handoff") {
+        old.remove()
+        old.forgetIfDetached()
+      }
       guard on, let viewport = root.querySelector(".artifact-markup-viewport"),
         let page = root.querySelector(".artifact-markup .tei-page[data-active='true']"),
         let code = page.querySelector("[data-layer='" + (translatable && translationVisible ? "translated-markup" : "markup") + "']")
@@ -3058,6 +3065,13 @@
     /// centered line across; the page's place on the scan is noise, its
     /// lines' places to one another are the typesetting.
     private var registrationShift: (key: String, dx: Double, dy: Double) = ("", 0, 0)
+    private var structureGeneration = 0
+
+    private func invalidateStructure() {
+      structure = nil
+      registrationShift = ("", 0, 0)
+      structureGeneration += 1
+    }
 
     /// The shown layer's size unzoomed, its scale box's.
     private func naturalSize(of layer: DOM.Element) -> (width: Double, height: Double)? {
@@ -3206,6 +3220,7 @@
           let handle = image.addEventListener("load", { [self] _ in
             guard self.isInDocument else { return }
             self.overlayTarget = ("", [], false, 0, .center)
+            self.invalidateStructure()
             self.scheduleZoom()
           }, capture: false, passive: true)
           figureLoadListeners.append((image, handle))
@@ -3220,9 +3235,12 @@
           let range = document.createRange()
           while let next = walker.nextNode() {
             guard let node = next as? DOM.Text, let parent = node.parentElement else { continue }
-            measureInk(of: node, in: parent, context: context, range: range, into: &ink)
+            let lines = inkLines(of: node, in: parent, context: context, range: range)
+            for line in lines {
+              ink.take(left: line.left, top: line.top, right: line.right, bottom: line.bottom)
+            }
             let alignment = Self.alignment(of: window.getComputedStyle(parent))
-            for _ in inkLines(of: node, in: parent, context: context, range: range) { alignments.append(alignment) }
+            for _ in lines { alignments.append(alignment) }
           }
         }
         for drawn in textBlockElement.querySelectorAll(".tei-rule, .tei-figure-image, .tei-figure-drawing > svg, .tei-box") {
@@ -3644,6 +3662,7 @@
         // Its text block, measured once a page (`textBlock`), measured
         // again: the one kept was the leaf's before.
         self.overlayTarget = ("", [], false, 0, .center)
+        self.invalidateStructure()
         if self.storedZoom().atFit {
           self.scheduleZoom()
         } else if self.syncs, let region = self.shownFrame?.region {
@@ -4982,7 +5001,13 @@
             root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "0"))
             return
           }
-          if frameIndex < serviceIDs.count { startService = serviceIDs[frameIndex] }
+          manifestFailed = false
+          if frameIndex < serviceIDs.count && !stringIsEmpty(serviceIDs[frameIndex]) {
+            startService = serviceIDs[frameIndex]
+          } else {
+            startService = ""
+            startFrame = frameIndex
+          }
           serviceIDs = []
           frameWidths = []
           frameHeights = []
@@ -5621,7 +5646,10 @@
       root.removeAttribute(data("fills-window"))
       root.removeAttribute(data("fills-window-moving"))
       _ = root.style.removeProperty("transform")
-      if let placeholder = fillsWindowPlaceholder { placeholder.parentElement?.removeChild(placeholder) }
+      if let placeholder = fillsWindowPlaceholder {
+        placeholder.parentElement?.removeChild(placeholder)
+        placeholder.forgetIfDetached()
+      }
       fillsWindowPlaceholder = nil
       lowerFromTopLayer()
       shownFrame?.refit()
@@ -6189,7 +6217,7 @@
       }
       let key =
         (page.getAttribute(data("service-id")) ?? "") + " " + (layer.getAttribute(data("layer")) ?? "") + " "
-        + intToString(figures.count)
+        + intToString(figures.count) + " " + intToString(structureGeneration)
       if let drawn = layer.querySelector(":scope > .artifact-structure"),
         stringEquals(drawn.getAttribute(data("key")) ?? "", key)
       {
