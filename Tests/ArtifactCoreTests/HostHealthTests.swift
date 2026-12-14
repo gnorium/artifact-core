@@ -171,4 +171,20 @@ final class HostHealthTests: XCTestCase {
     }
     XCTAssertLessThanOrEqual(try XCTUnwrap(host.nextChange(now: 0)), HostHealth.maximumTimeout)
   }
+
+  func testRecoveryResetsFailureHistorySoToleranceDoesNotInvert() {
+    let host = HostHealth(name: "flapping")
+    // Open breaker and accumulate many failures during an outage.
+    XCTAssertTrue(fail(host, .whole, times: 5, after: 500, now: 1_000))
+    for i in 0..<50 {
+      host.began(.whole, probe: false)
+      _ = host.finished(.whole, outcome: .failed(after: 500), probe: false, now: 1_100 + Double(i))
+    }
+    // Probe succeeds and closes the breaker.
+    host.began(.whole, probe: true)
+    XCTAssertTrue(host.finished(.whole, outcome: .answered(latency: 300), probe: true, now: 10_000))
+    // Tolerance must restart from a clean post-recovery baseline (3 for 1 answer, 0 failures),
+    // not jump to ~80+ consecutive failures from the prior outage's failures.
+    XCTAssertEqual(host.tolerance(.whole), 3)
+  }
 }

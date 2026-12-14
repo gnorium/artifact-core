@@ -252,9 +252,12 @@ final class HostHealth: @unchecked Sendable {
       streak[index] = 0
       if openedAt[index] >= 0 {
         // The host answers again: what was measured while it failed is
-        // let go.
+        // let go, and failure/answer counts reset to a clean baseline so
+        // earlier outages do not inflate post-recovery tolerance.
         openedAt[index] = -1
         opens[index] = 0
+        failures[index] = 0
+        answered[index] = 1
         latencies[index] = [latency]
         return true
       }

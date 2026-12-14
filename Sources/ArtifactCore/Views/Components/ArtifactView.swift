@@ -3773,11 +3773,14 @@
           guard !self.rawVisible else { return }
           e.preventDefault()
           guard let pane = self.parsePane, let box = pane.getBoundingClientRect() else { return }
+          // A gesture with no pointer (a touch screen's) pinches about the pane's middle.
+          let x = e.clientX == e.clientX ? e.clientX - box.x : box.width / 2
+          let y = e.clientY == e.clientY ? e.clientY - box.y : box.height / 2
           if self.overlayRests {
-            self.zoomOverlay(to: self.gestureStartZoom * e.webKitGestureScale, about: (e.clientX - box.x, e.clientY - box.y))
+            self.zoomOverlay(to: self.gestureStartZoom * e.webKitGestureScale, about: (x, y))
           }
           guard !self.overlayLocked else { return }
-          self.zoom(to: self.gestureStartZoom * e.webKitGestureScale, about: (e.clientX - box.x, e.clientY - box.y))
+          self.zoom(to: self.gestureStartZoom * e.webKitGestureScale, about: (x, y))
         }, capture: false, passive: false)
       _ = pane.addEventListener("gestureend", { [self] e in if !self.rawVisible { e.preventDefault() } }, capture: false, passive: false)
       applyZoom(about: nil)
