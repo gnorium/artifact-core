@@ -1482,7 +1482,11 @@
     /// One reader per viewer: a page may hold several (a record's rows each
     /// load their own), and a form may swap its viewer for another.
     private var instances: [Instance] = []
-    static var activeCount: Int { instance?.instances.count ?? 0 }
+    static var activeCount: Int {
+      var count = 0
+      for reader in instance?.instances ?? [] where reader.isInDocument { count += 1 }
+      return count
+    }
 
     public static func hydrateIfPresent() {
       guard document.querySelector(".artifact-view") != nil
@@ -5448,6 +5452,11 @@
       }
 
       keyDownListener = window.addEventListener(.keydown) { [self] e in
+        guard self.isInDocument else {
+          ArtifactHydration.prune()
+          return
+        }
+        if e.defaultPrevented { return }
         // Escape leaves the window-filling mode, as it leaves full screen.
         if fillsWindow && stringEquals(e.key, "Escape") {
           e.preventDefault()
