@@ -5969,7 +5969,33 @@
         }
         return rows
       }
-      let scanMain = scanRows(mainLines)
+      // Gap-only lines (`<lb facs="#…"/><gap/>` with no transcribed ink, e.g. Hamlet Q1 p. 4, 18, 56
+      // trimmed running heads) render zero ink in the edition: suppress matching scan rows before
+      // registration and pairing (mirroring Python's `structure_check._gap_only_zones`).
+      var gapZones: [StructureRow] = []
+      for gap in layer.querySelectorAll(".tei-line-gap[data-zone]") {
+        let corners = stringSplit(gap.getAttribute(data("zone")) ?? "", separator: " ").compactMap { parseDouble($0) }
+        guard corners.count == 4 else { continue }
+        let points = laidPoints([
+          corners[0], corners[1], corners[2], corners[1], corners[2], corners[3], corners[0], corners[3],
+        ])
+        gapZones.append(bounds(points))
+      }
+      func isGapOnly(_ row: StructureRow) -> Bool {
+        guard !gapZones.isEmpty else { return false }
+        let area = max(0, row.right - row.left) * max(0, row.bottom - row.top)
+        guard area > 0 else { return false }
+        for zone in gapZones {
+          let overlapW = max(0, min(row.right, zone.right) - max(row.left, zone.left))
+          let overlapH = max(0, min(row.bottom, zone.bottom) - max(row.top, zone.top))
+          if overlapW * overlapH >= 0.5 * area { return true }
+        }
+        return false
+      }
+      if !gapZones.isEmpty {
+        mainLines = mainLines.filter { !isGapOnly($0.box) }
+      }
+      var scanMain = scanRows(mainLines)
 
       // The edition's: each line's ink in the layer's own pixels, side by
       // side one row; each block the box around its lines.
@@ -6027,6 +6053,16 @@
           for row in rows { box = box.joined(row) }
           notes.append((box, rows, sides))
         }
+      }
+      // A page whose only rendered text sits in `.tei-text-block` (no `.tei-margin` notes, e.g. a
+      // binding/spine `<note type="binding">` filed before `base_tei` marked non-owner set-apart
+      // blocks as `subtype="main"`) pairs against its measured block(s) rather than reporting
+      // simultaneous green extra + red missing boxes.
+      if scanMain.isEmpty, !editionMain.isEmpty, notes.isEmpty, !marginBlocks.isEmpty {
+        var promoted: [ScanRow] = []
+        for block in marginBlocks { promoted += block.lines }
+        scanMain = scanRows(promoted.filter { !isGapOnly($0.box) })
+        marginBlocks = []
       }
       // Each scan block of marginalia goes to the edition's note nearest it
       // on its side of the type area (gnorium-python `layout_measure.side`: the
