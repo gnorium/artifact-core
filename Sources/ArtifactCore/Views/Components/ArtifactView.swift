@@ -1870,6 +1870,7 @@
       // A windowed reader's host has drawn a pane: show it if it is the
       // page on screen, its layers as the switches stand.
       _ = root.addEventListener("artifact-markup-added") { [self] _ in
+        self.wordLinks = nil
         for pane in self.parsePanes {
           let index = parseInt(pane.dataset["page-index"] ?? "") ?? -1
           if self.manifestFailed, index >= 0, index < self.serviceIDs.count, stringIsEmpty(self.serviceIDs[index]) {
@@ -3876,8 +3877,10 @@
           self.panStart = (e.clientX, e.clientY, 0, 0)
         }
         panUpListener = window.addEventListener(.mouseup) { [self] _ in
+          let wasClick = !self.panMoved
           self.panStart = nil
           self.endPan()
+          if wasClick { self.clearParseSelection() }
         }
         panBlurListener = window.addEventListener("blur") { [self] _ in
           self.panStart = nil
@@ -3913,12 +3916,24 @@
         self.matchFrame()
       }
       panUpListener = window.addEventListener(.mouseup) { [self] _ in
+        let wasClick = !self.panMoved
         self.panStart = nil
         self.endPan()
+        if wasClick { self.clearParseSelection() }
       }
       panBlurListener = window.addEventListener("blur") { [self] _ in
         self.panStart = nil
         self.endPan()
+      }
+    }
+
+    /// Clears a non-collapsed browser text selection touching `parsePane`
+    /// when the user clicks empty whitespace inside the Parse pane (since
+    /// `beginPan` prevents default on `mousedown`).
+    private func clearParseSelection() {
+      guard let pane = parsePane, let selection = window.getSelection(), !selection.isCollapsed else { return }
+      if selection.containsNode(pane, allowPartialContainment: true) {
+        selection.removeAllRanges()
       }
     }
 
@@ -4500,6 +4515,7 @@
         scaleBox.style.setProperty("overflow", "visible")
         parent.insertBefore(scaleBox, layer)
         scaleBox.appendChild(layer)
+        root.dispatchEvent(CustomEvent(type: "artifact-layer-reparented", detail: "", bubbles: true))
       }
       let ratio = frameIndex < frameWidths.count && frameIndex < frameHeights.count
         && frameWidths[frameIndex] > 0 && frameHeights[frameIndex] > 0
@@ -5722,10 +5738,11 @@
         scheduleZoom()
         return
       }
+      self.wordLinks = nil
       var matched = false
       for pane in parsePanes {
         let id = pane.dataset["service-id"] ?? ""
-        let isActive = !stringIsEmpty(service) && stringEquals(id, service)
+        let isActive = !matched && !stringIsEmpty(service) && stringEquals(id, service)
         if isActive { matched = true }
         pane.setAttribute(data("active"), isActive ? "true" : "false")
       }
@@ -5734,9 +5751,12 @@
       // place where the markup is windowed, which a pane not drawn yet
       // leaves with none active, for the host to fetch.
       if !matched {
+        var fallbackMatched = false
         for (position, pane) in parsePanes.enumerated() {
           let place = windowed ? (parseInt(pane.dataset["page-index"] ?? "") ?? -1) : position
-          pane.setAttribute(data("active"), place == index ? "true" : "false")
+          let isActive = !fallbackMatched && place == index
+          if isActive { fallbackMatched = true }
+          pane.setAttribute(data("active"), isActive ? "true" : "false")
         }
       }
       // Whoever drew the markup may have work to do when it changes—syntax
