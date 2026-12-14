@@ -186,7 +186,7 @@
         // magenta one over it, multiplied into the scan so the print reads
         // whole through them; no line (blue is the pointed word's, yellow
         // Find's).
-        selector("& .frame-quote", "& .frame-lemma") {
+        selector("& .frame-quote", "& .frame-lemma", "& .frame-find-all", "& .frame-find-current") {
           position(.absolute)
           zIndex(1)
           mixBlendMode(CSS.BlendMode.multiply)
@@ -198,6 +198,16 @@
         descendant(".frame-lemma") {
           zIndex(2)
           backgroundColor(backgroundColorMagentaSubtleFixed)
+        }
+        // Find-in-page matches projected onto the scan: subtle yellow for all
+        // matches on the page, solid yellow for the active match.
+        descendant(".frame-find-all") {
+          zIndex(2)
+          backgroundColor(backgroundColorYellowSubtleFixed)
+        }
+        descendant(".frame-find-current") {
+          zIndex(3)
+          backgroundColor(backgroundColorYellowFixed)
         }
         // A selected form's bands ringed (user, 2026-11-03): a 2px line
         // round each, drawn on it, no tint of its own.
@@ -291,6 +301,9 @@
           "& .frame-region[hidden]", "& .frame-region-dim[hidden]", "& .frame-grid[hidden]",
           "& .frame-readout[hidden]", "& .frame-vertex[hidden]"
         ) {
+          display(.none)
+        }
+        selector("& .frame-find-all[hidden]", "& .frame-find-current[hidden]") {
           display(.none)
         }
         descendant(".frame-tile-image[data-loaded='false']") { opacity(0) }
@@ -651,6 +664,7 @@
       drawVertices()
       drawWord()
       drawQuote()
+      drawFind()
     }
 
     // MARK: - A spot, a word
@@ -878,6 +892,30 @@
       placeTints(quoteBands, at: quoteBoxes)
       placeTints(lemmaBands, at: lemmaBoxes)
       placeTints(selectedBands, at: selectedBoxes)
+    }
+
+    /// Find-in-page match bands on the scan (0–1000 space): subtle yellow for
+    /// all matches on the shown page, solid yellow for the active match.
+    func showFind(_ all: [[Double]], current: [[Double]]) {
+      findAllBoxes = all.filter { $0.count == 4 }
+      findCurrentBoxes = current.filter { $0.count == 4 }
+      drawFind()
+    }
+
+    private var findAllBoxes: [[Double]] = []
+    private var findCurrentBoxes: [[Double]] = []
+    private var findAllBands: [DOM.Element] = []
+    private var findCurrentBands: [DOM.Element] = []
+
+    private func drawFind() {
+      while findAllBands.count < findAllBoxes.count, let band = overlay("frame-find-all") {
+        findAllBands.append(band)
+      }
+      while findCurrentBands.count < findCurrentBoxes.count, let band = overlay("frame-find-current") {
+        findCurrentBands.append(band)
+      }
+      placeTints(findAllBands, at: findAllBoxes)
+      placeTints(findCurrentBands, at: findCurrentBoxes)
     }
 
     /// Tints laid over their zones, the ones past them hidden.

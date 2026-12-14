@@ -1810,6 +1810,19 @@
       // A host that marks a quote's words itself (a Source box's sentence,
       // gnorium-web `QuoteSentenceSelection`) says so: the scan shows them.
       _ = root.addEventListener("artifact-quote-change") { [self] _ in self.showQuote() }
+      // Find-in-page matches projected onto the scan (`TestamentFindHydration`):
+      // `<group1>,<group2>|`<currentGroup> where each group is space-separated
+      // `line:word` places; empty detail clears all scan find highlights.
+      _ = root.addEventListener("artifact-find-highlights") { [self] (event: Event) in
+        self.applyFindHighlights(event.detail)
+      }
+      // Live preview swaps replace `[data-layer='rendering']` in place: drop
+      // cached word handles so correspondence and highlights bind to the fresh DOM.
+      _ = root.addEventListener("artifact-rendering-replaced") { [self] _ in
+        self.wordLinks = nil
+        self.showQuote()
+        self.showFind()
+      }
       // A host turns the reader to a page by its image service (a find
       // bar's match): an `artifact-show-service` event on the viewer.
       _ = root.addEventListener("artifact-show-service") { [self] (event: Event) in
@@ -1882,6 +1895,8 @@
         }
         self.showLayers()
         self.showParse(for: self.frameIndex)
+        self.showQuote()
+        self.showFind()
         if self.syncs, let region = self.shownFrame?.region {
           self.applyMatchText(self.textTerms(region))
         }
@@ -1954,6 +1969,7 @@
           self.overlayAside()
         }
         self.showQuote()
+        self.showFind()
         // The XML and the header share the column (user, 2026-10-21): the
         // XML on turns the header off, by its own switch's press, so every
         // listener hears it.
@@ -2001,6 +2017,7 @@
       root.setAttribute(data("header"), on ? "true" : "false")
       toggle.setAttribute("aria-pressed", on ? "true" : "false")
       toggle.querySelector("button")?.setAttribute("aria-pressed", on ? "true" : "false")
+      showFind()
       // The XML off by its own switch's press, so every listener (a host's
       // diff zone) hears it.
       if on, rawVisible {
@@ -2917,6 +2934,7 @@
         self.beforeOverlay = nil
       }
       self.overlayOn = on
+      self.showFind()
       self.reflectSyncApplies()
       self.scheduleZoom()
       self.overlayMotion += 1
@@ -3725,6 +3743,12 @@
       _ = pane.addEventListener("scroll", { [self] _ in self.scrolled() }, capture: false, passive: true)
       _ = pane.addEventListener("touchstart", { [self] e in self.pinch(e) }, capture: false, passive: false)
       _ = pane.addEventListener("touchmove", { [self] e in self.pinch(e) }, capture: false, passive: false)
+      _ = pane.addEventListener(
+        "touchcancel",
+        { [self] _ in
+          self.pinchStart = nil
+          self.touchStart = nil
+        }, capture: false, passive: true)
       _ = pane.addEventListener(
         "touchend",
         { [self] e in
@@ -5162,6 +5186,7 @@
       if syncs, let region = canvas.region { matchText(to: region) }
       drawRegion()
       showQuote()
+      showFind()
       // The four either side, nearest first: images are what a turn waits
       // for (user, 2026-10-11). Once this page has what it shows, so they
       // never queue before it; in one batch, since a batch stops the last
@@ -5548,6 +5573,7 @@
         setFillsWindow(true)
       } else {
         root.requestFullscreen { [self] granted in
+          guard self.isInDocument else { return }
           if !granted { setFillsWindow(true) }
         }
       }
@@ -6398,12 +6424,12 @@
     /// worked out again in the reader.
     private struct WordLinks {
       let key: String
-      /// Each linked word: its parts in the shown layer (a word broken over
-      /// lines has one a line) and its boxes on the scan (left, top, right,
-      /// bottom in the 0–1000 space): its zones' union a scan line, so a
-      /// word the print spaces apart is one box (user, 2026-10-18); words
-      /// whose space the print closes share one.
-      let words: [(parts: [DOM.Element], boxes: [[Double]])]
+      /// Each linked word: its `"line:word"` place, its parts in the shown layer
+      /// (a word broken over lines has one a line) and its boxes on the scan
+      /// (left, top, right, bottom in the 0–1000 space): its zones' union a scan
+      /// line, so a word the print spaces apart is one box (user, 2026-10-18);
+      /// words whose space the print closes share one.
+      let words: [(place: String, parts: [DOM.Element], boxes: [[Double]])]
       /// Each encoded zone on the image (copy evidence, notes, figures): its
       /// index in `TEIRenderer.elements(of:)`, any spans it renders in the
       /// parse layer (`[data-gloss-element]`), and its box on the scan (left,
@@ -6431,7 +6457,7 @@
         if !boxes.isEmpty { named.append((parts[0], boxes)) }
       }
       // Its parts in the layer, in order.
-      var words: [(parts: [DOM.Element], boxes: [[Double]])] = []
+      var words: [(place: String, parts: [DOM.Element], boxes: [[Double]])] = []
       var places: [String] = []
       for element in layer.querySelectorAll(".tei-word") {
         let place = (element.getAttribute(data("line")) ?? "") + ":" + (element.getAttribute(data("word")) ?? "")
@@ -6439,7 +6465,7 @@
           words[index].parts.append(element)
         } else if let word = named.first(where: { stringEquals($0.place, place) }) {
           places.append(place)
-          words.append(([element], word.boxes))
+          words.append((place, [element], word.boxes))
         }
       }
       var elements: [(index: Int, parts: [DOM.Element], box: [Double])] = []
@@ -6607,6 +6633,58 @@
         if run.selected { selected += bands }
       }
       canvas.showQuote(Self.lineBands(quote), lemma: lemma, selected: selected)
+    }
+
+    /// Find-in-page match groups on the currently active page: each group is a
+    /// list of `"line:word"` places belonging to one match, stored for redraws
+    /// when layers/frames settle.
+    private var findAllGroups: [[String]] = []
+    private var findCurrentGroup: [String] = []
+
+    private func applyFindHighlights(_ detail: String) {
+      if stringIsEmpty(detail) {
+        findAllGroups = []
+        findCurrentGroup = []
+      } else {
+        let halves = stringSplit(detail, separator: "|")
+        let allPart = halves.count > 0 ? halves[0] : ""
+        let currentPart = halves.count > 1 ? halves[1] : ""
+        var parsedAll: [[String]] = []
+        for group in stringSplit(allPart, separator: ",") where !stringIsEmpty(group) {
+          let places = stringSplit(group, separator: " ").filter { !stringIsEmpty($0) }
+          if !places.isEmpty { parsedAll.append(places) }
+        }
+        findAllGroups = parsedAll
+        findCurrentGroup = stringSplit(currentPart, separator: " ").filter { !stringIsEmpty($0) }
+      }
+      showFind()
+    }
+
+    /// Projects active Find-in-page match groups onto the scan frame using the
+    /// page's linked word zones.
+    private func showFind() {
+      guard let canvas = shownFrame else { return }
+      guard !rawVisible, !headerVisible, !overlayOn, !findAllGroups.isEmpty || !findCurrentGroup.isEmpty,
+        let links = currentWordLinks()
+      else {
+        canvas.showFind([], current: [])
+        return
+      }
+      func boxes(for group: [String]) -> [[Double]] {
+        var collected: [[Double]] = []
+        for place in group {
+          if let linked = links.words.first(where: { stringEquals($0.place, place) }) {
+            collected.append(contentsOf: linked.boxes)
+          }
+        }
+        return Self.lineBands(collected)
+      }
+      var allBoxes: [[Double]] = []
+      for group in findAllGroups {
+        allBoxes.append(contentsOf: boxes(for: group))
+      }
+      let currentBoxes = findCurrentGroup.isEmpty ? [] : boxes(for: findCurrentGroup)
+      canvas.showFind(allBoxes, current: currentBoxes)
     }
 
     /// Word boxes (left, top, right, bottom) joined a line into one: boxes
