@@ -4506,9 +4506,6 @@
       let oldScroll = (x: pane.scrollLeft, y: pane.scrollTop)
       let point = anchor.map { ((paneBox.x + $0.x - oldBox.x) / previous, (paneBox.y + $0.y - oldBox.y) / previous) }
       let existing = stringEquals(parent.getAttribute(data("page-scale")) ?? "", "true")
-      let margin = existing ? pixels(parent.style.getPropertyValue("margin-inline-start"))
-        : pixels(layer.style.getPropertyValue("margin-inline-start")) * previous
-      let marginDown = existing ? pixels(parent.style.getPropertyValue("margin-block-start")) : 0
       // The page is sized in CSS pixels (its type area, its scale), and a box
       // read on screen is in the window's: under a transform on the reader
       // (the window-filling reader's grow, user 2026-10-31) the two differ,
@@ -4516,15 +4513,27 @@
       // its own, the pane then cutting off its margins at its fit. Each
       // screen measure here is put back into CSS pixels.
       let screen = screenScale(of: pane, box: paneBox)
-      let insetX = max(0, (oldBox.x - paneBox.x) / screen.x + oldScroll.x - margin)
-      let insetY = max(0, (oldBox.y - paneBox.y) / screen.y + oldScroll.y - marginDown)
       let style = window.getComputedStyle(pane)
-      let borderX = pixels(style.getPropertyValue("border-left-width")) + pixels(style.getPropertyValue("border-right-width"))
-      let borderY = pixels(style.getPropertyValue("border-top-width")) + pixels(style.getPropertyValue("border-bottom-width"))
-      let innerWidth = pane.clientWidth > 0 ? min(paneBox.width / screen.x - borderX, pane.clientWidth) : paneBox.width / screen.x - borderX
-      let innerHeight = pane.clientHeight > 0 ? min(paneBox.height / screen.y - borderY, pane.clientHeight) : paneBox.height / screen.y - borderY
-      let paneWidth = innerWidth - 2 * insetX
-      let paneHeight = innerHeight - 2 * insetY
+      let borderLeft = pixels(style.getPropertyValue("border-left-width"))
+      let borderRight = pixels(style.getPropertyValue("border-right-width"))
+      let borderTop = pixels(style.getPropertyValue("border-top-width"))
+      let borderBottom = pixels(style.getPropertyValue("border-bottom-width"))
+      let paddingLeft = pixels(style.getPropertyValue("padding-left"))
+      let paddingRight = pixels(style.getPropertyValue("padding-right"))
+      let paddingTop = pixels(style.getPropertyValue("padding-top"))
+      let paddingBottom = pixels(style.getPropertyValue("padding-bottom"))
+      let insetX = borderLeft + paddingLeft
+      let insetY = borderTop + paddingTop
+      // Always fit against the scrollbar-free content box (`paneBox - borders - padding`),
+      // never `pane.clientWidth`/`clientHeight` while transient classic scrollbars are
+      // showing (on freshly inserted unscaled pages like Title page p. 1, or while
+      // zoomed in right before zooming out to fit): subtracting transient scrollbars
+      // shrinks `fit` and shifts `margin-inline-start` left until the next layout pass
+      // sees them gone and jumps horizontally and in scale.
+      let paneWidth = ViewerZoom.layoutFloor(
+        paneBox.width / screen.x - borderLeft - borderRight - paddingLeft - paddingRight)
+      let paneHeight = ViewerZoom.layoutFloor(
+        paneBox.height / screen.y - borderTop - borderBottom - paddingTop - paddingBottom)
       guard paneWidth > 0, paneHeight > 0 else { return }
       let scaleBox: DOM.Element
       if existing {
@@ -4623,11 +4632,28 @@
       let scaleBoxHeight = ViewerZoom.layoutFloor(natural.height * zoom)
       scaleBox.style.setProperty("width", doubleToString(scaleBoxWidth) + "px")
       scaleBox.style.setProperty("height", doubleToString(scaleBoxHeight) + "px")
-      scaleBox.style.setProperty("margin-inline-start", doubleToString(ViewerZoom.layoutFloor(max(0, (paneWidth - scaleBoxWidth) / 2))) + "px")
+      layer.style.setProperty("transform", "scale(" + doubleToString(zoom) + ")")
+      // At or below fit, no scrollbars remain, so center within the scrollbar-free
+      // pane room directly. Only when one axis still overflows after resizing
+      // `scaleBox` read the live post-resize client box so a persistent classic
+      // scrollbar on that axis does not push the non-overflowing axis off-center.
+      let centerWidth: Double
+      let centerHeight: Double
+      if scaleBoxWidth <= paneWidth && scaleBoxHeight <= paneHeight {
+        centerWidth = paneWidth
+        centerHeight = paneHeight
+      } else {
+        centerWidth = pane.clientWidth > 0
+          ? min(paneWidth, pane.clientWidth - paddingLeft - paddingRight) : paneWidth
+        centerHeight = pane.clientHeight > 0
+          ? min(paneHeight, pane.clientHeight - paddingTop - paddingBottom) : paneHeight
+      }
+      scaleBox.style.setProperty(
+        "margin-inline-start", doubleToString(ViewerZoom.layoutFloor(max(0, (centerWidth - scaleBoxWidth) / 2))) + "px")
       // Down too, as the image is in its pane (user, 2026-10-28): a page
       // shorter than its pane stands in its middle.
-      scaleBox.style.setProperty("margin-block-start", doubleToString(ViewerZoom.layoutFloor(max(0, (paneHeight - scaleBoxHeight) / 2))) + "px")
-      layer.style.setProperty("transform", "scale(" + doubleToString(zoom) + ")")
+      scaleBox.style.setProperty(
+        "margin-block-start", doubleToString(ViewerZoom.layoutFloor(max(0, (centerHeight - scaleBoxHeight) / 2))) + "px")
       layer.setAttribute(data("zoom"), doubleToString(zoom))
       lastFit = fit
       if chosen {
@@ -4770,9 +4796,6 @@
       }
       _ = codeView?.style.removeProperty("min-width")
       _ = codeView?.style.removeProperty("min-height")
-      // A margin does not affect the measured width. Removing it briefly
-      // shrinks the scroll range and loses the reader's previous position.
-      let margin = pixels(layer.style.getPropertyValue("margin-inline-start")) * previous
       if codeView == nil && !reflowOn && stringEquals(layer.getAttribute(data("type-area")) ?? "", "true") {
         // A page set in its work's type area is its own size.
         _ = layer.style.removeProperty("min-width")
@@ -4803,26 +4826,18 @@
         if reflowOn { _ = pane.style.removeProperty("overflow") }
         return
       }
-      // What stands around the layer in the pane (nothing: no pane has an
-      // inset, user 2026-11-05), on both sides alike: where the layer
-      // starts, less its centering margin.
-      // In CSS pixels, as the page is sized (`screenScale`).
-      let screen = screenScale(of: pane, box: paneBox)
-      let insetX = max(0, (box.x - paneBox.x) / screen.x + pane.scrollLeft - margin)
-      let insetY = max(0, (box.y - paneBox.y) / screen.y + pane.scrollTop)
-      // Reflowed, the layer's width on screen, whatever its zoom: its own
-      // width at each zoom set below (`setReflowedZoom`).
-      let screenWidth = box.width / screen.x
       // The pane's size as if it had no scrollbars: the fit is the zoom at
       // which it needs none, and a size that changed as they came and went
       // would move the fit, the zoom with it, and the bars again.
+      let screen = screenScale(of: pane, box: paneBox)
+      let screenWidth = box.width / screen.x
       let style = window.getComputedStyle(pane)
       let borderX = pixels(style.getPropertyValue("border-left-width")) + pixels(style.getPropertyValue("border-right-width"))
       let borderY = pixels(style.getPropertyValue("border-top-width")) + pixels(style.getPropertyValue("border-bottom-width"))
-      let innerWidth = pane.clientWidth > 0 ? min(paneBox.width / screen.x - borderX, pane.clientWidth) : paneBox.width / screen.x - borderX
-      let innerHeight = pane.clientHeight > 0 ? min(paneBox.height / screen.y - borderY, pane.clientHeight) : paneBox.height / screen.y - borderY
-      let paneWidth = innerWidth - 2 * insetX
-      let paneHeight = innerHeight - 2 * insetY
+      let paddingX = pixels(style.getPropertyValue("padding-left")) + pixels(style.getPropertyValue("padding-right"))
+      let paddingY = pixels(style.getPropertyValue("padding-top")) + pixels(style.getPropertyValue("padding-bottom"))
+      let paneWidth = ViewerZoom.layoutFloor(paneBox.width / screen.x - borderX - paddingX)
+      let paneHeight = ViewerZoom.layoutFloor(paneBox.height / screen.y - borderY - paddingY)
       guard paneWidth > 0, paneHeight > 0 else {
         if reflowOn { _ = pane.style.removeProperty("overflow") }
         return
@@ -4899,8 +4914,8 @@
       // never makes one of its own.
       // Its measured room where that is less than the whole pixels
       // `clientWidth` rounds to (`applyPageScale`'s fractional pane).
-      let roomWidth = min(pane.clientWidth - 2 * insetX, ViewerZoom.layoutFloor(paneWidth))
-      let roomHeight = min(pane.clientHeight - 2 * insetY, ViewerZoom.layoutFloor(paneHeight))
+      let roomWidth = pane.clientWidth > 0 ? min(pane.clientWidth - paddingX, paneWidth) : paneWidth
+      let roomHeight = pane.clientHeight > 0 ? min(pane.clientHeight - paddingY, paneHeight) : paneHeight
       if let page = layer.closest(".tei-page") {
         page.style.setProperty("min-width", doubleToString(roomWidth) + "px")
         page.style.setProperty("min-height", doubleToString(roomHeight) + "px")
