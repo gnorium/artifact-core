@@ -997,7 +997,6 @@
           width(perc(100))
           height(perc(50))
         }
-        CSS.Property("will-change", "width, height, inset-inline-start, inset-block-start")
         media("(prefers-reduced-motion: reduce)") { CSS.Property("transition", "none") }
       }
       // Before client hydration scales and centers a page (`applyPageScale`),
@@ -1012,12 +1011,12 @@
       }
       selector("[data-js]:not([data-wasm-status='failed']) &:not([data-artifact-hydrated='true']):not([data-typed-text='true']) .artifact-markup") {
         overflow(.hidden)
-        animation("artifact-hydrate-overflow 0s linear 45s 1 forwards")
+        animation("artifact-hydrate-overflow 0s linear 5s 1 forwards")
       }
       selector("[data-js]:not([data-wasm-status='failed']) &:not([data-artifact-hydrated='true']):not([data-typed-text='true']) .artifact-markup .tei-view") {
         visibility(.hidden)
         opacity(0)
-        animation("artifact-hydrate-reveal 0s linear 45s 1 forwards")
+        animation("artifact-hydrate-reveal 0s linear 5s 1 forwards")
       }
       keyframes("artifact-hydrate-overflow") {
         to { overflow(.auto) }
