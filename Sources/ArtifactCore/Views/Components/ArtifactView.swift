@@ -152,7 +152,6 @@
     /// pane, its line running on past the pane, which scrolls sideways
     /// under it; the wheel the pane's own.
     let typedText: Bool
-    let wrapsInitially: Bool
 
     /// A reader's code gutter (user, 2026-11-17): as wide as its diff's
     /// "± Diff" icon with 8 either side, or its numbers with 8 either side,
@@ -178,7 +177,6 @@
       markupFollowsCanvas: Bool = false,
       markupFrames: [Int] = [],
       typedText: Bool = false,
-      wrapsInitially: Bool = false,
       @HTMLBuilder markup: () -> [DOM.Node] = { [] },
       @HTMLBuilder canvas: () -> [DOM.Node] = { [] },
       @HTMLBuilder footerSwitches: () -> [DOM.Node] = { [] },
@@ -204,7 +202,6 @@
       self.markupFollowsCanvas = markupFollowsCanvas
       self.markupFrames = markupFrames
       self.typedText = typedText
-      self.wrapsInitially = wrapsInitially
       self.markup = markup()
       self.canvas = canvas()
       self.footerSwitches = footerSwitches()
@@ -235,9 +232,6 @@
     /// Find, fullscreen—and a pager only where there is more than one page
     /// to turn.
     private var textOnly: Bool { manifestURL.isEmpty && canvas.isEmpty && !markup.isEmpty }
-
-    /// A single text-only quote has no image geometry to preserve.
-    private var textQuote: Bool { typedText && textOnly && (pageCount ?? 1) == 1 }
 
     /// Whether the viewer offers the Header switch and draws the header
     /// pane: when the document has a header now, or had one before that an
@@ -440,7 +434,7 @@
               ToggleButtonView(
                 label: "Reflow",
                 icon: IconView(icon: { s in TextWrapIconView(size: s) }, size: ButtonView.ButtonSize.medium.iconSize),
-                modelValue: textQuote && wrapsInitially,
+                modelValue: false,
                 weight: .subtle,
                 buttonColor: .gray,
                 iconOnly: true,
@@ -555,8 +549,6 @@
         "markup-shown",
         !markupFollowsCanvas || markupFrames.isEmpty || markupFrames.contains((startCanvas ?? 0) + 1))
       .data("typed-text", typedText)
-      .data("text-quote", textQuote)
-      .data("reflow", textQuote && wrapsInitially)
       // The Header switch's state, off at first (`header`).
       .data("header", false)
       // The English switch's state, which a host's rules within the viewer
@@ -2621,8 +2613,7 @@
     private func setupReflowSwitch() {
       guard let toggle = root.querySelector(".artifact-reflow-toggle") else { return }
       reflowToggle = toggle
-      let initial = root.getAttribute(data("reflow")) ?? "false"
-      setReflow(stringEquals(sessionStorage.getItem(ArtifactHydration.reflowKey) ?? initial, "true"))
+      setReflow(stringEquals(sessionStorage.getItem(ArtifactHydration.reflowKey) ?? "false", "true"))
       _ = toggle.addEventListener("toggle-button-update") { (event: Event) in
         ArtifactHydration.reflow(stringEquals(event.detail, "true"))
       }
