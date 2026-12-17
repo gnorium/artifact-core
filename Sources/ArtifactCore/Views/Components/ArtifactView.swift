@@ -65,6 +65,9 @@
     /// them while the switch is on, and the images take the whole width
     /// while it is off.
     let documentHeader: String?
+    /// Defer rendering `documentHeader` into `.artifact-document-header` until
+    /// the reader's Header switch is toggled, fetching it via `?part=header`.
+    let lazyHeader: Bool
     /// What an object or edit did to the document's header (`added`,
     /// `changed`, `removed`), drawn as a ring on the Header switch and on
     /// the header pane; nil where unchanged.
@@ -169,6 +172,7 @@
       rawSwitch: Bool = false,
       rawSwitchInfo: String? = nil,
       header: String? = nil,
+      lazyHeader: Bool = false,
       headerRing: String? = nil,
       canvasSwitch: Bool = false,
       pageCount: Int? = nil,
@@ -194,6 +198,7 @@
       self.rawSwitch = rawSwitch
       self.rawSwitchInfo = rawSwitchInfo
       self.documentHeader = header
+      self.lazyHeader = lazyHeader
       self.headerRing = headerRing
       self.canvasSwitch = canvasSwitch
       self.pageCount = pageCount.flatMap { $0 > 0 ? $0 : nil }
@@ -239,7 +244,7 @@
     private var hasHeader: Bool {
       // Text alone has no source document to show the header of: its
       // header is the host's, written for it (a quote's page).
-      !textOnly && (documentHeader != nil || !(headerRing ?? "").isEmpty || !underHeader.isEmpty)
+      !textOnly && (documentHeader != nil || lazyHeader || !(headerRing ?? "").isEmpty || !underHeader.isEmpty)
     }
 
     /// The header carries no title (user, 2026-10-09): on a biblio page
@@ -345,12 +350,15 @@
               // put away beside it, not redrawn.
               if hasHeader {
                 div {
-                  CodeView(documentHeader ?? "", showLineNumbers: false, lined: true, colorLinesOnReveal: true)
+                  if !lazyHeader {
+                    CodeView(documentHeader ?? "", showLineNumbers: false, lined: true, colorLinesOnReveal: true)
+                  }
                 }
                 .class("artifact-document-header")
                 .role("region")
                 .ariaLabel("Header")
                 .data("ring", headerRing ?? "")
+                .data("header-lazy", lazyHeader)
               }
               if !underHeader.isEmpty {
                 div { underHeader }
