@@ -112,9 +112,12 @@ public enum ViewerZoom {
 
     public init() {}
 
-    /// The most it zooms in: its actual size, or its fit where that is
-    /// larger.
-    public var maxZoom: Double { max(minZoom, ViewerZoom.actualSize) }
+    /// The zoom ceiling (default `actualSize = 1.0` for raster scans; vector
+    /// surfaces such as `GraphDAGView` may raise it).
+    public var zoomCeiling = ViewerZoom.actualSize
+
+    /// The most it zooms in: its ceiling, or its fit where that is larger.
+    public var maxZoom: Double { max(minZoom, zoomCeiling) }
 
     /// `value` held between the fit and the actual size: no image, the
     /// scan included, zooms out past its fit (user, 2026-11-01).
