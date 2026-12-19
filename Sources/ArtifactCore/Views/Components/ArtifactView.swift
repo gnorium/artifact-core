@@ -1017,14 +1017,14 @@
       }
       // The switch is in the header and the layers are in the pane, so the
       // rule that ties them lives on the viewer, where both are in scope.
-      selector("&:has(.artifact-xml-toggle[aria-pressed='true']) .artifact-markup [data-layer='rendering']") {
+      selector("&:has(.artifact-xml-toggle[data-pressed='true']) .artifact-markup [data-layer='rendering']") {
         display(.none)
       }
       // Flex, not block: a layer holding one element also holds the
       // whitespace around it in the markup, and a block container turns that
       // into a line box above and below—a gap that looks like padding
       // nobody asked for. A flex container drops whitespace-only children.
-      selector("&:has(.artifact-xml-toggle[aria-pressed='true']) .artifact-markup [data-layer='markup']") {
+      selector("&:has(.artifact-xml-toggle[data-pressed='true']) .artifact-markup [data-layer='markup']") {
         display(.flex)
         flexDirection(.column)
         width(perc(100))
@@ -1285,7 +1285,7 @@
         CSS.Property("contain-intrinsic-block-size", "auto 1lh")
       }
       selector("&[data-overlay-active='true'] .frame-viewport") { CSS.Property("touch-action", "none") }
-      selector("& .artifact-detach-toggle[aria-pressed='true'] .button-view:disabled") {
+      selector("& .artifact-detach-toggle[data-pressed='true'] .button-view:disabled") {
         backgroundColor(backgroundColorBlue).important()
         borderColor(backgroundColorBlue).important()
         CSS.Property("opacity", "0.5")
@@ -1294,7 +1294,7 @@
 
     @CSSBuilder
     private func artifactControlsCSS() -> [CSSOM.CSSRule] {
-      selector("& .artifact-detach-toggle[aria-pressed='true'] .button-view:disabled .button-icon", "& .artifact-detach-toggle[aria-pressed='true'] .button-view:disabled .button-label") {
+      selector("& .artifact-detach-toggle[data-pressed='true'] .button-view:disabled .button-icon", "& .artifact-detach-toggle[data-pressed='true'] .button-view:disabled .button-label") {
         color(colorOnSolid).important()
       }
       // A page whose main text block was measured on its scan (user,
@@ -2061,7 +2061,7 @@
       if case .some = root.querySelector(".artifact-markup [data-layer='translated-rendering']") {
         translatable = true
       }
-      rawVisible = stringEquals(raw?.getAttribute("aria-pressed") ?? "false", "true")
+      rawVisible = stringEquals(raw?.getAttribute("data-pressed") ?? "false", "true")
       translationVisible = stringEquals(
         root.closest("[data-translated]")?.getAttribute(data("translated")) ?? "false", "true")
       showLayers()
@@ -2112,7 +2112,7 @@
       // (user, 2026-10-18): off at first, whatever the page around it says,
       // and told to the host as the page's switch tells it.
       if let english = root.querySelector(".artifact-english-toggle") {
-        translationVisible = stringEquals(english.getAttribute("aria-pressed") ?? "false", "true")
+        translationVisible = stringEquals(english.getAttribute("data-pressed") ?? "false", "true")
         root.setAttribute(data("translated"), translationVisible ? "true" : "false")
         showLayers()
         _ = english.addEventListener("toggle-button-update") { [self] (event: Event) in
@@ -2129,7 +2129,7 @@
     /// sharing the column: the header on turns the XML off.
     private func setupHeaderSwitch() {
       guard let toggle = root.querySelector(".artifact-header-toggle") else { return }
-      setHeader(stringEquals(toggle.getAttribute("aria-pressed") ?? "false", "true"))
+      setHeader(stringEquals(toggle.getAttribute("data-pressed") ?? "false", "true"))
       _ = toggle.addEventListener("toggle-button-update") { [self] (event: Event) in
         self.setHeader(stringEquals(event.detail, "true"))
       }
@@ -2142,7 +2142,7 @@
       guard let toggle = root.querySelector(".artifact-header-toggle") else { return }
       headerVisible = on
       root.setAttribute(data("header"), on ? "true" : "false")
-      toggle.setAttribute("aria-pressed", on ? "true" : "false")
+      toggle.setAttribute("data-pressed", on ? "true" : "false")
       toggle.querySelector("button")?.setAttribute("aria-pressed", on ? "true" : "false")
       showFind()
       // The XML off by its own switch's press, so every listener (a host's
@@ -2639,7 +2639,7 @@
     /// itself (`setCanvasShown`, `reflectPageMarkup`), never by a press.
     private func pressOverlay(_ on: Bool) {
       guard let toggle = root.querySelector(".artifact-overlay-toggle") else { return }
-      toggle.setAttribute("aria-pressed", on ? "true" : "false")
+      toggle.setAttribute("data-pressed", on ? "true" : "false")
       toggle.querySelector("button")?.setAttribute("aria-pressed", on ? "true" : "false")
     }
 
@@ -2665,7 +2665,7 @@
       reflectSyncApplies()
       let shown = framesShown
       root.setAttribute(data("canvas-shown"), shown ? "true" : "false")
-      frameToggle?.setAttribute("aria-pressed", shown ? "true" : "false")
+      frameToggle?.setAttribute("data-pressed", shown ? "true" : "false")
       guard let button = frameToggle?.querySelector("button") else { return }
       button.setAttribute("aria-pressed", shown ? "true" : "false")
       if pageHasFrame {
@@ -2695,7 +2695,7 @@
     func setDetached(_ detached: Bool) {
       guard let toggle = detachToggle else { return }
       syncOn = !detached
-      toggle.setAttribute("aria-pressed", detached ? "true" : "false")
+      toggle.setAttribute("data-pressed", detached ? "true" : "false")
       toggle.querySelector("button")?.setAttribute("aria-pressed", detached ? "true" : "false")
       reflectSyncApplies()
       if !detached, let region = shownFrame?.region { animateTextMatch(to: region) }
@@ -2723,7 +2723,7 @@
         }
       }
       let detached = !overlayOn && !syncOn
-      detachToggle?.setAttribute("aria-pressed", detached ? "true" : "false")
+      detachToggle?.setAttribute("data-pressed", detached ? "true" : "false")
       detachToggle?.querySelector("button")?.setAttribute("aria-pressed", detached ? "true" : "false")
       guard let button = detachToggle?.querySelector("button") else { return }
       if codeShown || reflowOn || !framesShown || overlayOn {
@@ -2757,7 +2757,7 @@
         endPan()
         panStart = nil
       }
-      toggle.setAttribute("aria-pressed", on ? "true" : "false")
+      toggle.setAttribute("data-pressed", on ? "true" : "false")
       toggle.querySelector("button")?.setAttribute("aria-pressed", on ? "true" : "false")
       if on {
         overlayAside()
