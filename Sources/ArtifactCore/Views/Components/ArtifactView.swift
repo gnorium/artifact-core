@@ -411,14 +411,17 @@
         let overflowID = "artifact-overflow-\(UUID().uuidString.prefix(8))"
         footer {
           if hasFooterStart {
-            button {
-              IconView(
-                icon: { s in EllipsisIconView(size: s) }, size: ButtonView.ButtonSize.medium.iconSize)
-            }
-            .type(.button)
-            .class("artifact-footer-overflow-btn")
-            .ariaLabel("Reader options")
-            .addingAttribute("popovertarget", overflowID)
+            ButtonView(
+              icon: IconView(
+                icon: { s in EllipsisIconView(size: s) }, size: ButtonView.ButtonSize.medium.iconSize),
+              buttonColor: .gray,
+              weight: .subtle,
+              size: .medium,
+              ariaLabel: "Reader options",
+              class: "artifact-footer-overflow-btn"
+            )
+            .ariaExpanded(false)
+            .ariaControls(overflowID)
           }
           // The switch between the markup and the code it was made from,
           // at the footer's start: the bottom left of the box, as Raw sits
@@ -503,7 +506,6 @@
           }
           .id(overflowID)
           .class("artifact-footer-start")
-          .addingAttribute("popover", "auto")
 
           div {
             // The page nav, beside fullscreen at the footer's end (user,
@@ -543,6 +545,7 @@
           .class("artifact-footer-end")
         }
         .class("artifact-footer")
+        .data("footer-menu-open", false)
         .data("edge-fade-view", true)
       }
       .class("artifact-view")
@@ -710,25 +713,14 @@
       }
       // Raw at the footer's start, the pager and fullscreen at its end:
       // on wide readers the mode toggles sit inline; on narrow readers
-      // (< 440px container) the single `.artifact-footer-start` element acts
-      // as a native top-layer popover opened by `.artifact-footer-overflow-btn`
-      // so `< [n] of m >` and Full Screen always stay pinned visible.
+      // (< 440px container) `.artifact-footer-overflow-btn` expands the single
+      // `.artifact-footer-start` container vertically in document flow above
+      // the footer controls, styled like the navbar ellipsis menu with visible
+      // labels and no popover/z-index overlay.
       descendant(".artifact-footer-overflow-btn") {
-        display(.none)
-        alignItems(.center)
-        justifyContent(.center)
+        // Beat `.button-view[data-icon-only='true']` which loads later in `all.css`.
+        display(.none).important()
         flexShrink(0)
-        width(ButtonView.ButtonSize.medium.minSize)
-        height(ButtonView.ButtonSize.medium.minSize)
-        padding(0)
-        border(borderWidthBase, .solid, borderColorBase)
-        borderRadius(borderRadiusPill)
-        backgroundColor(backgroundColorBase)
-        color(colorBase)
-        cursor(.pointer)
-      }
-      descendant(".artifact-footer-overflow-btn:hover") {
-        backgroundColor(backgroundColorNeutralSubtle)
       }
       descendant(".artifact-footer-end") {
         display(.flex)
@@ -743,43 +735,71 @@
         alignSelf(.stretch)
         alignItems(.center)
         gap(spacing8)
-        position(.static)
-        CSS.Property("inset", "auto")
-        margin(0)
-        padding(0)
-        border(.none)
-        backgroundColor(.transparent)
-        color(.inherit)
         overflow(.visible)
       }
       selector("& .artifact-footer > *") {
         flexShrink(0)
       }
+      // Put wrap/overflow rules outside `@container` since container queries
+      // match descendants only, never the container itself.
+      selector("& .artifact-footer[data-footer-menu-open='true']") {
+        flexWrap(.wrap)
+        overflow(.visible)
+        CSS.Property("mask-image", "none !important")
+        CSS.Property("-webkit-mask-image", "none !important")
+      }
       container("artifact-footer (max-width: 439.98px)") {
         descendant(".artifact-footer-overflow-btn") {
-          display(.inlineFlex)
+          display(.inlineFlex).important()
+          width(ButtonView.smallMinSize).important()
+          height(ButtonView.smallMinSize).important()
+          minWidth(ButtonView.smallMinSize).important()
+          minHeight(ButtonView.smallMinSize).important()
+          padding(0).important()
         }
-        descendant(".artifact-footer-start[popover]:not(:popover-open)") {
-          display(.none).important()
+        descendant(".artifact-footer-start") {
+          display(.none)
         }
-        descendant(".artifact-footer-start[popover]:popover-open") {
+        selector("& .artifact-footer[data-footer-menu-open='true'] .artifact-footer-start") {
           display(.flex)
-          position(.fixed)
-          CSS.Property("inset-block-end", "var(--artifact-overflow-bottom, 56px)")
-          CSS.Property("inset-inline-start", "var(--artifact-overflow-left, 16px)")
-          CSS.Property("inset-inline-end", "auto")
-          CSS.Property("inset-block-start", "auto")
-          flex("0 0 auto")
-          alignItems(.center)
+          order(-1)
+          flex("0 0 100%")
+          flexDirection(.column)
+          alignItems(.stretch)
           gap(spacing8)
-          padding(spacing8)
-          margin(0)
-          border(borderWidthBase, .solid, borderColorSubtle)
-          borderRadius(borderRadiusBase)
-          backgroundColor(backgroundColorBase)
-          color(colorBase)
-          CSS.Property("max-width", "calc(100vw - 32px)")
-          overflowX(.auto)
+          paddingBlockEnd(spacing8)
+          borderBlockEnd(borderWidthBase, .solid, borderColorSubtle)
+        }
+        selector("& .artifact-footer[data-footer-menu-open='true'] .artifact-footer-start .toggle-button-view") {
+          display(.flex)
+          width(perc(100))
+        }
+        // Specificity (0,7,0) beats `:root[data-phone-step='down'] .button-view[data-icon-only='true'][data-size='medium']`.
+        selector(
+          "& .artifact-footer[data-footer-menu-open='true'] .artifact-footer-start .button-view[data-icon-only='true'][data-size='medium']",
+          "& .artifact-footer[data-footer-menu-open='true'] .artifact-footer-start .button-view"
+        ) {
+          width(perc(100)).important()
+          minWidth(0).important()
+          maxWidth(.none).important()
+          justifyContent(.flexStart).important()
+          paddingInline(spacing12).important()
+          paddingBlock(ButtonView.smallPadding).important()
+          minHeight(ButtonView.smallMinSize).important()
+          height(ButtonView.smallMinSize).important()
+          gap(spacing8)
+          borderRadius(borderRadiusBase).important()
+          fontSize(fontSizeSmall14).important()
+        }
+        selector("& .artifact-footer[data-footer-menu-open='true'] .artifact-footer-start .toggle-button-label-hidden") {
+          position(.static).important()
+          width(.auto).important()
+          height(.auto).important()
+          padding(0).important()
+          margin(0).important()
+          overflow(.visible).important()
+          CSS.Property("clip", "auto !important")
+          whiteSpace(.nowrap).important()
         }
       }
       descendant(".artifact-viewer-container") {
@@ -2070,22 +2090,21 @@
         self.translationVisible = stringEquals(event.detail, "true")
         self.showLayers()
       }
-      // Position the narrow-container mode-toggle popover directly above its `⋯` trigger,
-      // and close it if the reader widens past the container breakpoint so it returns inline.
-      if let overflow = root.querySelector(".artifact-footer-start[popover]"),
-        let trigger = root.querySelector(".artifact-footer-overflow-btn"),
+      // Expand/collapse the narrow-container mode toggles vertically in document flow,
+      // and reset automatically when the reader widens past the container breakpoint.
+      if let trigger = root.querySelector(".artifact-footer-overflow-btn"),
         let footer = root.querySelector(".artifact-footer")
       {
-        _ = overflow.addEventListener("beforetoggle") { _ in
-          guard let rect = trigger.getBoundingClientRect() else { return }
-          let bottom = max(8.0, window.innerHeight - rect.top + 8.0)
-          let left = max(8.0, rect.left)
-          overflow.style.setProperty("--artifact-overflow-bottom", doubleToString(bottom) + "px")
-          overflow.style.setProperty("--artifact-overflow-left", doubleToString(left) + "px")
+        _ = trigger.addEventListener(.click) { _ in
+          let isOpen = stringEquals(footer.getAttribute(data("footer-menu-open")) ?? "false", "true")
+          let next = !isOpen
+          footer.setAttribute(data("footer-menu-open"), next ? "true" : "false")
+          trigger.setAttribute(.ariaExpanded, next)
         }
         _ = window.addEventListener("resize") { _ in
           if let width = footer.getBoundingClientRect()?.width, width >= 440.0 {
-            overflow.hidePopover()
+            footer.setAttribute(data("footer-menu-open"), "false")
+            trigger.setAttribute(.ariaExpanded, false)
           }
         }
       }
