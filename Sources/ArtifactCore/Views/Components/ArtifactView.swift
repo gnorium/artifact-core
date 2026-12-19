@@ -723,7 +723,7 @@
       // Raw at the footer's start, the pager and fullscreen at its end:
       // on wide readers the mode toggles sit inline (`display: contents` on
       // `.artifact-footer-menu` and `.artifact-footer-start-inner`); on narrow
-      // readers (< 440px container) `.artifact-footer-overflow-btn` animates
+      // readers (< 504px container) `.artifact-footer-overflow-btn` animates
       // `.artifact-footer-menu` open/closed vertically via CSS Grid `0fr -> 1fr`
       // inside `.artifact-footer-layout` (a descendant of the container so the
       // `@container` rule applies cleanly from frame 0 with no JS flash).
@@ -763,7 +763,7 @@
       selector("& .artifact-footer-layout > *") {
         flexShrink(0)
       }
-      container("artifact-footer (max-width: 439.98px)") {
+      container("artifact-footer (max-width: 503.98px)") {
         descendant(".artifact-footer-layout") {
           flexWrap(.wrap)
           rowGap(px(0))
