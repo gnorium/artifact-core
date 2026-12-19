@@ -410,23 +410,26 @@
         let hasFooterStart = (rawSwitch && !markup.isEmpty) || hasHeader
         let overflowID = "artifact-overflow-\(UUID().uuidString.prefix(8))"
         footer {
-          if hasFooterStart {
-            ButtonView(
-              icon: IconView(
-                icon: { s in EllipsisIconView(size: s) }, size: ButtonView.ButtonSize.medium.iconSize),
-              buttonColor: .gray,
-              weight: .subtle,
-              size: .medium,
-              ariaLabel: "Reader options",
-              class: "artifact-footer-overflow-btn"
-            )
-            .ariaExpanded(false)
-            .ariaControls(overflowID)
-          }
-          // The switch between the markup and the code it was made from,
-          // at the footer's start: the bottom left of the box, as Raw sits
-          // on every box (user, 2026-10-10).
           div {
+            if hasFooterStart {
+              ButtonView(
+                icon: IconView(
+                  icon: { s in EllipsisIconView(size: s) }, size: ButtonView.ButtonSize.medium.iconSize),
+                buttonColor: .gray,
+                weight: .subtle,
+                size: .medium,
+                ariaLabel: "Reader options",
+                class: "artifact-footer-overflow-btn"
+              )
+              .ariaExpanded(false)
+              .ariaControls(overflowID)
+            }
+            // The switch between the markup and the code it was made from,
+            // at the footer's start: the bottom left of the box, as Raw sits
+            // on every box (user, 2026-10-10).
+            div {
+              div {
+                div {
             if rawSwitch, !markup.isEmpty {
               // Icons, subtle and bordered as the reactions button is (user,
               // 2026-10-12): the code (`</>`), its lines' flow, and the panes
@@ -503,11 +506,15 @@
                 }
               }
             }
-          }
-          .id(overflowID)
-          .class("artifact-footer-start")
+                }
+                .class("artifact-footer-start-inner")
+              }
+              .class("artifact-footer-start")
+            }
+            .id(overflowID)
+            .class("artifact-footer-menu")
 
-          div {
+            div {
             // The page nav, beside fullscreen at the footer's end (user,
             // 2026-10-08): in the header it pushed the row past a phone's
             // width. Text alone on one page has none to turn.
@@ -541,8 +548,10 @@
             .type(.button)
             .class("artifact-fullscreen-button")
             .ariaLabel("Enter full screen")
+            }
+            .class("artifact-footer-end")
           }
-          .class("artifact-footer-end")
+          .class("artifact-footer-layout")
         }
         .class("artifact-footer")
         .data("footer-menu-open", false)
@@ -712,11 +721,26 @@
         alignItems(.center)
       }
       // Raw at the footer's start, the pager and fullscreen at its end:
-      // on wide readers the mode toggles sit inline; on narrow readers
-      // (< 440px container) `.artifact-footer-overflow-btn` expands the single
-      // `.artifact-footer-start` container vertically in document flow above
-      // the footer controls, styled like the navbar ellipsis menu with visible
-      // labels and no popover/z-index overlay.
+      // on wide readers the mode toggles sit inline (`display: contents` on
+      // `.artifact-footer-menu` and `.artifact-footer-start-inner`); on narrow
+      // readers (< 440px container) `.artifact-footer-overflow-btn` animates
+      // `.artifact-footer-menu` open/closed vertically via CSS Grid `0fr -> 1fr`
+      // inside `.artifact-footer-layout` (a descendant of the container so the
+      // `@container` rule applies cleanly from frame 0 with no JS flash).
+      descendant(".artifact-footer-layout") {
+        display(.flex)
+        alignItems(.center)
+        flexWrap(.nowrap)
+        gap(spacing8)
+        width(perc(100))
+        minWidth(0)
+      }
+      descendant(".artifact-footer-menu") {
+        display(.contents)
+      }
+      descendant(".artifact-footer-start-inner") {
+        display(.contents)
+      }
       descendant(".artifact-footer-overflow-btn") {
         // Beat `.button-view[data-icon-only='true']` which loads later in `all.css`.
         display(.none).important()
@@ -731,67 +755,88 @@
       }
       descendant(".artifact-footer-start") {
         display(.flex)
-        flex("1 0 auto")
-        alignSelf(.stretch)
+        flex(1, 0, .auto)
         alignItems(.center)
         gap(spacing8)
         overflow(.visible)
       }
-      selector("& .artifact-footer > *") {
+      selector("& .artifact-footer-layout > *") {
         flexShrink(0)
       }
-      // Put wrap/overflow rules outside `@container` since container queries
-      // match descendants only, never the container itself.
-      selector("& .artifact-footer[data-footer-menu-open='true']") {
-        flexWrap(.wrap)
-        overflow(.visible)
-        CSS.Property("mask-image", "none !important")
-        CSS.Property("-webkit-mask-image", "none !important")
-      }
       container("artifact-footer (max-width: 439.98px)") {
+        descendant(".artifact-footer-layout") {
+          flexWrap(.wrap)
+          rowGap(px(0))
+          columnGap(spacing8)
+        }
+        // Keep ButtonView's natural medium size (40px, stepping down to 32px
+        // via `:root[data-phone-step='down']` right alongside Full Screen and
+        // the pager controls so all footer buttons stay the same height and
+        // vertically centered).
         descendant(".artifact-footer-overflow-btn") {
           display(.inlineFlex).important()
-          width(ButtonView.smallMinSize).important()
-          height(ButtonView.smallMinSize).important()
-          minWidth(ButtonView.smallMinSize).important()
-          minHeight(ButtonView.smallMinSize).important()
-          padding(0).important()
+        }
+        descendant(".artifact-footer-menu") {
+          order(-1)
+          flex(0, 0, perc(100))
+          display(.grid)
+          gridTemplateRows(fr(0))
+          opacity(0)
+          visibility(.hidden)
+          transition(
+            "grid-template-rows \(transitionDurationMedium.value) \(transitionTimingFunctionSystem.value), opacity \(transitionDurationBase.value) \(transitionTimingFunctionSystem.value), visibility \(transitionDurationMedium.value) \(transitionTimingFunctionSystem.value)"
+          )
+          media(prefersReducedMotion(.reduce)) {
+            transition(.none).important()
+          }
+        }
+        selector("& .artifact-footer[data-footer-menu-open='true'] .artifact-footer-menu") {
+          gridTemplateRows(fr(1))
+          opacity(1)
+          visibility(.visible)
         }
         descendant(".artifact-footer-start") {
-          display(.none)
+          display(.block)
+          minHeight(0)
+          minWidth(0)
+          overflow(.hidden)
         }
-        selector("& .artifact-footer[data-footer-menu-open='true'] .artifact-footer-start") {
+        descendant(".artifact-footer-start-inner") {
           display(.flex)
-          order(-1)
-          flex("0 0 100%")
           flexDirection(.column)
           alignItems(.stretch)
           gap(spacing8)
           paddingBlockEnd(spacing8)
           borderBlockEnd(borderWidthBase, .solid, borderColorSubtle)
+          marginBlockEnd(spacing8)
         }
-        selector("& .artifact-footer[data-footer-menu-open='true'] .artifact-footer-start .toggle-button-view") {
+        selector("& .artifact-footer-start .toggle-button-view") {
           display(.flex)
           width(perc(100))
         }
-        // Specificity (0,7,0) beats `:root[data-phone-step='down'] .button-view[data-icon-only='true'][data-size='medium']`.
+        // Specificity beats `:root[data-phone-step='down'] .button-view[data-icon-only='true'][data-size='medium']`
+        // and `button-view.css` loaded later in `all.css`.
         selector(
-          "& .artifact-footer[data-footer-menu-open='true'] .artifact-footer-start .button-view[data-icon-only='true'][data-size='medium']",
-          "& .artifact-footer[data-footer-menu-open='true'] .artifact-footer-start .button-view"
+          "& .artifact-footer .artifact-footer-start .button-view[data-icon-only='true'][data-size='medium']",
+          "& .artifact-footer .artifact-footer-start .button-view"
         ) {
           width(perc(100)).important()
           minWidth(0).important()
           maxWidth(.none).important()
           justifyContent(.flexStart).important()
           paddingInline(spacing12).important()
-          paddingBlock(ButtonView.smallPadding).important()
-          minHeight(ButtonView.smallMinSize).important()
-          height(ButtonView.smallMinSize).important()
+          minHeight(minSizeInteractiveTouch).important()
+          height(minSizeInteractiveTouch).important()
           gap(spacing8)
           borderRadius(borderRadiusBase).important()
           fontSize(fontSizeSmall14).important()
         }
-        selector("& .artifact-footer[data-footer-menu-open='true'] .artifact-footer-start .toggle-button-label-hidden") {
+        selector("\(ButtonView.phoneStep) & .artifact-footer .artifact-footer-start .button-view[data-icon-only='true'][data-size='medium'], \(ButtonView.phoneStep) & .artifact-footer .artifact-footer-start .button-view") {
+          paddingBlock(ButtonView.smallPadding).important()
+          minHeight(ButtonView.smallMinSize).important()
+          height(ButtonView.smallMinSize).important()
+        }
+        selector("& .artifact-footer-start .toggle-button-label-hidden") {
           position(.static).important()
           width(.auto).important()
           height(.auto).important()
@@ -848,13 +893,13 @@
         margin(borderWidthBase)
         display(.flex)
         flexDirection(.column)
-        flex("1 1 auto")
+        flex(1, 1, .auto)
         minHeight(0)
         minWidth(0)
       }
       descendant(".artifact-markup-box > .artifact-markup") {
         width(perc(100))
-        flex("1 1 auto")
+        flex(1, 1, .auto)
         minHeight(0)
       }
       // A following page off its own frames (`markupFrames`): the pane
@@ -919,7 +964,7 @@
       selector("&[data-header='true'] .artifact-document-header") {
         display(.flex)
         flexDirection(.column)
-        flex("1 1 auto")
+        flex(1, 1, .auto)
         minWidth(0)
         minHeight(0)
         overflow(.auto)
@@ -928,7 +973,7 @@
       // A diff under the header pane splits the column evenly with it, as a
       // page's diff splits the column with the markup pane (user, 2026-10-26).
       selector("&[data-header='true']:has(.artifact-under-header) .artifact-document-header") {
-        flex("1 1 0")
+        flex(1, 1, 0)
       }
       // Laid out so while the overlay it put away leaves too (`overlayAside`):
       // the diff as it will rest, never its whole length pushing the header
@@ -941,7 +986,7 @@
       ) {
         display(.flex)
         flexDirection(.column)
-        flex("1 1 0")
+        flex(1, 1, 0)
         minWidth(0)
         minHeight(0)
         overflow(.clip)
@@ -955,7 +1000,7 @@
       // The zone scrolls, never the code within it: its lines as wide as
       // the longest, on the gray the whole way.
       descendant(".artifact-document-header .code-view") {
-        flex("1 0 auto")
+        flex(1, 0, .auto)
         minWidth(perc(100))
         width(.maxContent)
         maxWidth(.none)
@@ -1204,7 +1249,7 @@
       selector("&[data-overlay-put-away='true'][data-overlay-fading='true'] .artifact-xml-handoff") {
         display(.flex).important()
         flexDirection(.column)
-        flex("1 1 auto")
+        flex(1, 1, .auto)
         minHeight(0)
         overflow(.hidden)
         backgroundColor(backgroundColorNeutralSubtle)
@@ -1397,21 +1442,27 @@
       // One row, never wrapped and never wider than the viewer (user,
       // 2026-11-03): where its controls do not fit, it scrolls sideways
       // under its own plain scrollbar, and the page never widens for it.
+      // Resting height of one chrome row (header or closed footer), tracked
+      // as a CSS variable so hosts can lock `.artifact-viewer-container` height
+      // and let the outer `.artifact-view` grow when the footer menu or header
+      // bar expands.
+      selector("&") {
+        CSS.Property(
+          "--artifact-row-height",
+          "calc(\(ButtonView.ButtonSize.medium.minSize.value) + \(spacing8.value) * 2 + \(borderWidthBase.value))"
+        )
+      }
       // Packed from its start, so the start is never cut off out of reach.
-      // The fade normally clips until hydration measures overflow. A
-      // footer must scroll even before that first measurement.
-      edgeFadeView("& .artifact-footer")
+      // No edge fade on the footer now that narrow containers collapse mode
+      // toggles into the animated vertical menu.
       descendant(".artifact-footer") {
         containerType(.inlineSize)
-        CSS.Property("container-name", "artifact-footer")
-        justifyContent(.spaceBetween)
+        containerName("artifact-footer")
+        display(.block)
         flexShrink(0)
-        flexWrap(.nowrap)
-        gap(spacing8)
         padding(spacing8)
         minWidth(0)
-        overflowX(.auto)
-        overflowY(.hidden)
+        overflow(.visible)
         minHeight(minSizeInteractiveTouch)
         boxSizing(.borderBox)
         borderBlockStart(borderWidthBase, .solid, borderColorSubtle)
@@ -1562,6 +1613,12 @@
         // the 8 above and under it, 48, never a medium one's 56.
         selector("\(ButtonView.phoneStep) & .artifact-header-row") {
           minHeight(ButtonView.smallMinSize + spacing8 * 2).important()
+        }
+        selector("\(ButtonView.phoneStep) &") {
+          CSS.Property(
+            "--artifact-row-height",
+            "calc(\(ButtonView.smallMinSize.value) + \(spacing8.value) * 2 + \(borderWidthBase.value))"
+          )
         }
       }
     }
