@@ -1,4 +1,5 @@
 #if SERVER
+  import Foundation
   import CSSBuilder
   import CSSOMBuilder
   import DesignTokens
@@ -406,7 +407,19 @@
         .class("artifact-viewer-container")
 
         // ── Footer ───────────────────────────────────────────────────────────
+        let hasFooterStart = (rawSwitch && !markup.isEmpty) || hasHeader
+        let overflowID = "artifact-overflow-\(UUID().uuidString.prefix(8))"
         footer {
+          if hasFooterStart {
+            button {
+              IconView(
+                icon: { s in EllipsisIconView(size: s) }, size: ButtonView.ButtonSize.medium.iconSize)
+            }
+            .type(.button)
+            .class("artifact-footer-overflow-btn")
+            .ariaLabel("Reader options")
+            .addingAttribute("popovertarget", overflowID)
+          }
           // The switch between the markup and the code it was made from,
           // at the footer's start: the bottom left of the box, as Raw sits
           // on every box (user, 2026-10-10).
@@ -488,41 +501,46 @@
               }
             }
           }
+          .id(overflowID)
           .class("artifact-footer-start")
+          .addingAttribute("popover", "auto")
 
-          // The page nav, beside fullscreen at the footer's end (user,
-          // 2026-10-08): in the header it pushed the row past a phone's
-          // width. Text alone on one page has none to turn.
-          if !textOnly || (pageCount ?? 1) > 1 {
-          PaginationView(
-            // The page it opens on, even before its count is known (a
-            // quote's on frame 361 read "1" until its manifest came).
-            currentPage: pageCount.map { min((startCanvas ?? 0) + 1, $0) } ?? (startCanvas ?? 0) + 1,
-            totalPages: pageCount ?? max((startCanvas ?? 0) + 1, 1),
-            size: .medium,
-            showControls: true,
-            kind: "artifact",
-            totalDisplay: pageCount.map { "\($0)" } ?? "—",
-            ariaLabel: "Pages",
-            inputAriaLabel: "Page number",
-            class: "artifact-page-nav"
-          )
-          }
+          div {
+            // The page nav, beside fullscreen at the footer's end (user,
+            // 2026-10-08): in the header it pushed the row past a phone's
+            // width. Text alone on one page has none to turn.
+            if !textOnly || (pageCount ?? 1) > 1 {
+            PaginationView(
+              // The page it opens on, even before its count is known (a
+              // quote's on frame 361 read "1" until its manifest came).
+              currentPage: pageCount.map { min((startCanvas ?? 0) + 1, $0) } ?? (startCanvas ?? 0) + 1,
+              totalPages: pageCount ?? max((startCanvas ?? 0) + 1, 1),
+              size: .medium,
+              showControls: true,
+              kind: "artifact",
+              totalDisplay: pageCount.map { "\($0)" } ?? "—",
+              ariaLabel: "Pages",
+              inputAriaLabel: "Page number",
+              class: "artifact-page-nav"
+            )
+            }
 
-          // Maximize to go full screen; in full screen the same button
-          // leaves it, and shows minimize. Where full screen is refused
-          // (a webview, an iPhone) the viewer fills the window instead.
-          button {
-            IconView(
-              icon: { size in [MaximizeIconView(size: size)] }, size: lineHeightSmall22,
-              class: "artifact-fullscreen-enter")
-            IconView(
-              icon: { size in [MinimizeIconView(size: size)] }, size: lineHeightSmall22,
-              class: "artifact-fullscreen-exit")
+            // Maximize to go full screen; in full screen the same button
+            // leaves it, and shows minimize. Where full screen is refused
+            // (a webview, an iPhone) the viewer fills the window instead.
+            button {
+              IconView(
+                icon: { size in [MaximizeIconView(size: size)] }, size: lineHeightSmall22,
+                class: "artifact-fullscreen-enter")
+              IconView(
+                icon: { size in [MinimizeIconView(size: size)] }, size: lineHeightSmall22,
+                class: "artifact-fullscreen-exit")
+            }
+            .type(.button)
+            .class("artifact-fullscreen-button")
+            .ariaLabel("Enter full screen")
           }
-          .type(.button)
-          .class("artifact-fullscreen-button")
-          .ariaLabel("Enter full screen")
+          .class("artifact-footer-end")
         }
         .class("artifact-footer")
         .data("edge-fade-view", true)
@@ -691,17 +709,78 @@
         alignItems(.center)
       }
       // Raw at the footer's start, the pager and fullscreen at its end:
-      // the start takes the room the row has spare, and nothing in the row
-      // is ever squeezed (it scrolls instead).
+      // on wide readers the mode toggles sit inline; on narrow readers
+      // (< 440px container) the single `.artifact-footer-start` element acts
+      // as a native top-layer popover opened by `.artifact-footer-overflow-btn`
+      // so `< [n] of m >` and Full Screen always stay pinned visible.
+      descendant(".artifact-footer-overflow-btn") {
+        display(.none)
+        alignItems(.center)
+        justifyContent(.center)
+        flexShrink(0)
+        width(ButtonView.ButtonSize.medium.minSize)
+        height(ButtonView.ButtonSize.medium.minSize)
+        padding(0)
+        border(borderWidthBase, .solid, borderColorBase)
+        borderRadius(borderRadiusPill)
+        backgroundColor(backgroundColorBase)
+        color(colorBase)
+        cursor(.pointer)
+      }
+      descendant(".artifact-footer-overflow-btn:hover") {
+        backgroundColor(backgroundColorNeutralSubtle)
+      }
+      descendant(".artifact-footer-end") {
+        display(.flex)
+        flexShrink(0)
+        alignItems(.center)
+        gap(spacing8)
+        CSS.Property("margin-inline-start", "auto")
+      }
       descendant(".artifact-footer-start") {
         display(.flex)
         flex("1 0 auto")
         alignSelf(.stretch)
         alignItems(.center)
         gap(spacing8)
+        position(.static)
+        CSS.Property("inset", "auto")
+        margin(0)
+        padding(0)
+        border(.none)
+        backgroundColor(.transparent)
+        color(.inherit)
+        overflow(.visible)
       }
       selector("& .artifact-footer > *") {
         flexShrink(0)
+      }
+      container("artifact-footer (max-width: 439.98px)") {
+        descendant(".artifact-footer-overflow-btn") {
+          display(.inlineFlex)
+        }
+        descendant(".artifact-footer-start[popover]:not(:popover-open)") {
+          display(.none).important()
+        }
+        descendant(".artifact-footer-start[popover]:popover-open") {
+          display(.flex)
+          position(.fixed)
+          CSS.Property("inset-block-end", "var(--artifact-overflow-bottom, 56px)")
+          CSS.Property("inset-inline-start", "var(--artifact-overflow-left, 16px)")
+          CSS.Property("inset-inline-end", "auto")
+          CSS.Property("inset-block-start", "auto")
+          flex("0 0 auto")
+          alignItems(.center)
+          gap(spacing8)
+          padding(spacing8)
+          margin(0)
+          border(borderWidthBase, .solid, borderColorSubtle)
+          borderRadius(borderRadiusBase)
+          backgroundColor(backgroundColorBase)
+          color(colorBase)
+          CSS.Property("max-width", "calc(100vw - 32px)")
+          overflowX(.auto)
+        }
       }
       descendant(".artifact-viewer-container") {
         flex(1)
@@ -1303,6 +1382,9 @@
       // footer must scroll even before that first measurement.
       edgeFadeView("& .artifact-footer")
       descendant(".artifact-footer") {
+        containerType(.inlineSize)
+        CSS.Property("container-name", "artifact-footer")
+        justifyContent(.spaceBetween)
         flexShrink(0)
         flexWrap(.nowrap)
         gap(spacing8)
@@ -1987,6 +2069,25 @@
       _ = root.addEventListener("markup-translated") { [self] (event: Event) in
         self.translationVisible = stringEquals(event.detail, "true")
         self.showLayers()
+      }
+      // Position the narrow-container mode-toggle popover directly above its `⋯` trigger,
+      // and close it if the reader widens past the container breakpoint so it returns inline.
+      if let overflow = root.querySelector(".artifact-footer-start[popover]"),
+        let trigger = root.querySelector(".artifact-footer-overflow-btn"),
+        let footer = root.querySelector(".artifact-footer")
+      {
+        _ = overflow.addEventListener("beforetoggle") { _ in
+          guard let rect = trigger.getBoundingClientRect() else { return }
+          let bottom = max(8.0, window.innerHeight - rect.top + 8.0)
+          let left = max(8.0, rect.left)
+          overflow.style.setProperty("--artifact-overflow-bottom", doubleToString(bottom) + "px")
+          overflow.style.setProperty("--artifact-overflow-left", doubleToString(left) + "px")
+        }
+        _ = window.addEventListener("resize") { _ in
+          if let width = footer.getBoundingClientRect()?.width, width >= 440.0 {
+            overflow.hidePopover()
+          }
+        }
       }
       // A viewer with an English switch of its own is switched by it alone
       // (user, 2026-10-18): off at first, whatever the page around it says,
