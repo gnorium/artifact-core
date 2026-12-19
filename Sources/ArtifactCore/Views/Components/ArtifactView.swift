@@ -2067,6 +2067,16 @@
           self.applyMatchText(self.textTerms(region))
         }
       }
+      _ = root.addEventListener("artifact-zones-loaded") { [self] _ in
+        self.wordLinks = nil
+        self.invalidateStructure()
+        self.showQuote()
+        self.showFind()
+        if self.overlayOn || self.overlayLeaving {
+          self.drawStructure()
+          self.scheduleZoom()
+        }
+      }
       if stringIsEmpty(manifestURL) {
         pageParse()
       } else if parseFollowsFrame {
@@ -2723,6 +2733,7 @@
       let shown = framesShown
       root.setAttribute(data("canvas-shown"), shown ? "true" : "false")
       frameToggle?.setAttribute("data-pressed", shown ? "true" : "false")
+      root.dispatchEvent(CustomEvent(type: "artifact-canvas-shown", detail: shown ? "true" : "false"))
       guard let button = frameToggle?.querySelector("button") else { return }
       button.setAttribute("aria-pressed", shown ? "true" : "false")
       if pageHasFrame {
@@ -6070,7 +6081,9 @@
     /// text block; nil elsewhere, or where its scan's layout or its body's
     /// leading is not given.
     private func currentStructure() -> Structure? {
-      guard !rawVisible, !reflowOn, let layer = shownLayer(), let page = layer.closest(".tei-page") else { return nil }
+      guard !rawVisible, !reflowOn, let layer = shownLayer(), let page = layer.closest(".tei-page"),
+        !stringEquals(page.dataset["zones-lazy"] ?? "false", "true")
+      else { return nil }
       let key = (page.getAttribute(data("service-id")) ?? "") + " " + (layer.getAttribute(data("layer")) ?? "")
       if let structure, stringEquals(structure.key, key) { return structure }
       // Measured unturned (`overlayWarp`): the layout's own rows.
@@ -6682,7 +6695,9 @@
     /// The shown page's word links (`WordLinks`); nil where Raw is shown or
     /// no page is.
     private func currentWordLinks() -> WordLinks? {
-      guard !rawVisible, let layer = shownLayer(), let page = layer.closest(".tei-page") else { return nil }
+      guard !rawVisible, let layer = shownLayer(), let page = layer.closest(".tei-page"),
+        !stringEquals(page.dataset["zones-lazy"] ?? "false", "true")
+      else { return nil }
       let key = (page.getAttribute(data("service-id")) ?? "") + " " + (layer.getAttribute(data("layer")) ?? "")
       if let wordLinks, stringEquals(wordLinks.key, key) { return wordLinks }
       // The word zones' boxes, by their ids and lines.
