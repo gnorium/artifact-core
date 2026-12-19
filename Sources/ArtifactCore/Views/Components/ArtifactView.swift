@@ -3295,6 +3295,7 @@
             context.font =
               style.getPropertyValue("font-style") + " " + style.getPropertyValue("font-weight") + " "
               + style.getPropertyValue("font-size") + " " + style.getPropertyValue("font-family")
+            context.fontStretch = style.getPropertyValue("font-stretch")
             let space = context.measureText(" ").width * zoom
             spans = ink.left - edges.left <= space && edges.right - ink.right <= space
           }
@@ -3389,6 +3390,7 @@
       context.font =
         style.getPropertyValue("font-style") + " " + style.getPropertyValue("font-weight") + " "
         + style.getPropertyValue("font-size") + " " + style.getPropertyValue("font-family")
+      context.fontStretch = style.getPropertyValue("font-stretch")
       context.fontVariantCaps = style.getPropertyValue("font-variant-caps")
       context.fontKerning = style.getPropertyValue("font-kerning")
       range.setStart(node, 0)
