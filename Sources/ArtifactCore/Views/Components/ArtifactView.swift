@@ -414,13 +414,15 @@
             if hasFooterStart {
               ButtonView(
                 icon: IconView(
-                  icon: { s in EllipsisIconView(size: s) }, size: ButtonView.ButtonSize.medium.iconSize),
+                  icon: { s in AnimatedUpDownChevronView(expanded: true, size: s) },
+                  size: ButtonView.ButtonSize.medium.iconSize),
                 buttonColor: .gray,
                 weight: .subtle,
                 size: .medium,
                 ariaLabel: "Reader options",
                 class: "artifact-footer-overflow-btn"
               )
+              .title("Reader options")
               .ariaExpanded(false)
               .ariaControls(overflowID)
             }
@@ -466,6 +468,7 @@
                 buttonColor: .gray,
                 iconOnly: true,
                 ariaLabel: "Reflow",
+                title: "Reflow",
                 size: .medium,
                 class: "artifact-reflow-toggle"
               )
@@ -486,6 +489,7 @@
                   buttonColor: .gray,
                   iconOnly: true,
                   ariaLabel: "Detach",
+                  title: "Detach",
                   size: .medium,
                   class: "artifact-detach-toggle"
                 )
@@ -493,7 +497,7 @@
                   label: "Overlay",
                   icon: IconView(icon: { s in LayersIconView(size: s) }, size: ButtonView.ButtonSize.medium.iconSize),
                   modelValue: false, weight: .subtle, buttonColor: .gray,
-                  iconOnly: true, ariaLabel: "Overlay", size: .medium,
+                  iconOnly: true, ariaLabel: "Overlay", title: "Overlay", size: .medium,
                   class: "artifact-overlay-toggle"
                 )
               }
@@ -724,9 +728,9 @@
       // on wide readers the mode toggles sit inline (`display: contents` on
       // `.artifact-footer-menu` and `.artifact-footer-start-inner`); on narrow
       // readers (< 504px container) `.artifact-footer-overflow-btn` animates
-      // `.artifact-footer-menu` open/closed vertically via CSS Grid `0fr -> 1fr`
-      // inside `.artifact-footer-layout` (a descendant of the container so the
-      // `@container` rule applies cleanly from frame 0 with no JS flash).
+      // a compact icon-only second footer row above the pager via CSS Grid
+      // `0fr -> 1fr` inside `.artifact-footer-layout` (a descendant of the
+      // container so the `@container` rule applies cleanly from frame 0).
       descendant(".artifact-footer-layout") {
         display(.flex)
         alignItems(.center)
@@ -803,8 +807,10 @@
         }
         descendant(".artifact-footer-start-inner") {
           display(.flex)
-          flexDirection(.column)
-          alignItems(.stretch)
+          flexDirection(.row)
+          flexWrap(.wrap)
+          alignItems(.center)
+          justifyContent(.flexStart)
           gap(spacing8)
           paddingBlockEnd(spacing8)
           borderBlockEnd(borderWidthBase, .solid, borderColorSubtle)
@@ -812,10 +818,12 @@
         }
         selector("& .artifact-footer-start .toggle-button-view") {
           display(.flex)
-          width(perc(100))
+          flex(1, 1, px(0))
+          minWidth(ButtonView.smallMinSize)
         }
         // Specificity beats `:root[data-phone-step='down'] .button-view[data-icon-only='true'][data-size='medium']`
-        // and `button-view.css` loaded later in `all.css`.
+        // and `button-view.css` loaded later in `all.css`; height is left untouched
+        // so all buttons step 40px -> 32px together on narrow phones.
         selector(
           "& .artifact-footer .artifact-footer-start .button-view[data-icon-only='true'][data-size='medium']",
           "& .artifact-footer .artifact-footer-start .button-view"
@@ -823,30 +831,8 @@
           width(perc(100)).important()
           minWidth(0).important()
           maxWidth(.none).important()
-          justifyContent(.flexStart).important()
-          paddingInline(spacing12).important()
-          minHeight(minSizeInteractiveTouch).important()
-          height(minSizeInteractiveTouch).important()
-          gap(spacing8)
-          borderRadius(borderRadiusBase).important()
-          fontSize(fontSizeSmall14).important()
-        }
-        media(maxWidth(maxWidthBreakpointPhoneNarrow)) {
-          selector("\(ButtonView.phoneStep) & .artifact-footer .artifact-footer-start .button-view[data-icon-only='true'][data-size='medium'], \(ButtonView.phoneStep) & .artifact-footer .artifact-footer-start .button-view") {
-            paddingBlock(ButtonView.smallPadding).important()
-            minHeight(ButtonView.smallMinSize).important()
-            height(ButtonView.smallMinSize).important()
-          }
-        }
-        selector("& .artifact-footer-start .toggle-button-label-hidden") {
-          position(.static).important()
-          width(.auto).important()
-          height(.auto).important()
-          padding(0).important()
-          margin(0).important()
-          overflow(.visible).important()
-          CSS.Property("clip", "auto !important")
-          whiteSpace(.nowrap).important()
+          justifyContent(.center).important()
+          borderRadius(borderRadiusPill).important()
         }
       }
       descendant(".artifact-viewer-container") {
@@ -2184,16 +2170,19 @@
       if let trigger = root.querySelector(".artifact-footer-overflow-btn"),
         let footer = root.querySelector(".artifact-footer")
       {
+        let chevron = AnimatedUpDownChevronInstance(element: trigger)
         _ = trigger.addEventListener(.click) { _ in
           let isOpen = stringEquals(footer.getAttribute(data("footer-menu-open")) ?? "false", "true")
           let next = !isOpen
           footer.setAttribute(data("footer-menu-open"), next ? "true" : "false")
           trigger.setAttribute(.ariaExpanded, next)
+          chevron?.morph(toExpanded: !next)
         }
         _ = window.addEventListener("resize") { _ in
-          if let width = footer.getBoundingClientRect()?.width, width >= 440.0 {
+          if let width = footer.getBoundingClientRect()?.width, width >= 504.0 {
             footer.setAttribute(data("footer-menu-open"), "false")
             trigger.setAttribute(.ariaExpanded, false)
+            chevron?.morph(toExpanded: true)
           }
         }
       }
