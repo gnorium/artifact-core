@@ -831,10 +831,12 @@
           borderRadius(borderRadiusBase).important()
           fontSize(fontSizeSmall14).important()
         }
-        selector("\(ButtonView.phoneStep) & .artifact-footer .artifact-footer-start .button-view[data-icon-only='true'][data-size='medium'], \(ButtonView.phoneStep) & .artifact-footer .artifact-footer-start .button-view") {
-          paddingBlock(ButtonView.smallPadding).important()
-          minHeight(ButtonView.smallMinSize).important()
-          height(ButtonView.smallMinSize).important()
+        media(maxWidth(maxWidthBreakpointPhoneNarrow)) {
+          selector("\(ButtonView.phoneStep) & .artifact-footer .artifact-footer-start .button-view[data-icon-only='true'][data-size='medium'], \(ButtonView.phoneStep) & .artifact-footer .artifact-footer-start .button-view") {
+            paddingBlock(ButtonView.smallPadding).important()
+            minHeight(ButtonView.smallMinSize).important()
+            height(ButtonView.smallMinSize).important()
+          }
         }
         selector("& .artifact-footer-start .toggle-button-label-hidden") {
           position(.static).important()
@@ -1501,17 +1503,37 @@
         justifyContent(.center)
         width(minSizeInteractiveTouch)
         height(minSizeInteractiveTouch)
-        borderRadius(borderRadiusBase)
-        border(.none)
-        backgroundColor(.transparent)
+        boxSizing(.borderBox)
+        borderRadius(borderRadiusCircle)
+        border(borderWidthBase, .solid, borderColorBase)
+        backgroundColor(backgroundColorBase)
         color(colorBase)
         cursor(.pointer)
         flexShrink(0)
       }
+      selector(".artifact-fullscreen-button:hover:not(:disabled)") {
+        backgroundColor(backgroundColorInteractiveSubtleHover)
+      }
+      selector(".artifact-fullscreen-button:active:not(:disabled)") {
+        backgroundColor(backgroundColorInteractiveSubtleActive)
+        color(colorEmphasized)
+        borderColor(borderColorBase)
+      }
+      selector(".artifact-fullscreen-button:focus-visible") {
+        outline(borderWidthThick, .solid, borderColorBlueFocus)
+        outlineOffset(borderWidthBase)
+      }
+      media(maxWidth(maxWidthBreakpointPhoneNarrow)) {
+        selector("\(ButtonView.phoneStep) & .artifact-fullscreen-button") {
+          width(ButtonView.smallMinSize).important()
+          height(ButtonView.smallMinSize).important()
+        }
+      }
       // In a part drawn disabled (a frozen tree node's reader,
-      // `DisabledRegion`), as a disabled quiet button: its icon the
-      // disabled color.
+      // `DisabledRegion`), as a disabled subtle gray button.
       selector(":where([data-disabled-region='true']) & .artifact-fullscreen-button") {
+        backgroundColor(backgroundColorDisabled)
+        borderColor(borderColorDisabled)
         color(colorDisabled)
         cursor(cursorNotAllowed)
       }
