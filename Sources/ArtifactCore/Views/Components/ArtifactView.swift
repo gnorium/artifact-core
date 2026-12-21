@@ -883,13 +883,13 @@
         color(colorBase)
         fontFamily(typographyFontSans)
         fontSize(fontSizeMedium16)
-        lineHeight(lineHeightSmall22)
+        lineHeight(lineHeightMedium26)
         boxSizing(.borderBox)
       }
       descendant(".artifact-object-error-icon") {
         display(.flex)
         alignItems(.center)
-        height(lineHeightSmall22)
+        height(lineHeightMedium26)
         color(colorRed)
         flexShrink(0)
       }
@@ -904,10 +904,10 @@
         display(.inlineFlex)
         alignItems(.center)
         gap(spacing8)
-        padding(spacing4, spacing12)
+        padding(spacing8, spacing16)
         minHeight(minSizeInteractiveTouch)
         border(borderWidthBase, .solid, borderColorBase)
-        borderRadius(borderRadiusCircle)
+        borderRadius(borderRadiusPill)
         backgroundColor(backgroundColorBase)
         color(colorBase)
         fontFamily(typographyFontSans)
@@ -916,6 +916,10 @@
         lineHeight(lineHeightSmall22)
         cursor(.pointer)
         boxSizing(.borderBox)
+      }
+      descendant(".artifact-object-error-retry svg") {
+        display(.block)
+        flexShrink(0)
       }
       descendant(".artifact-object-error-retry:hover") {
         backgroundColor(backgroundColorGraySubtleHover)
