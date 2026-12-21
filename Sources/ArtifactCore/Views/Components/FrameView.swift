@@ -32,7 +32,7 @@
         div {
           // Shown while the image loads, hidden once it has.
           div {
-            RotatingDottedRingSectorView(ariaHidden: true)
+            RotatingThreeArcRingView(ariaHidden: true)
           }
           .class("frame-spinner")
           .data("visible", "false")
@@ -559,7 +559,7 @@
       let spinner = document.createElement(.div)
       spinner.className = "frame-spinner"
       spinner.setAttribute(data("visible"), "false")
-      spinner.appendChild(RotatingDottedRingSectorFactory.createElement())
+      spinner.appendChild(RotatingThreeArcRingFactory.createElement())
       viewport.appendChild(spinner)
       canvas.appendChild(viewport)
       return canvas
