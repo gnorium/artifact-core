@@ -1773,11 +1773,16 @@
   /// (`ArtifactManifest.CanvasSwitch.pending`: no answer, unread, too many
   /// reads) is not kept: the next ask, a reader's retry, reads again.
   enum ManifestReads {
+    private static let maxEntries = 32
+    private static let maxBytes = 8 * 1024 * 1024
     nonisolated(unsafe) static var answers: [(url: String, json: String)] = []
+    nonisolated(unsafe) static var totalBytes = 0
     nonisolated(unsafe) static var waiting: [(url: String, callbacks: [@Sendable (String?) -> Void])] = []
 
     static func read(_ url: String, _ callback: @escaping @Sendable (String?) -> Void) {
-      if let kept = answers.first(where: { stringEquals($0.url, url) }) {
+      if let at = answers.firstIndex(where: { stringEquals($0.url, url) }) {
+        let kept = answers.remove(at: at)
+        answers.append(kept)
         callback(kept.json)
         return
       }
@@ -1793,7 +1798,20 @@
           callbacks = waiting[at].callbacks
           waiting.remove(at: at)
         }
-        if ArtifactManifest.parse(json).canvasSwitch != .pending { answers.append((url: url, json: json)) }
+        if ArtifactManifest.parse(json).canvasSwitch != .pending {
+          let bytes = json.utf8.count
+          if bytes <= maxBytes {
+            if let existing = answers.firstIndex(where: { stringEquals($0.url, url) }) {
+              totalBytes -= answers[existing].json.utf8.count
+              answers.remove(at: existing)
+            }
+            while !answers.isEmpty && (answers.count >= maxEntries || totalBytes + bytes > maxBytes) {
+              totalBytes -= answers.removeFirst().json.utf8.count
+            }
+            answers.append((url: url, json: json))
+            totalBytes += bytes
+          }
+        }
         for each in callbacks { each(json) }
       }
     }
@@ -6106,7 +6124,7 @@
       guard !rawVisible, !reflowOn, let layer = shownLayer(), let page = layer.closest(".tei-page"),
         !stringEquals(page.dataset["zones-lazy"] ?? "false", "true")
       else { return nil }
-      let key = (page.getAttribute(data("service-id")) ?? "") + " " + (layer.getAttribute(data("layer")) ?? "")
+      let key = stringJoin([page.getAttribute(data("service-id")) ?? "", layer.getAttribute(data("layer")) ?? ""], separator: " ")
       if let structure, stringEquals(structure.key, key) { return structure }
       // Measured unturned (`overlayWarp`): the layout's own rows.
       if let warp = overlayWarp {
@@ -6720,7 +6738,7 @@
       guard !rawVisible, let layer = shownLayer(), let page = layer.closest(".tei-page"),
         !stringEquals(page.dataset["zones-lazy"] ?? "false", "true")
       else { return nil }
-      let key = (page.getAttribute(data("service-id")) ?? "") + " " + (layer.getAttribute(data("layer")) ?? "")
+      let key = stringJoin([page.getAttribute(data("service-id")) ?? "", layer.getAttribute(data("layer")) ?? ""], separator: " ")
       if let wordLinks, stringEquals(wordLinks.key, key) { return wordLinks }
       // The word zones' boxes, by their ids and lines, indexed once in O(1) lookup table.
       let zones = OverlayRegistration.wordZones(scanLayout(of: page))
@@ -6743,7 +6761,7 @@
       var words: [(place: String, parts: [DOM.Element], boxes: [[Double]])] = []
       var placesIndex = OverlayRegistration.StringIndexTable(capacity: named.count)
       for element in layer.querySelectorAll(".tei-word") {
-        let place = (element.getAttribute(data("line")) ?? "") + ":" + (element.getAttribute(data("word")) ?? "")
+        let place = stringJoin([element.getAttribute(data("line")) ?? "", element.getAttribute(data("word")) ?? ""], separator: ":")
         if let index = placesIndex.value(for: place) {
           words[index].parts.append(element)
         } else if let namedAt = namedIndex.value(for: place) {
