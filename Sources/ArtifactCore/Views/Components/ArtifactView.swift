@@ -5350,6 +5350,14 @@
         switch manifest.canvasSwitch {
         case .pending:
           if first {
+            if let reason = manifest.error {
+              showObjectError(reason) { [self] in
+                ManifestReads.forget(url)
+                self.manifestRetries = 0
+                self.clearObjectError()
+                self.loadManifest(url: url)
+              }
+            }
             // Not read yet is no failure: a host holds what it says of the
             // address until an answer settles it.
             root.dispatchEvent(CustomEvent(type: "artifact-manifest-pending", detail: manifest.error ?? ""))
