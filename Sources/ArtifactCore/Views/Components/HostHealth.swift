@@ -339,6 +339,16 @@ final class HostHealth: @unchecked Sendable {
     badWidths.removeAll { $0.width == width }
   }
 
+  /// Clears breaker cooldowns and bad widths for an explicit reader retry.
+  func reset() {
+    streak = [0, 0, 0]
+    openedAt = [-1.0, -1.0, -1.0]
+    coolDowns = [0.0, 0.0, 0.0]
+    opens = [0, 0, 0]
+    probing = [false, false, false]
+    badWidths = []
+  }
+
   /// When the next of its waits is over—a breaker's cool-down, a width
   /// left alone—nil if none is under way: when to ask again.
   func nextChange(now: Double) -> Double? {

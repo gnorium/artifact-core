@@ -859,6 +859,70 @@
         minHeight(0)
         overflow(.clip)
       }
+      descendant(".artifact-object-error") {
+        position(.absolute)
+        inset(0)
+        display(.flex)
+        alignItems(.center)
+        justifyContent(.center)
+        padding(spacing16)
+        backgroundColor(backgroundColorBase)
+        zIndex(2)
+      }
+      descendant(".artifact-object-error-box") {
+        display(.flex)
+        alignItems(.flexStart)
+        gap(spacing8)
+        maxWidth(px(440))
+        padding(spacing16)
+        borderWidth(borderWidthBase)
+        borderStyle(.solid)
+        borderColor(borderColorRed)
+        borderRadius(borderRadiusBase)
+        backgroundColor(backgroundColorRedSubtle)
+        color(colorBase)
+        fontFamily(typographyFontSans)
+        fontSize(fontSizeMedium16)
+        lineHeight(lineHeightSmall22)
+        boxSizing(.borderBox)
+      }
+      descendant(".artifact-object-error-icon") {
+        display(.flex)
+        alignItems(.center)
+        height(lineHeightSmall22)
+        color(colorRed)
+        flexShrink(0)
+      }
+      descendant(".artifact-object-error-body") {
+        display(.flex)
+        flexDirection(.column)
+        alignItems(.flexStart)
+        gap(spacing12)
+        minWidth(0)
+      }
+      descendant(".artifact-object-error-retry") {
+        display(.inlineFlex)
+        alignItems(.center)
+        gap(spacing8)
+        padding(spacing4, spacing12)
+        minHeight(minSizeInteractiveTouch)
+        border(borderWidthBase, .solid, borderColorBase)
+        borderRadius(borderRadiusCircle)
+        backgroundColor(backgroundColorBase)
+        color(colorBase)
+        fontFamily(typographyFontSans)
+        fontSize(fontSizeSmall14)
+        fontWeight(fontWeightSemiBold)
+        lineHeight(lineHeightSmall22)
+        cursor(.pointer)
+        boxSizing(.borderBox)
+      }
+      descendant(".artifact-object-error-retry:hover") {
+        backgroundColor(backgroundColorGraySubtleHover)
+      }
+      descendant(".artifact-object-error-retry:active") {
+        backgroundColor(backgroundColorGraySubtleActive)
+      }
       descendant(".artifact-markup-viewport") {
         flex(1, 1, perc(50))
         position(.relative)
@@ -1645,6 +1709,7 @@
 #if CLIENT
   import CSSBuilder
   import CSSOMBuilder
+  import DesignTokens
   import DOMBuilder
   import EmbeddedSwiftUtilities
   import HTMLBuilder
@@ -1779,6 +1844,13 @@
     nonisolated(unsafe) static var totalBytes = 0
     nonisolated(unsafe) static var waiting: [(url: String, callbacks: [@Sendable (String?) -> Void])] = []
 
+    static func forget(_ url: String) {
+      if let at = answers.firstIndex(where: { stringEquals($0.url, url) }) {
+        totalBytes -= answers[at].json.utf8.count
+        answers.remove(at: at)
+      }
+    }
+
     static func read(_ url: String, _ callback: @escaping @Sendable (String?) -> Void) {
       if let at = answers.firstIndex(where: { stringEquals($0.url, url) }) {
         let kept = answers.remove(at: at)
@@ -1893,6 +1965,10 @@
     private var paneResizeHandle: Int32 = -1
     private var paneMutationHandle: Int32 = -1
     private var manifestRetryTimer: Int32 = -1
+    private var errorEl: DOM.Element?
+    private var errorRetryEl: DOM.Element?
+    private var errorRetryListener: Int32 = -1
+    private var errorAction: (() -> Void)?
     private var wasFullscreen = false
     private let root: DOM.Element
     /// Reused off-screen `<canvas>` and 2D context for ink/space measurement so
@@ -1960,6 +2036,7 @@
         window.clearTimeout(manifestRetryTimer)
         manifestRetryTimer = -1
       }
+      clearObjectError()
       if let placeholder = fillsWindowPlaceholder {
         placeholder.parentElement?.removeChild(placeholder)
         placeholder.forgetIfDetached()
@@ -5289,11 +5366,18 @@
           if manifest.pages.isEmpty {
             // Settled as none after the wait: said as a first answer is.
             if let reason = manifest.error {
+              showObjectError(reason) { [self] in
+                ManifestReads.forget(url)
+                self.manifestRetries = 0
+                self.clearObjectError()
+                self.loadManifest(url: url)
+              }
               root.dispatchEvent(CustomEvent(type: "artifact-manifest-error", detail: reason))
             }
             root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "0"))
             return
           }
+          clearObjectError()
           manifestFailed = false
           if frameIndex < serviceIDs.count && !stringIsEmpty(serviceIDs[frameIndex]) {
             startService = serviceIDs[frameIndex]
@@ -5319,7 +5403,15 @@
           frameLabels.append(page.label)
         }
         if manifest.pages.isEmpty, let reason = manifest.error {
+          showObjectError(reason) { [self] in
+            ManifestReads.forget(url)
+            self.manifestRetries = 0
+            self.clearObjectError()
+            self.loadManifest(url: url)
+          }
           root.dispatchEvent(CustomEvent(type: "artifact-manifest-error", detail: reason))
+        } else if !manifest.pages.isEmpty {
+          clearObjectError()
         }
         root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "\(serviceIDs.count)"))
         if serviceIDs.isEmpty {
@@ -5338,6 +5430,7 @@
         window.clearTimeout(manifestRetryTimer)
         manifestRetryTimer = -1
       }
+      clearObjectError()
       let delay = ArtifactManifest.retryDelay(after: manifestRetries)
       manifestRetries += 1
       manifestRetryTimer = window.setTimeout(delay) { [self] in
@@ -5403,7 +5496,61 @@
     /// The canvas of the page on screen, read; the one before it put away;
     /// the four either side fetched ahead. The rest fetch nothing until they
     /// are paged to.
+    private func clearObjectError() {
+      if let btn = errorRetryEl, errorRetryListener >= 0 {
+        btn.removeEventListener(.click, errorRetryListener)
+      }
+      errorRetryListener = -1
+      errorRetryEl = nil
+      errorAction = nil
+      if let el = errorEl {
+        el.parentElement?.removeChild(el)
+        el.forgetIfDetached()
+      }
+      errorEl = nil
+    }
+
+    private func showObjectError(_ message: String, onRetry: @escaping () -> Void) {
+      guard let object, !stringIsEmpty(message) else { return }
+      clearObjectError()
+      let wrap = document.createElement(.div)
+      wrap.className = "artifact-object-error"
+      let box = document.createElement(.div)
+      box.className = "artifact-object-error-box"
+      box.setAttribute(.role, .alert)
+      box.setAttribute(.ariaLive, .assertive)
+      let icon = document.createElement(.span)
+      icon.className = "artifact-object-error-icon"
+      icon.setAttribute(.ariaHidden, true)
+      icon.innerHTML = StatusIconView(.error, size: lineHeightSmall22).render()
+      box.appendChild(icon)
+      let body = document.createElement(.div)
+      body.className = "artifact-object-error-body"
+      let text = document.createElement(.span)
+      text.textContent = message
+      body.appendChild(text)
+      let retry = document.createElement(.button)
+      retry.className = "artifact-object-error-retry"
+      retry.setAttribute("type", "button")
+      retry.innerHTML = RefreshClockwiseIconView(size: fontSizeSmall14).render()
+      let label = document.createElement(.span)
+      label.textContent = "Retry"
+      retry.appendChild(label)
+      errorAction = onRetry
+      errorRetryListener = retry.addEventListener(.click) { [self] _ in
+        let action = self.errorAction
+        action?()
+      }
+      body.appendChild(retry)
+      box.appendChild(body)
+      wrap.appendChild(box)
+      object.appendChild(wrap)
+      errorEl = wrap
+      errorRetryEl = retry
+    }
+
     private func showFrame(_ idx: Int) {
+      clearObjectError()
       guard frameShown, object != nil, frameWidths[idx] > 0, frameHeights[idx] > 0 else { return }
       // A page shown with no image (`ArtifactManifest.Page.blank`, or every
       // copy failed to load; user, 2026-10-17): no canvas active and none
@@ -5481,6 +5628,7 @@
       blankPages[idx] = true
       root.dispatchEvent(CustomEvent(type: "artifact-canvas-no-image", detail: service))
       guard idx == frameIndex else { return }
+      clearObjectError()
       showFrame(idx)
       reflectPageParse()
     }
@@ -5517,6 +5665,17 @@
         self.cancelDrag()
       }
       canvas.onNoImage = { [self] in self.showNoImage(ofService: service) }
+      canvas.onLoadFailure = { [self] failed in
+        guard let shown = self.shownFrame, shown === canvas else { return }
+        if failed {
+          self.showObjectError("The image failed to load.") { [self] in
+            self.clearObjectError()
+            canvas.retry()
+          }
+        } else {
+          self.clearObjectError()
+        }
+      }
       canvas.setCropping(mayCrop(service))
       canvas.onRegion = { [self] region in self.matchText(to: region) }
       frameViews.append(canvas)

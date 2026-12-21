@@ -128,6 +128,9 @@
     /// Told when the canvas is left with no image: every plain image failed
     /// to load, and the service's own may not stand in.
     var onNoImage: (() -> Void)?
+    /// Told when a live image service settles with nothing loaded (`true`),
+    /// or recovers / starts loading again (`false`).
+    var onLoadFailure: ((Bool) -> Void)?
     /// Whether a canvas is shown: an answer that arrives after it was put
     /// away draws nothing.
     private var showing = false
@@ -193,6 +196,7 @@
     /// else no image (`onNoImage`).
     func setCanvas(serviceID: String, width: Int, height: Int, images: [String] = [], live: Bool = true) {
       clear()
+      onLoadFailure?(false)
       setSpinner(true)
       self.serviceID = serviceID
       plainImage = ""
@@ -346,6 +350,11 @@
         flush()
       }
       frameRequest = window.requestAnimationFrame { [self] in frameTick() }
+    }
+
+    /// Resets the host's breaker cooldowns and bad widths for an explicit retry.
+    func resetHealth() {
+      health?.reset()
     }
 
     /// `callback`, once the view has every image it needs (or has given up
@@ -770,8 +779,24 @@
       guard showing else { return }
       var copyShown = false
       for key in copyKeys where tiles[key]?.loaded ?? false { copyShown = true }
+      var anyLoaded = copyShown
+      if !anyLoaded {
+        for (_, tile) in tiles where tile.loaded {
+          anyLoaded = true
+          break
+        }
+      }
       if copyShown || isSettled { setSpinner(false) }
+      if anyLoaded { onLoadFailure?(false) }
       guard isSettled else { return }
+      var anyStarted = false
+      for (_, tile) in tiles where tile.started {
+        anyStarted = true
+        break
+      }
+      if flushed && drawsService && !readingInfo && !anyLoaded && queue.isEmpty && !anyStarted {
+        onLoadFailure?(true)
+      }
       // What the view does not need goes: the first copies stay; coarser
       // images than it needs, and those of its rank it does not; finer ones
       // too, but where a whole image stands in for tiles the host is not

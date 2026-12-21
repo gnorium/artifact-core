@@ -390,6 +390,15 @@
       didSet { compositor?.onNoImage = onNoImage }
     }
 
+    /// Told when a live image service settles with nothing loaded (`true`),
+    /// or recovers / starts loading again (`false`).
+    var onLoadFailure: ((Bool) -> Void)? {
+      didSet { compositor?.onLoadFailure = onLoadFailure }
+    }
+
+    private var lastImages: [String] = []
+    private var lastLive = true
+
     /// What the image shows now, nil until it has a size.
     var region: ViewerZoom.Region? { surface.region }
 
@@ -564,9 +573,18 @@
     func show(width: Int, height: Int, images: [String] = [], live: Bool = true) {
       frameW = width
       frameH = height
+      lastImages = images
+      lastLive = live
       fitToViewport()
       compositor?.setCanvas(serviceID: serviceID, width: width, height: height, images: images, live: live)
       updateTransform()
+    }
+
+    /// Retries loading this canvas after clearing host cooldowns.
+    func retry() {
+      guard frameW > 0, frameH > 0 else { return }
+      compositor?.resetHealth()
+      show(width: frameW, height: frameH, images: lastImages, live: lastLive)
     }
 
     /// Put away: its tiles go, so only the image on screen holds images.
