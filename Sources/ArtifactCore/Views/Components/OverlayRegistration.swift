@@ -293,21 +293,67 @@ enum OverlayRegistration {
   /// (Hamlet Q1 p. 3's "STand") keeps both boxes apart so the highlight
   /// forms an L/Γ shape rather than swallowing the line below ("Tis I.").
   /// A zone the layout does not hold is left out.
-  static func wordBoxes(_ ids: [String], in zones: [(id: String, line: Int, box: [Double])]) -> [[Double]] {
+  /// Embedded-Swift-safe open-chained hash table over UTF-8 bytes so overlay
+  /// lookups stay O(1) without pulling in `_swift_stdlib_getNormData`.
+  struct StringIndexTable {
+    private var buckets: [[(key: String, value: Int)]]
+    private let mask: Int
+
+    init(capacity: Int) {
+      var size = 64
+      while size < capacity * 2 && size < 16_384 { size *= 2 }
+      buckets = Array(repeating: [], count: size)
+      mask = size - 1
+    }
+
+    private func slot(_ key: String) -> Int {
+      var hash: UInt64 = 14_695_981_039_346_656_037
+      for byte in key.utf8 {
+        hash ^= UInt64(byte)
+        hash = hash &* 1_099_511_628_211
+      }
+      return Int(hash & UInt64(mask))
+    }
+
+    mutating func insert(_ key: String, value: Int) {
+      let bucket = slot(key)
+      for entry in buckets[bucket] where stringEquals(entry.key, key) { return }
+      buckets[bucket].append((key, value))
+    }
+
+    func value(for key: String) -> Int? {
+      let bucket = slot(key)
+      for entry in buckets[bucket] where stringEquals(entry.key, key) { return entry.value }
+      return nil
+    }
+  }
+
+  static func wordBoxes(
+    _ ids: [String], in zones: [(id: String, line: Int, box: [Double])], index: StringIndexTable? = nil
+  ) -> [[Double]] {
+    let table: StringIndexTable
+    if let index {
+      table = index
+    } else {
+      var built = StringIndexTable(capacity: zones.count)
+      for i in zones.indices { built.insert(zones[i].id, value: i) }
+      table = built
+    }
     var lines: [Int] = []
     var boxes: [[Double]] = []
     for id in ids {
-      guard let zone = zones.first(where: { stringEquals($0.id, id) }) else { continue }
+      guard let zoneIndex = table.value(for: id) else { continue }
+      let zone = zones[zoneIndex]
       let zh = zone.box[3] - zone.box[1]
-      if let index = lines.indices.first(where: { i in
+      if let lineIndex = lines.indices.first(where: { i in
         guard lines[i] == zone.line else { return false }
         let bh = boxes[i][3] - boxes[i][1]
         let shorter = min(bh, zh)
         let taller = max(bh, zh)
         return shorter > 0 && taller <= 1.5 * shorter
       }) {
-        let box = boxes[index]
-        boxes[index] = [
+        let box = boxes[lineIndex]
+        boxes[lineIndex] = [
           min(box[0], zone.box[0]), min(box[1], zone.box[1]), max(box[2], zone.box[2]), max(box[3], zone.box[3]),
         ]
       } else {

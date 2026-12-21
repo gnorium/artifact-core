@@ -1870,6 +1870,7 @@
     /// The window and document listeners, observers, and timers, so a reader
     /// whose viewer has left the page can let go of them.
     private var keyDownListener: Int32 = -1
+    private var footerResizeListener: Int32 = -1
     private var fullscreenListener: Int32 = -1
     private var paneResizeHandle: Int32 = -1
     private var paneMutationHandle: Int32 = -1
@@ -1910,6 +1911,10 @@
       if fullscreenListener >= 0 {
         document.removeEventListener(.fullscreenchange, fullscreenListener)
         fullscreenListener = -1
+      }
+      if footerResizeListener >= 0 {
+        window.removeEventListener("resize", footerResizeListener)
+        footerResizeListener = -1
       }
       if selectionListener >= 0 {
         document.removeEventListener("selectionchange", selectionListener)
@@ -2178,7 +2183,7 @@
           trigger.setAttribute(.ariaExpanded, next)
           chevron?.morph(toExpanded: !next)
         }
-        _ = window.addEventListener("resize") { _ in
+        footerResizeListener = window.addEventListener("resize") { _ in
           if let width = footer.getBoundingClientRect()?.width, width >= 504.0 {
             footer.setAttribute(data("footer-menu-open"), "false")
             trigger.setAttribute(.ariaExpanded, false)
@@ -5535,10 +5540,16 @@
     /// (each page's `pb n`, or for text alone the host's printed page,
     /// `data-printed-page`) where every page has one; else each image's
     /// place in the provider's sequence (1, 2, 3); text alone, nothing.
+    private static func isMeaningfulLabel(_ raw: String) -> Bool {
+      let trimmed = stringTrim(raw)
+      return !stringIsEmpty(trimmed) && !stringEquals(trimmed, "-") && !stringEquals(trimmed, "–")
+        && !stringEquals(trimmed, "—")
+    }
+
     private func label(of index: Int) -> String {
       guard index < serviceIDs.count else { return "" }
       let count = serviceIDs.count
-      if frameLabels.count >= count, frameLabels.prefix(count).allSatisfy({ !stringIsEmpty(stringTrim($0)) }) {
+      if frameLabels.count >= count, frameLabels.prefix(count).allSatisfy(Self.isMeaningfulLabel) {
         return stringTrim(frameLabels[index])
       }
       if let printed = printedLabels(count: count) { return printed[index] }
@@ -6711,27 +6722,33 @@
       else { return nil }
       let key = (page.getAttribute(data("service-id")) ?? "") + " " + (layer.getAttribute(data("layer")) ?? "")
       if let wordLinks, stringEquals(wordLinks.key, key) { return wordLinks }
-      // The word zones' boxes, by their ids and lines.
+      // The word zones' boxes, by their ids and lines, indexed once in O(1) lookup table.
       let zones = OverlayRegistration.wordZones(scanLayout(of: page))
+      var zoneIndex = OverlayRegistration.StringIndexTable(capacity: zones.count)
+      for i in zones.indices { zoneIndex.insert(zones[i].id, value: i) }
       // Each word's boxes, by its place ("line:word"): its zones' union a
       // scan line (`OverlayRegistration.wordBoxes`).
       var named: [(place: String, boxes: [[Double]])] = []
+      var namedIndex = OverlayRegistration.StringIndexTable(capacity: zones.count)
       for entry in stringSplit(page.getAttribute(data("word-zones")) ?? "", separator: ";") {
         let parts = stringSplit(entry, separator: " ")
         guard parts.count > 1 else { continue }
-        let boxes = OverlayRegistration.wordBoxes(Array(parts[1...]), in: zones)
-        if !boxes.isEmpty { named.append((parts[0], boxes)) }
+        let boxes = OverlayRegistration.wordBoxes(Array(parts[1...]), in: zones, index: zoneIndex)
+        if !boxes.isEmpty {
+          namedIndex.insert(parts[0], value: named.count)
+          named.append((parts[0], boxes))
+        }
       }
       // Its parts in the layer, in order.
       var words: [(place: String, parts: [DOM.Element], boxes: [[Double]])] = []
-      var places: [String] = []
+      var placesIndex = OverlayRegistration.StringIndexTable(capacity: named.count)
       for element in layer.querySelectorAll(".tei-word") {
         let place = (element.getAttribute(data("line")) ?? "") + ":" + (element.getAttribute(data("word")) ?? "")
-        if let index = places.firstIndex(where: { stringEquals($0, place) }) {
+        if let index = placesIndex.value(for: place) {
           words[index].parts.append(element)
-        } else if let word = named.first(where: { stringEquals($0.place, place) }) {
-          places.append(place)
-          words.append((place, [element], word.boxes))
+        } else if let namedAt = namedIndex.value(for: place) {
+          placesIndex.insert(place, value: words.count)
+          words.append((place, [element], named[namedAt].boxes))
         }
       }
       var elements: [(index: Int, parts: [DOM.Element], box: [Double])] = []
