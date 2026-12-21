@@ -859,21 +859,12 @@
         minHeight(0)
         overflow(.clip)
       }
-      descendant(".artifact-object-error") {
-        position(.absolute)
-        inset(0)
-        display(.flex)
-        alignItems(.center)
-        justifyContent(.center)
-        padding(spacing16)
-        backgroundColor(backgroundColorBase)
-        zIndex(2)
-      }
-      descendant(".artifact-object-error-box") {
+      selector("& + .artifact-error-alert") {
         display(.flex)
         alignItems(.flexStart)
         gap(spacing8)
-        maxWidth(px(440))
+        width(perc(100))
+        marginBlockStart(spacing16)
         padding(spacing16)
         borderWidth(borderWidthBase)
         borderStyle(.solid)
@@ -886,46 +877,54 @@
         lineHeight(lineHeightMedium26)
         boxSizing(.borderBox)
       }
-      descendant(".artifact-object-error-icon") {
+      selector("& + .artifact-error-alert .artifact-error-icon") {
         display(.flex)
         alignItems(.center)
         height(lineHeightMedium26)
         color(colorRed)
         flexShrink(0)
       }
-      descendant(".artifact-object-error-body") {
+      selector("& + .artifact-error-alert .artifact-error-content") {
         display(.flex)
-        flexDirection(.column)
-        alignItems(.flexStart)
-        gap(spacing12)
+        flexWrap(.wrap)
+        alignItems(.center)
+        columnGap(spacing12)
+        rowGap(spacing4)
+        flex(1)
         minWidth(0)
       }
-      descendant(".artifact-object-error-retry") {
+      selector("& + .artifact-error-alert .artifact-error-message") {
+        flex(1, 1, px(240))
+        minWidth(0)
+        overflowWrap(.anywhere)
+      }
+      selector("& + .artifact-error-alert .artifact-error-retry") {
         display(.inlineFlex)
         alignItems(.center)
         gap(spacing8)
-        padding(spacing8, spacing16)
-        minHeight(minSizeInteractiveTouch)
-        border(borderWidthBase, .solid, borderColorBase)
-        borderRadius(borderRadiusPill)
-        backgroundColor(backgroundColorBase)
-        color(colorBase)
+        padding(spacing4, spacing8)
+        borderWidth(0)
+        borderStyle(.none)
+        borderRadius(borderRadiusBase)
+        backgroundColor(backgroundColorTransparent)
+        color(colorBlue)
         fontFamily(typographyFontSans)
-        fontSize(fontSizeSmall14)
+        fontSize(fontSizeMedium16)
         fontWeight(fontWeightSemiBold)
         lineHeight(lineHeightSmall22)
         cursor(.pointer)
         boxSizing(.borderBox)
       }
-      descendant(".artifact-object-error-retry svg") {
+      selector("& + .artifact-error-alert .artifact-error-retry:hover", "& + .artifact-error-alert .artifact-error-retry:focus-visible") {
+        backgroundColor(backgroundColorBlueSubtleHover)
+        color(colorBlueHover)
+      }
+      selector("& + .artifact-error-alert .artifact-error-retry:active") {
+        backgroundColor(backgroundColorBlueSubtleActive)
+      }
+      selector("& + .artifact-error-alert .artifact-error-retry svg") {
         display(.block)
         flexShrink(0)
-      }
-      descendant(".artifact-object-error-retry:hover") {
-        backgroundColor(backgroundColorGraySubtleHover)
-      }
-      descendant(".artifact-object-error-retry:active") {
-        backgroundColor(backgroundColorGraySubtleActive)
       }
       descendant(".artifact-markup-viewport") {
         flex(1, 1, perc(50))
@@ -5514,29 +5513,32 @@
       errorEl = nil
     }
 
+    private static nonisolated(unsafe) var errorAlertSequence = 0
+
     private func showObjectError(_ message: String, onRetry: @escaping () -> Void) {
-      guard let object, !stringIsEmpty(message) else { return }
+      guard !stringIsEmpty(message), let parent = root.parentElement else { return }
       clearObjectError()
-      let wrap = document.createElement(.div)
-      wrap.className = "artifact-object-error"
-      let box = document.createElement(.div)
-      box.className = "artifact-object-error-box"
-      box.setAttribute(.role, .alert)
-      box.setAttribute(.ariaLive, .assertive)
+      Self.errorAlertSequence &+= 1
+      let token = intToString(Self.errorAlertSequence)
+      root.insertAdjacentHTML(
+        .afterend,
+        "<div class=\"artifact-error-alert\" role=\"alert\" aria-live=\"assertive\" data-error-token=\"\(token)\"></div>")
+      guard let alert = parent.querySelector(".artifact-error-alert[data-error-token=\"\(token)\"]") else { return }
       let icon = document.createElement(.span)
-      icon.className = "artifact-object-error-icon"
+      icon.className = "artifact-error-icon"
       icon.setAttribute(.ariaHidden, true)
       icon.innerHTML = StatusIconView(.error, size: lineHeightSmall22).render()
-      box.appendChild(icon)
-      let body = document.createElement(.div)
-      body.className = "artifact-object-error-body"
+      alert.appendChild(icon)
+      let content = document.createElement(.div)
+      content.className = "artifact-error-content"
       let text = document.createElement(.span)
+      text.className = "artifact-error-message"
       text.textContent = message
-      body.appendChild(text)
+      content.appendChild(text)
       let retry = document.createElement(.button)
-      retry.className = "artifact-object-error-retry"
+      retry.className = "artifact-error-retry"
       retry.setAttribute("type", "button")
-      retry.innerHTML = RefreshClockwiseIconView(size: fontSizeSmall14).render()
+      retry.innerHTML = RefreshClockwiseIconView(size: fontSizeMedium16).render()
       let label = document.createElement(.span)
       label.textContent = "Retry"
       retry.appendChild(label)
@@ -5545,11 +5547,9 @@
         let action = self.errorAction
         action?()
       }
-      body.appendChild(retry)
-      box.appendChild(body)
-      wrap.appendChild(box)
-      object.appendChild(wrap)
-      errorEl = wrap
+      content.appendChild(retry)
+      alert.appendChild(content)
+      errorEl = alert
       errorRetryEl = retry
     }
 
