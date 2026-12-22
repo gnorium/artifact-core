@@ -1161,6 +1161,7 @@
       }
       descendant(".artifact-markup[data-over-text='true']") { cursor(.text) }
       descendant(".artifact-markup[data-dragging='true']") { cursor(.grabbing) }
+      descendant(".artifact-markup[data-dragging='true'] *") { cursor(.grabbing).important() }
       selector("& .artifact-markup") {
         CSS.Property("touch-action", "pan-x pan-y")
         // Its scroll is the reader's or the sync's alone: the browser's
@@ -1455,7 +1456,15 @@
       // The edition's word the scan's under the pointer is (user,
       // 2026-10-14; 2026-12-12: blue ink on Parse, matching Parse's own
       // hover/open state, while the raster scan wears the translucent blue
-      // band).
+      // band). Suppress flaky WebKit `:hover` blue paint inside hydrated
+      // scaled markup so selection-end terms cannot stay blue after unhover;
+      // explicit `data-corresponding` / open / focus-visible states govern.
+      selector(
+        "[data-wasm-status='started'] & .artifact-markup .tei-word[role='button']:hover:not([data-corresponding='true']):not([aria-expanded='true']):not([data-gloss-active='true']):not(:focus-visible)",
+        "[data-wasm-status='started'] & .artifact-markup [data-gloss-element]:hover:not([data-corresponding='true']):not([aria-expanded='true']):not(:focus-visible)"
+      ) {
+        color(.inherit)
+      }
       selector(
         "& .artifact-markup .tei-word[data-corresponding='true']",
         "& .artifact-markup [data-gloss-element][data-corresponding='true']"
@@ -2020,6 +2029,14 @@
       if selectionListener >= 0 {
         document.removeEventListener("selectionchange", selectionListener)
         selectionListener = -1
+      }
+      if parseUpListener >= 0 {
+        window.removeEventListener(.mouseup, parseUpListener)
+        parseUpListener = -1
+      }
+      if parseBlurListener >= 0 {
+        window.removeEventListener("blur", parseBlurListener)
+        parseBlurListener = -1
       }
       endPan()
       cancelDrag()
@@ -4180,6 +4197,9 @@
     /// would stand by there (`caretPositionFromPoint`) has the point in its
     /// box, either side of the caret.
     private func isOnText(x: Double, y: Double) -> Bool {
+      if let hit = document.elementFromPoint(x, y), let _ = hit.closest(".tei-word, .tei-run, .tei-noted") {
+        return true
+      }
       guard let caret = document.caretPositionFromPoint(x, y), let text = caret.offsetNode as? DOM.Text else {
         return false
       }
@@ -4188,7 +4208,9 @@
         let range = document.createRange()
         range.setStart(text, start)
         range.setEnd(text, end)
-        if let box = range.getBoundingClientRect(), x >= box.left, x <= box.right, y >= box.top, y <= box.bottom {
+        if let box = range.getBoundingClientRect(),
+          x >= box.left - 6, x <= box.right + 6, y >= box.top - 3, y <= box.bottom + 3
+        {
           return true
         }
       }
@@ -4201,6 +4223,7 @@
     private func beginPan(_ event: Event) {
       if overlayLocked {
         guard overlayRests, event.button == 0, event.clickCount <= 1, !event.shiftKey,
+          event.target?.closest(".tei-word, .tei-run, .tei-noted") == nil,
           !isOnText(x: event.clientX, y: event.clientY), let pane = parsePane
         else { return }
         // The overlay at rest: a drag pans the text and its structure as one.
@@ -4232,6 +4255,7 @@
       }
       // Reflowed, a press selects text as in any text pane: nothing pans.
       guard !reflowOn, !rawVisible, let pane = parsePane, event.button == 0, event.clickCount <= 1, !event.shiftKey,
+        event.target?.closest(".tei-word, .tei-run, .tei-noted") == nil,
         !isOnText(x: event.clientX, y: event.clientY)
       else { return }
       // Code being edited takes its own presses: its caret, its selection.
@@ -6966,6 +6990,10 @@
 
     /// The edition's words marked as the scan's under the pointer.
     private var correspondingWords: [DOM.Element] = []
+    /// Suppresses hover highlights while the reader drags a text selection in Parse.
+    private var parseSelecting = false
+    private var parseUpListener: Int32 = -1
+    private var parseBlurListener: Int32 = -1
 
     /// Whether the word correspondence applies: the scan shown beside the
     /// rendered page, the overlay off.
@@ -6989,7 +7017,27 @@
     /// part bands both its zones, and either zone marks both its parts.
     private func setupCorrespondence() {
       guard let pane = parsePane else { return }
+      _ = pane.addEventListener(.mousedown) { [self] _ in
+        self.parseSelecting = true
+        self.pointParse(at: nil)
+      }
+      if parseUpListener >= 0 { window.removeEventListener(.mouseup, parseUpListener) }
+      parseUpListener = window.addEventListener(.mouseup) { [self] _ in
+        self.parseSelecting = false
+        if let selection = window.getSelection(), !selection.isCollapsed {
+          self.pointParse(at: nil)
+        }
+      }
+      if parseBlurListener >= 0 { window.removeEventListener("blur", parseBlurListener) }
+      parseBlurListener = window.addEventListener("blur") { [self] _ in
+        self.parseSelecting = false
+        self.pointParse(at: nil)
+      }
       _ = pane.addEventListener(.mouseover) { [self] event in
+        if self.parseSelecting {
+          self.pointParse(at: nil)
+          return
+        }
         guard let target = event.target else { return }
         self.pointParse(at: target.closest(".tei-word, [data-gloss-element]"))
       }
@@ -7198,28 +7246,31 @@
     /// The scan's zones of an edition word or rendered element, banded, and
     /// its other parts marked; none clears them.
     private func pointParse(at item: DOM.Element?) {
-      guard let canvas = shownFrame else { return }
-      guard let item, corresponds, let links = currentWordLinks() else {
+      guard let item, !parseSelecting, !selectsSentences, !rawVisible, !overlayOn, !overlayLeaving else {
         mark([])
+        shownFrame?.showWord([])
+        shownFrame?.clearElement()
+        return
+      }
+      let hoverable = stringEquals(item.getAttribute("role") ?? "", "button")
+        || item.hasAttribute(data("gloss-element"))
+      if corresponds, let canvas = shownFrame, let links = currentWordLinks() {
+        if let linked = links.words.first(where: { $0.parts.contains { $0.id == item.id } }) {
+          canvas.clearElement()
+          mark(linked.parts)
+          canvas.showWord(linked.boxes)
+          return
+        }
+        if let element = links.elements.first(where: { $0.parts.contains { $0.id == item.id } }) {
+          canvas.clearElement()
+          mark(element.parts)
+          canvas.showWord([element.box])
+          return
+        }
         canvas.showWord([])
         canvas.clearElement()
-        return
       }
-      if let linked = links.words.first(where: { $0.parts.contains { $0.id == item.id } }) {
-        canvas.clearElement()
-        mark(linked.parts.filter { $0.id != item.id })
-        canvas.showWord(linked.boxes)
-        return
-      }
-      if let element = links.elements.first(where: { $0.parts.contains { $0.id == item.id } }) {
-        canvas.clearElement()
-        mark(element.parts.filter { $0.id != item.id })
-        canvas.showWord([element.box])
-        return
-      }
-      mark([])
-      canvas.showWord([])
-      canvas.clearElement()
+      mark(hoverable ? [item] : [])
     }
 
     /// The edition's words of the scan's word under a point of the window
