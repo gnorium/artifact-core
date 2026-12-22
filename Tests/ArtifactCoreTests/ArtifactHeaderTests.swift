@@ -92,7 +92,8 @@ final class ArtifactHeaderTests: XCTestCase {
     let css = sheets.map { $0.css }.joined(separator: "\n")
     let on = "[data-header='true']:not([data-overlay-active='true']):not([data-overlay-registered='true'])"
     XCTAssertTrue(css.contains("\(on) .artifact-markup-box"), "the header on leaves the markup's pane")
-    XCTAssertTrue(css.contains("\(on) .artifact-under-markup"), "the header on leaves the diff under the pane")
+    XCTAssertFalse(css.contains(".artifact-under-markup"), "bottom diff drawer removed")
+    XCTAssertTrue(css.contains("[data-header='true'] .artifact-compare-header"), "header diff lives in right compare pane")
   }
 
   func testWithNoMarkupTheHeaderStandsBesideTheFramesAlone() throws {

@@ -107,16 +107,29 @@
     /// (`data-open="true"` on `.artifact-header-bar`). Closed, it takes no
     /// room: an empty row still took the header's gap under the controls.
     let bar: [DOM.Node]
-    /// What the host shows under the markup pane, in its column (a page's
-    /// diff, the markup's and not the image's: user 2026-10-15): beside the
-    /// image when the two stand side by side, above it when they are
-    /// stacked; one layout whether the reader is on the page or
-    /// fullscreen, which only enlarges it. Empty, nothing is drawn.
-    let underMarkup: [DOM.Node]
-    /// What the host shows under the header pane, in its column, while the
-    /// Header switch is on (the header's diff: user, 2026-10-26). Empty,
-    /// nothing is drawn.
-    let underHeader: [DOM.Node]
+    /// Whether the header carries the compare/diff toggle (`±`) that opens
+    /// the right pane with the previous Parse, unified XML diff, or unified
+    /// Header diff (`compareParse`, `compareDiff`, `compareHeader`).
+    let compareSwitch: Bool
+    /// Whether toggling XML (`</>`) or Header ON while Frame is off
+    /// automatically opens the right compare pane on a changed page/header
+    /// (true on read-only diff readers, false on editable Revise).
+    let compareAuto: Bool
+    /// Previous rendered Parse pages shown in the right compare pane when
+    /// Parse (or English Parse) is active and `[±]` is on.
+    let compareParse: [DOM.Node]
+    /// Unified XML diff slots shown in the right compare pane when XML is
+    /// active and `[±]` is on.
+    let compareDiff: [DOM.Node]
+    /// Unified Header diff shown in the right compare pane when Header is
+    /// active and `[±]` is on.
+    let compareHeader: [DOM.Node]
+    /// Whether the footer carries the Split diff toggle (visible and disabled
+    /// until `[±]` Compare/Diff is active in XML or Header mode; Unified by default).
+    let splitSwitch: Bool
+    /// Whether the code pane is editable (Revise), so `Split` starts off per
+    /// viewer instead of inheriting `sessionStorage` and stays local.
+    let editableCode: Bool
     /// How many pages the markup has, when the host knows: the pager
     /// counts them from the start, before a manifest is read (which may
     /// count its canvases instead). Nil: unknown until the reader counts
@@ -182,13 +195,18 @@
       markupFollowsCanvas: Bool = false,
       markupFrames: [Int] = [],
       typedText: Bool = false,
+      compareSwitch: Bool = false,
+      compareAuto: Bool = false,
+      splitSwitch: Bool = false,
+      editableCode: Bool = false,
       @HTMLBuilder markup: () -> [DOM.Node] = { [] },
       @HTMLBuilder canvas: () -> [DOM.Node] = { [] },
       @HTMLBuilder footerSwitches: () -> [DOM.Node] = { [] },
       @HTMLBuilder actions: () -> [DOM.Node] = { [] },
       @HTMLBuilder bar: () -> [DOM.Node] = { [] },
-      @HTMLBuilder underMarkup: () -> [DOM.Node] = { [] },
-      @HTMLBuilder underHeader: () -> [DOM.Node] = { [] },
+      @HTMLBuilder compareParse: () -> [DOM.Node] = { [] },
+      @HTMLBuilder compareDiff: () -> [DOM.Node] = { [] },
+      @HTMLBuilder compareHeader: () -> [DOM.Node] = { [] },
       @HTMLBuilder afterLabel: () -> [DOM.Node] = { [] }
     ) {
       self.manifestURL = manifestURL
@@ -208,13 +226,18 @@
       self.markupFollowsCanvas = markupFollowsCanvas
       self.markupFrames = markupFrames
       self.typedText = typedText
+      self.compareSwitch = compareSwitch
+      self.compareAuto = compareAuto
+      self.splitSwitch = splitSwitch
+      self.editableCode = editableCode
       self.markup = markup()
       self.canvas = canvas()
       self.footerSwitches = footerSwitches()
       self.actions = actions()
       self.bar = bar()
-      self.underMarkup = underMarkup()
-      self.underHeader = underHeader()
+      self.compareParse = compareParse()
+      self.compareDiff = compareDiff()
+      self.compareHeader = compareHeader()
       self.afterLabel = afterLabel()
     }
 
@@ -241,11 +264,11 @@
 
     /// Whether the viewer offers the Header switch and draws the header
     /// pane: when the document has a header now, or had one before that an
-    /// object or edit removed (`headerRing`, `underHeader`; user, 2026-10-26).
+    /// object or edit removed (`headerRing`, `compareHeader`; user, 2026-10-26).
     private var hasHeader: Bool {
       // Text alone has no source document to show the header of: its
       // header is the host's, written for it (a quote's page).
-      !textOnly && (documentHeader != nil || lazyHeader || !(headerRing ?? "").isEmpty || !underHeader.isEmpty)
+      !textOnly && (documentHeader != nil || lazyHeader || !(headerRing ?? "").isEmpty || !compareHeader.isEmpty)
     }
 
     /// The header carries no title (user, 2026-10-09): on a biblio page
@@ -291,9 +314,39 @@
             }
             .class("artifact-canvas-title")
           }
-          if !actions.isEmpty || switchesCanvas {
+          if !actions.isEmpty || splitSwitch || compareSwitch || switchesCanvas {
             div {
               actions
+              if splitSwitch {
+                ToggleButtonView(
+                  label: "Split",
+                  icon: IconView(icon: { s in Columns2IconView(size: s) }, size: ButtonView.ButtonSize.medium.iconSize),
+                  modelValue: false,
+                  weight: .subtle,
+                  buttonColor: .gray,
+                  disabled: true,
+                  iconOnly: true,
+                  ariaLabel: "Split diff",
+                  title: "Split diff",
+                  size: .medium,
+                  class: "artifact-split-toggle"
+                )
+              }
+              if compareSwitch {
+                ToggleButtonView(
+                  label: "Diff",
+                  icon: IconView(
+                    icon: { s in DiffIconView(size: s) }, size: ButtonView.ButtonSize.medium.iconSize),
+                  modelValue: false,
+                  weight: .subtle,
+                  buttonColor: .gray,
+                  iconOnly: true,
+                  ariaLabel: "Diff",
+                  title: "Diff",
+                  size: .medium,
+                  class: "artifact-compare-toggle"
+                )
+              }
               // The Frame switch is distinct from the adjacent page-navigation arrows.
               if switchesCanvas {
                 // Drawn as the footer's switches are (user, 2026-10-20):
@@ -354,16 +407,18 @@
                   if !lazyHeader {
                     CodeView(documentHeader ?? "", showLineNumbers: false, lined: true, colorLinesOnReveal: true)
                   }
+                  if splitSwitch && !compareHeader.isEmpty {
+                    div {}
+                      .class("artifact-split-pane artifact-split-header-previous")
+                      .role("region")
+                      .ariaLabel("Previous header diff")
+                  }
                 }
                 .class("artifact-document-header")
                 .role("region")
                 .ariaLabel("Header")
                 .data("ring", headerRing ?? "")
                 .data("header-lazy", lazyHeader)
-              }
-              if !underHeader.isEmpty {
-                div { underHeader }
-                  .class("artifact-under-header")
               }
               if !markup.isEmpty {
                 // The pane in a box of its own, which a host's ring around
@@ -372,12 +427,14 @@
                 div {
                   div { markup }
                     .class("artifact-markup")
+                  if splitSwitch {
+                    div {}
+                      .class("artifact-split-pane artifact-split-previous")
+                      .role("region")
+                      .ariaLabel("Previous diff")
+                  }
                 }
                 .class("artifact-markup-box")
-              }
-              if !underMarkup.isEmpty {
-                div { underMarkup }
-                  .class("artifact-under-markup")
               }
             }
             .class("artifact-markup-viewport")
@@ -388,6 +445,37 @@
             // from its viewport, which neither scrolls nor zooms: in the pane
             // it sat at the pane's scroll, so a pane scrolled sideways (a
             // zoomed page) cut it off at its left (user, 2026-10-14).
+            .data("sheet-host", true)
+          }
+
+          // The compare/diff right pane (`±`): mutually exclusive with Frame.
+          // Shows previous rendered Parse in Parse mode, unified XML diff in
+          // XML mode, or unified Header diff in Header mode at full height.
+          if compareSwitch {
+            div {
+              div {
+                div {
+                  div { compareParse }
+                    .class("artifact-compare-parse")
+                    .tabindex(0)
+                  div { compareDiff }
+                    .class("artifact-compare-diff")
+                  if !compareHeader.isEmpty {
+                    div { compareHeader }
+                      .class("artifact-compare-header")
+                  }
+                  if splitSwitch {
+                    div {}
+                      .class("artifact-split-pane artifact-split-proposed")
+                      .role("region")
+                      .ariaLabel("Proposed diff")
+                  }
+                }
+                .class("artifact-compare")
+              }
+              .class("artifact-compare-box")
+            }
+            .class("artifact-compare-viewport")
             .data("sheet-host", true)
           }
 
@@ -480,7 +568,7 @@
               // which holds both panes still (user, 2026-10-14). Only where
               // the text traces the canvas (`traced`): typed text has no
               // place on the page to keep or lay (user, 2026-11-05).
-              if traced {
+              if traced || (compareSwitch && !typedText) {
                 ToggleButtonView(
                   label: "Detach",
                   icon: IconView(icon: { s in RefreshClockwiseOffIconView(size: s) }, size: ButtonView.ButtonSize.medium.iconSize),
@@ -493,6 +581,8 @@
                   size: .medium,
                   class: "artifact-detach-toggle"
                 )
+              }
+              if traced {
                 ToggleButtonView(
                   label: "Overlay",
                   icon: IconView(icon: { s in LayersIconView(size: s) }, size: ButtonView.ButtonSize.medium.iconSize),
@@ -591,6 +681,11 @@
         "markup-shown",
         !markupFollowsCanvas || markupFrames.isEmpty || markupFrames.contains((startCanvas ?? 0) + 1))
       .data("typed-text", typedText)
+      .data("compare-shown", false)
+      .data("compare-auto", compareAuto)
+      .data("diff-split", false)
+      .data("split-switch", splitSwitch)
+      .data("editable-code", editableCode)
       // The Header switch's state, off at first (`header`).
       .data("header", false)
       // The English switch's state, which a host's rules within the viewer
@@ -598,6 +693,7 @@
       .style {
         artifactLayoutCSS()
         artifactPanesCSS()
+        artifactSplitCSS()
         artifactOverlayCSS()
         artifactControlsCSS()
       }
@@ -710,7 +806,7 @@
       descendant(".artifact-header-bar[data-open='false']") {
         display(.none)
       }
-      selector("& .artifact-page-nav", "& .artifact-xml-toggle", "& .artifact-header-toggle", "& .artifact-english-toggle", "& .artifact-reflow-toggle", "& .artifact-detach-toggle", "& .artifact-overlay-toggle") {
+      selector("& .artifact-page-nav", "& .artifact-xml-toggle", "& .artifact-header-toggle", "& .artifact-english-toggle", "& .artifact-reflow-toggle", "& .artifact-detach-toggle", "& .artifact-overlay-toggle", "& .artifact-compare-toggle", "& .artifact-split-toggle") {
         flexShrink(0)
       }
       // Its total unknown, the pager reads "1 of —" till it is known
@@ -959,44 +1055,20 @@
       }
       // A following page off its own frames (`markupFrames`): the pane
       // empty, as the server paints it and the reader keeps it.
-      selector("&[data-markup-shown='false'] .artifact-markup .tei-page") {
+      selector("&[data-markup-shown='false'] .artifact-markup .tei-page", "&[data-markup-shown='false'] .artifact-compare-parse .tei-page") {
         display(.none).important()
       }
-      // Under the markup pane, in its column, a zone for what the host
-      // shows under the pane (a page's diff), laid out in it as a column.
-      // The zone never scrolls: what it holds is a pane of its own, its box
-      // the one scroller, both ways, its sideways bar at its foot as the
-      // pane's is (user, 2026-11-05: the diff "should scroll just like the
-      // quote pane"). Clipped with no least size of its own, as every
-      // clipped box of the reader is. The pane keeps the rest of the column.
-      descendant(".artifact-under-markup") {
-        display(.flex)
-        flexDirection(.column)
-        flexShrink(0)
-        minWidth(0)
-        minHeight(0)
-        maxHeight(perc(40))
-        overflow(.clip)
-      }
-      // A diff under its pane on the page's own ground, as the pane above
-      // it is: never the scan or the edition showing through it while the
-      // overlay leaves (user, 2026-10-27).
-      selector("& .artifact-under-markup", "& .artifact-under-header") { backgroundColor(backgroundColorBase) }
       // The document's header, under its switch (user, 2026-10-21): code,
       // read-only on the code's own gray, the whole column while it is on,
       // a zone that scrolls both ways. It and the XML switch share the
       // column as radio toggles do: the header on puts the markup's pane
-      // (and what stands under it, a page's diff) away, never stacked
-      // with the page's code.
+      // away, never stacked with the page's code.
       // Edged and ringed as the markup's box is, the same room around it
       // for the ring's outline, drawn outward: the two share the column.
       descendant(".artifact-document-header") {
         display(.none)
         border(borderWidthBase, .solid, borderColorTransparent)
         margin(borderWidthBase)
-      }
-      descendant(".artifact-under-header") {
-        display(.none)
       }
       for (state, color) in [("added", borderColorGreen), ("removed", borderColorRed), ("changed", borderColorOrange)] {
         selector("& .artifact-document-header[data-ring='\(state)']") {
@@ -1025,32 +1097,116 @@
         overflow(.auto)
         backgroundColor(backgroundColorNeutralSubtle)
       }
-      // A diff under the header pane splits the column evenly with it, as a
-      // page's diff splits the column with the markup pane (user, 2026-10-26).
-      selector("&[data-header='true']:has(.artifact-under-header) .artifact-document-header") {
-        flex(1, 1, 0)
-      }
-      // Laid out so while the overlay it put away leaves too (`overlayAside`):
-      // the diff as it will rest, never its whole length pushing the header
-      // out of the column and then snapping (user, 2026-10-27). A zone as
-      // the markup's is (`.artifact-under-markup`): it never scrolls, its
-      // diff's box does, as the pane above it does (user, 2026-11-05).
       selector(
-        "&[data-header='true']:not([data-overlay-active='true']):not([data-overlay-registered='true']) .artifact-under-header",
-        "&[data-header='true'][data-overlay-put-away='true'][data-overlay-fading='true'] .artifact-under-header"
+        "&[data-header='true']:not([data-overlay-active='true']):not([data-overlay-registered='true']) .artifact-markup-box"
       ) {
+        display(.none).important()
+      }
+      // Right compare pane (`±`): mutually exclusive with Frame, showing
+      // Previous Parse, unified XML Diff, or unified Header Diff at full height.
+      selector("&:not([data-compare-shown='true']) .artifact-compare-viewport") {
+        display(.none)
+      }
+      descendant(".artifact-compare-viewport") {
+        flex(1, 1, perc(50))
+        position(.relative)
+        minWidth(0)
+        minHeight(0)
+        overflow(.clip)
         display(.flex)
         flexDirection(.column)
-        flex(1, 1, 0)
+        borderInlineStart(borderWidthBase, .solid, borderColorSubtle)
+        backgroundColor(backgroundColorBase)
+        media(maxWidth(maxWidthBreakpointMobile)) {
+          borderInlineStart(.none).important()
+          borderBlockStart(borderWidthBase, .solid, borderColorSubtle).important()
+        }
+      }
+      descendant(".artifact-compare-box") {
+        position(.relative)
+        border(borderWidthBase, .solid, borderColorTransparent)
+        margin(borderWidthBase)
+        display(.flex)
+        flexDirection(.column)
+        flex(1, 1, .auto)
+        minHeight(0)
+        minWidth(0)
+      }
+      descendant(".artifact-compare") {
+        display(.flex)
+        flexDirection(.column)
+        flex(1, 1, .auto)
+        minWidth(0)
+        minHeight(0)
+        overflow(.clip)
+        backgroundColor(backgroundColorBase)
+      }
+      descendant(".artifact-compare-parse") {
+        display(.flex)
+        flexDirection(.column)
+        flex(1, 1, .auto)
+        minWidth(0)
+        minHeight(0)
+        overflow(.auto)
+        padding(0)
+        backgroundColor(backgroundColorBase)
+        CSS.Property("touch-action", "pan-x pan-y")
+        CSS.Property("overflow-anchor", "none")
+        CSS.Property("overscroll-behavior", "contain")
+        cursor(.grab)
+      }
+      descendant(".artifact-compare-diff") {
+        display(.none)
+      }
+      descendant(".artifact-compare-header") {
+        display(.none)
+      }
+      selector(
+        "&[data-raw='true'] .artifact-compare-parse",
+        "&[data-header='true'] .artifact-compare-parse"
+      ) {
+        display(.none)
+      }
+      selector("&[data-raw='true']:not([data-header='true']) .artifact-compare-diff") {
+        display(.flex)
+        flexDirection(.column)
+        flex(1, 1, .auto)
+        minWidth(0)
+        minHeight(0)
+        overflow(.clip)
+      }
+      selector("&[data-header='true'] .artifact-compare-header") {
+        display(.flex)
+        flexDirection(.column)
+        flex(1, 1, .auto)
         minWidth(0)
         minHeight(0)
         overflow(.clip)
       }
       selector(
-        "&[data-header='true']:not([data-overlay-active='true']):not([data-overlay-registered='true']) .artifact-markup-box",
-        "&[data-header='true']:not([data-overlay-active='true']):not([data-overlay-registered='true']) .artifact-under-markup"
+        "&[data-overlay-active='true'] .artifact-compare-viewport",
+        "&[data-overlay-registered='true'] .artifact-compare-viewport"
       ) {
         display(.none).important()
+      }
+      descendant(".artifact-compare-parse .tei-page-text") {
+        overflow(.visible).important()
+      }
+      selector("&:not([data-reflow='true']) .artifact-compare-parse [data-layer]") {
+        width(.maxContent).important()
+        maxWidth(.none).important()
+      }
+      selector("&:not([data-reflow='true']) .artifact-compare-parse .tei-page-text[data-type-area='true']") {
+        overflowX(.visible)
+      }
+      selector("& .artifact-compare-parse [data-layer='rendering']", "& .artifact-compare-parse [data-layer='translated-rendering']") {
+        CSS.Property("cursor", "inherit").important()
+      }
+      descendant(".artifact-compare-parse[data-over-text='true']") { cursor(.text) }
+      descendant(".artifact-compare-parse[data-dragging='true']") { cursor(.grabbing) }
+      descendant(".artifact-compare-parse[data-dragging='true'] *") { cursor(.grabbing).important() }
+      selector("&[data-reflow='true'] .artifact-compare-parse") {
+        cursor(.auto)
       }
       // The zone scrolls, never the code within it: its lines as wide as
       // the longest, on the gray the whole way.
@@ -1238,6 +1394,162 @@
     }
 
     @CSSBuilder
+    private func artifactSplitCSS() -> [CSSOM.CSSRule] {
+      descendant(".artifact-split-pane") {
+        display(.none)
+        fontFamily(typographyFontMono)
+        fontSize(fontSizeMedium16)
+        lineHeight(lineHeightSmall22)
+        backgroundColor(backgroundColorBase)
+        color(colorSubtle)
+      }
+      selector("&[data-diff-split='true'][data-header='false'] .artifact-markup") {
+        display(.none)
+      }
+      selector("&[data-diff-split='true'][data-header='false'] .artifact-split-previous") {
+        display(.block)
+        flex(1, 1, .auto)
+        minWidth(0)
+        minHeight(0)
+        overflow(.auto)
+      }
+      selector("&[data-diff-split='true'][data-header='true'] .artifact-document-header") {
+        overflow(.clip)
+      }
+      selector("&[data-diff-split='true'][data-header='true'] .artifact-document-header > .code-view") {
+        display(.none)
+      }
+      selector("&[data-diff-split='true'][data-header='true'] .artifact-split-header-previous") {
+        display(.block)
+        flex(1, 1, .auto)
+        minWidth(0)
+        minHeight(0)
+        overflow(.auto)
+      }
+      selector(
+        "&[data-diff-split='true'] .artifact-markup-box",
+        "&[data-diff-split='true'] .artifact-document-header"
+      ) {
+        borderColor(borderColorTransparent).important()
+        outline(.none).important()
+      }
+      selector(
+        "&[data-diff-split='true'] .artifact-compare-diff",
+        "&[data-diff-split='true'] .artifact-compare-header",
+        "&[data-diff-split='true'] .artifact-compare-parse"
+      ) {
+        display(.none).important()
+      }
+      selector("&[data-diff-split='true'] .artifact-split-proposed") {
+        display(.block)
+        flex(1, 1, .auto)
+        minWidth(0)
+        minHeight(0)
+        overflow(.auto)
+      }
+      for (state, color) in [("added", borderColorGreen), ("removed", borderColorRed), ("changed", borderColorOrange), ("stale", borderColorOrange)] {
+        selector("& .artifact-compare-box[data-ring='\(state)']") {
+          border(borderWidthBase, .solid, color)
+          outline(borderWidthBase, .solid, color)
+          outlineOffset(px(0))
+        }
+      }
+      descendant(".artifact-split-lines") {
+        display(.flex)
+        flexDirection(.column)
+        minWidth(0)
+      }
+      selector("&:not([data-reflow='true']) .artifact-split-lines") {
+        width(.maxContent)
+        minWidth(perc(100))
+      }
+      selector("&[data-reflow='true'] .artifact-split-lines") {
+        width(.auto)
+      }
+      descendant(".artifact-split-pane .diff-row") {
+        display(.flex)
+        alignItems(.baseline)
+        gap(spacing8)
+        minHeight(lineHeightSmall22)
+        paddingInline(spacing8)
+        boxSizing(.borderBox)
+      }
+      selector("&:not([data-reflow='true']) .artifact-split-pane .diff-content") {
+        whiteSpace(.pre)
+        overflowWrap(.normal)
+        flexShrink(0)
+      }
+      selector("&[data-reflow='true'] .artifact-split-pane .diff-content") {
+        minWidth(0)
+        whiteSpace(.preWrap)
+        overflowWrap(.anywhere)
+      }
+      descendant(".artifact-split-pane .diff-sign") {
+        flexShrink(0)
+        width(ch(1))
+        whiteSpace(.pre)
+        userSelect(.none)
+      }
+      descendant(".artifact-split-pane .diff-gap") {
+        minHeight(lineHeightSmall22)
+        paddingInline(spacing8)
+        userSelect(.none)
+        color(colorSubtle)
+      }
+      descendant(".artifact-split-num") {
+        CSS.Property("min-width", "var(--split-num-width, 2ch)")
+        textAlign(.end)
+        color(colorSubtle)
+        CSS.Property("font-variant-numeric", "tabular-nums")
+        userSelect(.none)
+        flexShrink(0)
+      }
+      selector("& .artifact-split-pane .diff-row[data-diff-line='removed']") {
+        backgroundColor(backgroundColorRedSubtle)
+        color(colorBase)
+      }
+      selector("& .artifact-split-pane .diff-row[data-diff-line='inserted']") {
+        backgroundColor(backgroundColorGreenSubtle)
+        color(colorBase)
+      }
+      selector("& .artifact-split-pane .diff-row[data-diff-line='spacer']") {
+        backgroundColor(backgroundColorNeutralSubtle)
+        userSelect(.none)
+      }
+      selector("& .artifact-split-pane .diff-row[data-diff-line='removed'] .diff-changed") {
+        backgroundColor(backgroundColorRed)
+        color(colorOnSolid)
+        borderRadius(borderRadiusMinimal)
+        webkitBoxDecorationBreak(.clone)
+        boxDecorationBreak(.clone)
+      }
+      selector("& .artifact-split-pane .diff-row[data-diff-line='inserted'] .diff-changed") {
+        backgroundColor(backgroundColorGreen)
+        color(colorOnSolid)
+        borderRadius(borderRadiusMinimal)
+        webkitBoxDecorationBreak(.clone)
+        boxDecorationBreak(.clone)
+      }
+      descendant(".artifact-split-pane .diff-changed-break") {
+        display(.inlineBlock)
+        width(ch(1))
+        height(em(1))
+        verticalAlign(.textBottom)
+      }
+      // Parse `[±]`: Previous Parse sits left (top on <=720px), Proposed Parse right (bottom).
+      selector("&[data-compare-shown='true']:not([data-raw='true']):not([data-header='true']) .artifact-compare-viewport") {
+        order(-1)
+        borderInlineStart(.none).important()
+        borderInlineEnd(borderWidthBase, .solid, borderColorSubtle)
+        media(maxWidth(maxWidthBreakpointMobile)) {
+          borderInlineEnd(.none).important()
+          borderBlockStart(.none).important()
+          borderBlockEnd(borderWidthBase, .solid, borderColorSubtle).important()
+        }
+      }
+    }
+
+    @CSSBuilder
     private func artifactOverlayCSS() -> [CSSOM.CSSRule] {
       selector("&[data-canvas-shown='true']:has(.artifact-markup-viewport) .artifact-object") {
         CSS.Property("inset-inline-start", "50%")
@@ -1294,14 +1606,13 @@
         CSS.Property("opacity", "var(--artifact-overlay-progress, 0)")
       }
       selector(
-        "&[data-overlay-put-away='true'][data-overlay-fading='true'][data-header='true'] .artifact-document-header",
-        "&[data-overlay-put-away='true'][data-overlay-fading='true'][data-header='true']:has(.artifact-under-header .diff-view) .artifact-under-header"
+        "&[data-overlay-put-away='true'][data-overlay-fading='true'][data-header='true'] .artifact-document-header"
       ) {
         display(.flex).important()
         CSS.Property("opacity", "calc(1 - var(--artifact-overlay-progress, 0))")
       }
-      // The XML's code and the page's diff under it, in a box of their own
-      // in the column (`xmlHandoff`), the edition's own box leaving over it.
+      // The XML's code, in a box of its own in the column (`xmlHandoff`),
+      // the edition's own box leaving over it.
       selector("&[data-overlay-put-away='true'][data-overlay-fading='true'] .artifact-xml-handoff") {
         display(.flex).important()
         flexDirection(.column)
@@ -1312,9 +1623,6 @@
         CSS.Property("opacity", "calc(1 - var(--artifact-overlay-progress, 0))")
       }
       descendant(".artifact-xml-handoff") { display(.none) }
-      selector("&[data-overlay-put-away='true'][data-overlay-fading='true'][data-raw='true'] .artifact-under-markup") {
-        CSS.Property("opacity", "calc(1 - var(--artifact-overlay-progress, 0))")
-      }
       // A code pane (the XML's, the header's, the XML's stand-in on its
       // way in) has no inset either (user, 2026-11-05: "rm padding from
       // xml pane too"), as the frame and the text have none: its lines run
@@ -1379,8 +1687,7 @@
         "&:not([data-reflow='true']) .artifact-document-header .code-code:not([data-code-editing='true']) .code-line",
         "&:not([data-reflow='true']) .artifact-markup .code-code:not([data-code-editing='true']) .code-line",
         "&:not([data-reflow='true']) .artifact-xml-handoff .code-code:not([data-code-editing='true']) .code-line",
-        "&:not([data-reflow='true']) .artifact-under-header .diff-row",
-        "&:not([data-reflow='true']) .artifact-under-markup .diff-row"
+        "&:not([data-reflow='true']) .artifact-compare .diff-row"
       ) {
         CSS.Property("content-visibility", "auto")
         CSS.Property("contain-intrinsic-block-size", "auto 1lh")
@@ -1499,6 +1806,7 @@
       // stay in the document so that paging is a class change, not a fetch.
       selector(
         ".artifact-markup [data-service-id][data-active='false']",
+        ".artifact-compare-parse [data-service-id][data-active='false']",
         ".artifact-object [data-service-id][data-active='false']"
       ) {
         display(.none)
@@ -1765,6 +2073,17 @@
     static let reflowKey = "gnorium:artifact-reflow"
     /// Detach's choice, kept for the session; synced until detached.
     static let detachKey = "gnorium:artifact-detach"
+    /// Split diff mode, kept for the session; Unified (`false`) by default.
+    static let diffSplitKey = "gnorium:artifact-diff-split"
+
+    /// Every reader's diff layout (Split vs Unified), persisted for the session.
+    /// Editable Revise readers keep Split local so typing stays in the editor.
+    static func splitDiff(_ on: Bool) {
+      sessionStorage.setItem(diffSplitKey, on ? "true" : "false")
+      for reader in instance?.instances ?? [] where !reader.editableCode {
+        reader.setDiffSplit(on)
+      }
+    }
 
     /// Every reader's panes detached or synced, as one reader's Detach was
     /// pressed, and the choice kept for the session.
@@ -1949,6 +2268,42 @@
     /// The markup's panes drawn now: a windowed reader's change as it is
     /// paged, so they are read afresh each time.
     private var parsePanes: [DOM.Element] { root.querySelectorAll(".artifact-markup [data-service-id]") }
+    /// The right compare pane's previous Parse pages, matching `parsePanes`.
+    private var comparePanes: [DOM.Element] { root.querySelectorAll(".artifact-compare-parse [data-service-id]") }
+    private var compareParsePane: DOM.Element? { root.querySelector(".artifact-compare-parse") }
+    private var compareToggle: DOM.Element?
+    private var compareShown = false
+    private var compareAuto = false
+    private var compareAutoOpened = false
+    private var splitToggle: DOM.Element?
+    private var splitOn = false
+    var editableCode = false
+    private var frameBeforeAutoCompare = false
+    private var userDismissedCompareInCode = false
+    private var lastCompareAvailable = false
+    private var splitResizeHandle: Int32 = -1
+    private var splitResizePane: DOM.Element?
+    private var splitScrollListeners: [(DOM.Element, Int32)] = []
+    private var matchedSplitLeft: (x: Double, y: Double)?
+    private var matchedSplitRight: (x: Double, y: Double)?
+    private var compareFlipTimer: Int32 = -1
+    private var flipTarget: DOM.Element?
+    private var compareZoom: Double?
+    private var compareAtFit: Bool?
+    private var lastCompareFit = ViewerZoom.actualSize
+    private var matchedCompareScroll: (x: Double, y: Double)?
+    private var compareResizeHandle: Int32 = -1
+    private var comparePanStart: (x: Double, y: Double, left: Double, top: Double)?
+    private var comparePanMoveListener: Int32 = -1
+    private var comparePanUpListener: Int32 = -1
+    private var comparePanBlurListener: Int32 = -1
+    private var comparePanMoved = false
+    private var comparePinchStart: (distance: Double, zoom: Double)?
+    private var compareGestureStartZoom = 1.0
+    private var compareSyncQueued = false
+    private var pendingCompareMatch = false
+    private var pendingParseFromCompare = false
+    private var compareLastPaneSize = (width: 0.0, height: 0.0)
     /// The canvas slot, when the viewer has one, and the canvases read so far.
     private var object: DOM.Element?
     private var frameViews: [FrameView] = []
@@ -2039,6 +2394,7 @@
         parseBlurListener = -1
       }
       endPan()
+      endComparePan()
       cancelDrag()
       if nearHandle >= 0 {
         root.unobserveIntersection(nearHandle)
@@ -2047,6 +2403,22 @@
       if paneResizeHandle >= 0 {
         parsePane?.unobserveResize(paneResizeHandle)
         paneResizeHandle = -1
+      }
+      if compareResizeHandle >= 0 {
+        compareParsePane?.unobserveResize(compareResizeHandle)
+        compareResizeHandle = -1
+      }
+      unbindSplitSync()
+      if compareFlipTimer >= 0 {
+        window.clearTimeout(compareFlipTimer)
+        compareFlipTimer = -1
+      }
+      if let prev = flipTarget {
+        _ = prev.style.removeProperty("transition")
+        _ = prev.style.removeProperty("transform")
+        _ = prev.style.removeProperty("transform-origin")
+        _ = prev.style.removeProperty("z-index")
+        flipTarget = nil
       }
       if paneMutationHandle >= 0 {
         parsePane?.unobserveMutations(paneMutationHandle)
@@ -2086,6 +2458,7 @@
       self.startFrame = startFrame
       self.startService = startService
       windowed = stringEquals(root.dataset["windowed"] ?? "false", "true")
+      editableCode = stringEquals(root.dataset["editable-code"] ?? "false", "true")
       object = root.querySelector(".artifact-object")
       pageInput = root.querySelector(".artifact-page-nav .page-box")
       pageTotal = root.querySelector(".artifact-page-nav .pagination-total")
@@ -2097,7 +2470,10 @@
       setupHeaderSwitch()
       setupReflowSwitch()
       setupSyncSwitch()
+      setupCompareSwitch()
+      setupSplitSwitch()
       setupZoom()
+      setupCompareZoom()
       setupFrameSwitch()
       setupOverlay()
       // Activate the SSR starting `.tei-page` synchronously before `setupLayers()`
@@ -2105,6 +2481,8 @@
       // waiting on the async `/testaments/manifest` round-trip.
       activateInitialParse()
       setupLayers()
+      lastCompareAvailable = compareAvailable
+      if rawVisible || headerVisible { updateAutoCompare() }
       setupCorrespondence()
       setupRegions()
       // A host that marks a quote's words itself (a Source box's sentence,
@@ -2191,8 +2569,10 @@
         if case .some = root.querySelector(".artifact-markup [data-layer='translated-rendering']") {
           self.translatable = true
         }
+        self.showCompareParse(for: self.frameIndex)
         self.showLayers()
         self.showParse(for: self.frameIndex)
+        self.reflectCompareShown()
         self.showQuote()
         self.showFind()
         if self.syncs, let region = self.shownFrame?.region {
@@ -2267,6 +2647,7 @@
       _ = raw?.addEventListener("toggle-button-update") { [self] (event: Event) in
         self.rawVisible = stringEquals(event.detail, "true")
         if self.rawVisible {
+          self.userDismissedCompareInCode = false
           self.overlayAside()
           self.showLayers()
         } else {
@@ -2284,10 +2665,16 @@
         if self.rawVisible, self.headerVisible {
           self.root.querySelector(".artifact-header-toggle button")?.click()
         }
+        self.reflectCompareShown()
+        self.updateAutoCompare()
+        if self.compareActive && !self.codeShown {
+          self.showCompareLayers()
+        }
       }
       _ = root.addEventListener("markup-translated") { [self] (event: Event) in
         self.translationVisible = stringEquals(event.detail, "true")
         self.showLayers()
+        self.reflectSplitDiff()
       }
       // Expand/collapse the narrow-container mode toggles vertically in document flow,
       // and reset automatically when the reader widens past the container breakpoint.
@@ -2343,6 +2730,7 @@
     private func setHeader(_ on: Bool) {
       guard let toggle = root.querySelector(".artifact-header-toggle") else { return }
       headerVisible = on
+      if on { userDismissedCompareInCode = false }
       root.setAttribute(data("header"), on ? "true" : "false")
       toggle.setAttribute("data-pressed", on ? "true" : "false")
       toggle.querySelector("button")?.setAttribute("aria-pressed", on ? "true" : "false")
@@ -2357,6 +2745,10 @@
       // The markup's pane put away takes the overlay and the sync with it,
       // as the XML does.
       reflectSyncApplies()
+      reflectCompareShown()
+      updateAutoCompare()
+      if compareActive && !codeShown { showCompareLayers() }
+      reflectSplitDiff()
       // With no markup its column comes and goes beside the images: the
       // image on screen fitted to the room it has now.
       if case .none = parsePane { shownFrame?.refit() }
@@ -2417,12 +2809,8 @@
       let copy = code.cloneNode(deep: true)
       copy.style.display(.block)
       box.appendChild(copy)
-      // In the column where the code will stand: before the page's diff.
-      if let under = viewport.querySelector(":scope > .artifact-under-markup") {
-        viewport.insertBefore(box, under)
-      } else {
-        viewport.appendChild(box)
-      }
+      // Into the column where the code stands.
+      viewport.appendChild(box)
     }
 
     // MARK: - Regions
@@ -2783,10 +3171,12 @@
       guard let _ = frameToggle, !frameConfirmed else { return }
       frameConfirmed = true
       root.setAttribute(data("canvas-confirmed"), "true")
-      frameShown =
-        parseFollowsFrame
-        ? stringEquals(sessionStorage.getItem(ArtifactHydration.followingFrameShownKey) ?? "true", "true")
-        : stringEquals(sessionStorage.getItem(ArtifactHydration.frameShownKey) ?? "false", "true")
+      if !compareShown {
+        frameShown =
+          parseFollowsFrame
+          ? stringEquals(sessionStorage.getItem(ArtifactHydration.followingFrameShownKey) ?? "true", "true")
+          : stringEquals(sessionStorage.getItem(ArtifactHydration.frameShownKey) ?? "false", "true")
+      }
       reflectFrameShown()
     }
 
@@ -2806,7 +3196,25 @@
     /// away, its tiles let go. A switch not yet offered follows nothing:
     /// it reads the session's choice when it is.
     func setFrameShown(_ shown: Bool) {
-      guard let _ = frameToggle, frameConfirmed, shown != frameShown else { return }
+      guard let _ = frameToggle, frameConfirmed else { return }
+      let leavingCompare = shown && compareShown && !codeShown
+      let beforeRect = leavingCompare ? captureElementRect(root.querySelector(".artifact-markup-viewport")) : nil
+      if shown && compareShown {
+        if codeShown {
+          userDismissedCompareInCode = true
+          frameBeforeAutoCompare = false
+        }
+        compareShown = false
+        compareAutoOpened = false
+        reflectCompareShown()
+      }
+      guard shown != frameShown else {
+        reflectFrameShown()
+        if leavingCompare, let viewport = root.querySelector(".artifact-markup-viewport") {
+          animateHardFlip(target: viewport, from: beforeRect)
+        }
+        return
+      }
       // The images put away take the overlay with them, as its own switch
       // does (user, 2026-10-18): the overlay lays the text on the scan, and
       // with no scan the pane is the text's own again. Back on, the overlay
@@ -2818,6 +3226,9 @@
       }
       frameShown = shown
       reflectFrameShown()
+      if leavingCompare, let viewport = root.querySelector(".artifact-markup-viewport") {
+        animateHardFlip(target: viewport, from: beforeRect)
+      }
       if shown {
         if frameIndex < serviceIDs.count { showFrame(frameIndex) }
         if overlayBeforeFramesOff {
@@ -2894,14 +3305,21 @@
     }
 
     /// Each pane alone, or synced again (the text brought to the image's
-    /// part of the page at once).
+    /// part of the page at once, or the previous Parse brought to the
+    /// proposed Parse when compare is open).
     func setDetached(_ detached: Bool) {
       guard let toggle = detachToggle else { return }
       syncOn = !detached
       toggle.setAttribute("data-pressed", detached ? "true" : "false")
       toggle.querySelector("button")?.setAttribute("aria-pressed", detached ? "true" : "false")
       reflectSyncApplies()
-      if !detached, let region = shownFrame?.region { animateTextMatch(to: region) }
+      if !detached {
+        if compareSyncs {
+          matchCompareToParse()
+        } else if let region = shownFrame?.region {
+          animateTextMatch(to: region)
+        }
+      }
     }
 
     /// The switch disabled, never hidden, where sync cannot apply—Raw,
@@ -2929,7 +3347,7 @@
       detachToggle?.setAttribute("data-pressed", detached ? "true" : "false")
       detachToggle?.querySelector("button")?.setAttribute("aria-pressed", detached ? "true" : "false")
       guard let button = detachToggle?.querySelector("button") else { return }
-      if codeShown || reflowOn || !framesShown || overlayOn {
+      if codeShown || reflowOn || (!framesShown && !compareActive) || overlayOn {
         button.setAttribute("disabled", "")
         button.setAttribute("aria-disabled", "true")
       } else {
@@ -2975,6 +3393,7 @@
         overlayAside()
         drawStructure()
       }
+      reflectSplitDiff()
     }
 
     private var rawVisible = false
@@ -3043,6 +3462,7 @@
           }
         }
       }
+      showCompareLayers()
       applyZoom(about: nil)
       scheduleZoom()
     }
@@ -3191,6 +3611,8 @@
         setOverlayRegistered(overlayZone() != nil)
       }
       reflectFrameShown()
+      reflectCompareShown()
+      updateAutoCompare()
     }
 
     /// The overlay on or off: by its switch, or off as the reader turns to
@@ -4639,6 +5061,7 @@
     private func matchFrame() {
       pendingTextRegion = nil
       pendingFrameMatch = true
+      if compareSyncs { scheduleCompareMatch() }
       scheduleMatch()
     }
 
@@ -5891,6 +6314,7 @@
       if !matched, let first = panes.first {
         first.setAttribute(data("active"), "true")
       }
+      activateInitialCompareParse()
     }
 
     private func setupControls() {
@@ -5967,7 +6391,7 @@
           return
         }
         // A focused pane's arrows pan it, as its own keys do.
-        if let target = e.target, let pane = target.closest(".artifact-markup, .frame-viewport"), pane.id == target.id {
+        if let target = e.target, let pane = target.closest(".artifact-markup, .artifact-compare-parse, .frame-viewport"), pane.id == target.id {
           return
         }
         // When multiple viewers share a page, scope page-turn arrows to the
@@ -6190,6 +6614,7 @@
       // The page turned whether or not markup reads it: a host that
       // follows the pager (a roster of the canvases, a prompt preview)
       // hears of it either way.
+      showCompareParse(for: index)
       guard !parsePanes.isEmpty else {
         root.dispatchEvent(CustomEvent(type: "artifact-canvas-change", detail: service))
         return
@@ -6245,6 +6670,14 @@
       root.dispatchEvent(CustomEvent(type: "artifact-canvas-change", detail: service))
       reflectPageParse()
       applyZoom(about: nil)
+      if compareActive && !codeShown {
+        applyCompareZoom(about: nil)
+        if compareSyncs { matchCompareToParse() }
+      }
+      userDismissedCompareInCode = false
+      lastCompareAvailable = compareAvailable
+      if editableCode && splitOn { splitOn = false }
+      reflectSplitDiff()
       scheduleZoom()
     }
 
@@ -7353,6 +7786,1037 @@
       }
       // The pane moved to show the scan's word: no move to match back.
       if moved { matchedScroll = (pane.scrollLeft, pane.scrollTop) }
+    }
+
+    // MARK: - Compare pane
+
+    private var compareAvailable: Bool {
+      if headerVisible {
+        return root.querySelector(".artifact-compare-header .diff-view") != nil
+      }
+      if stringEquals(root.dataset["page-diff-available"] ?? "", "true") { return true }
+      if stringEquals(root.dataset["page-diff-available"] ?? "", "false") { return false }
+      return root.querySelector(".artifact-compare-parse .tei-page[data-active='true']") != nil
+    }
+
+    private var compareActive: Bool {
+      compareToggle != nil && compareShown && compareAvailable
+    }
+
+    private var compareLayerName: String {
+      translatable && translationVisible ? "translated-rendering" : "rendering"
+    }
+
+    private var compareSyncs: Bool {
+      compareActive && !codeShown && !reflowOn && !typedParse && syncOn
+    }
+
+    private func setupCompareSwitch() {
+      guard let toggle = root.querySelector(".artifact-compare-toggle") else { return }
+      compareToggle = toggle
+      compareAuto = stringEquals(root.dataset["compare-auto"] ?? "false", "true")
+      compareShown = false
+      reflectCompareShown()
+      _ = toggle.addEventListener("toggle-button-update") { [self] (event: Event) in
+        let next = stringEquals(event.detail, "true")
+        self.compareAutoOpened = false
+        self.frameBeforeAutoCompare = false
+        if self.codeShown {
+          self.userDismissedCompareInCode = !next
+        }
+        self.setCompareShown(next)
+      }
+      _ = root.addEventListener("artifact-compare-refresh") { [self] _ in
+        let nowAvailable = self.compareAvailable
+        if !self.lastCompareAvailable && nowAvailable {
+          self.userDismissedCompareInCode = false
+        }
+        self.lastCompareAvailable = nowAvailable
+        self.reflectCompareShown()
+        self.updateAutoCompare()
+        if self.compareActive && !self.codeShown {
+          self.showCompareLayers()
+        }
+      }
+    }
+
+    private func captureElementRect(_ element: DOM.Element?) -> (x: Double, y: Double, width: Double, height: Double)? {
+      guard !window.matchMedia("(prefers-reduced-motion: reduce)"),
+        let element,
+        let rect = element.getBoundingClientRect(),
+        rect.width > 0, rect.height > 0
+      else { return nil }
+      return (rect.x, rect.y, rect.width, rect.height)
+    }
+
+    private func animateHardFlip(
+      target: DOM.Element, from before: (x: Double, y: Double, width: Double, height: Double)?
+    ) {
+      guard let before, !window.matchMedia("(prefers-reduced-motion: reduce)"),
+        let after = target.getBoundingClientRect(),
+        after.width > 0, after.height > 0
+      else { return }
+      let changed = abs(before.x - after.x) > 1 || abs(before.y - after.y) > 1
+        || abs(before.width - after.width) > 1 || abs(before.height - after.height) > 1
+      guard changed else { return }
+      if compareFlipTimer >= 0 {
+        window.clearTimeout(compareFlipTimer)
+        compareFlipTimer = -1
+      }
+      if let prev = flipTarget {
+        _ = prev.style.removeProperty("transition")
+        _ = prev.style.removeProperty("transform")
+        _ = prev.style.removeProperty("transform-origin")
+        _ = prev.style.removeProperty("z-index")
+      }
+      _ = target.style.removeProperty("transition")
+      _ = target.style.removeProperty("transform")
+      _ = target.style.removeProperty("transform-origin")
+      _ = target.style.removeProperty("z-index")
+
+      let dx = before.x - after.x
+      let dy = before.y - after.y
+      let sx = before.width / after.width
+      let sy = before.height / after.height
+      flipTarget = target
+      target.style.setProperty("z-index", "2")
+      target.style.setProperty("transform-origin", "0 0")
+      target.style.setProperty("transition", "none")
+      target.style.setProperty(
+        "transform",
+        stringJoin(
+          ["translate(", doubleToString(dx), "px, ", doubleToString(dy), "px) scale(", doubleToString(sx), ", ", doubleToString(sy), ")"],
+          separator: ""))
+      _ = target.offsetWidth
+      _ = window.requestAnimationFrame { [self] in
+        target.style.setProperty("transition", "transform 400ms cubic-bezier(0.42, 0.0, 0.58, 1.0)")
+        target.style.setProperty("transform", "none")
+        self.compareFlipTimer = window.setTimeout(OverlayMotion.milliseconds + 80) { [self] in
+          self.compareFlipTimer = -1
+          _ = target.style.removeProperty("transition")
+          _ = target.style.removeProperty("transform")
+          _ = target.style.removeProperty("transform-origin")
+          _ = target.style.removeProperty("z-index")
+          if let current = self.flipTarget, current.id == target.id { self.flipTarget = nil }
+        }
+      }
+    }
+
+    func setCompareShown(_ shown: Bool, auto: Bool = false, animate: Bool = true) {
+      guard compareToggle != nil else { return }
+      let shouldFlip = animate && !codeShown
+      let beforeRect = shouldFlip ? captureElementRect(root.querySelector(".artifact-markup-viewport")) : nil
+      if shown {
+        if overlayOn {
+          pressOverlay(false)
+          setOverlay(false)
+        }
+        if frameShown {
+          // Local to this viewer: do not overwrite the session's Frame choice.
+          frameShown = false
+          shownFrame?.hide()
+          shownFrame = nil
+        }
+        compareShown = true
+        compareAutoOpened = auto
+      } else {
+        compareShown = false
+        compareAutoOpened = false
+      }
+      reflectFrameShown()
+      reflectCompareShown()
+      if compareActive && !codeShown {
+        showCompareLayers()
+        if compareSyncs { matchCompareToParse() }
+        scheduleZoom()
+      }
+      if shouldFlip, let viewport = root.querySelector(".artifact-markup-viewport") {
+        animateHardFlip(target: viewport, from: beforeRect)
+      }
+    }
+
+    private func reflectCompareShown() {
+      guard let toggle = compareToggle else { return }
+      let available = compareAvailable
+      let active = compareShown && available
+      root.setAttribute(data("compare-shown"), active ? "true" : "false")
+      toggle.setAttribute("data-pressed", active ? "true" : "false")
+      if let button = toggle.querySelector("button") {
+        button.setAttribute("aria-pressed", active ? "true" : "false")
+        if available {
+          button.removeAttribute("disabled")
+          button.removeAttribute("aria-disabled")
+        } else {
+          button.setAttribute("disabled", "")
+          button.setAttribute("aria-disabled", "true")
+        }
+      }
+      reflectSyncApplies()
+      reflectSplitDiff()
+      root.dispatchEvent(CustomEvent(type: "artifact-compare-shown", detail: active ? "true" : "false"))
+    }
+
+    // MARK: - Split diff mode
+
+    private var splitApplies: Bool {
+      splitToggle != nil && compareActive && codeShown
+    }
+
+    private var splitActive: Bool {
+      splitOn && splitApplies
+    }
+
+    private func setupSplitSwitch() {
+      guard let toggle = root.querySelector(".artifact-split-toggle") else { return }
+      splitToggle = toggle
+      splitOn = editableCode ? false : stringEquals(sessionStorage.getItem(ArtifactHydration.diffSplitKey) ?? "false", "true")
+      reflectSplitDiff()
+      _ = toggle.addEventListener("toggle-button-update") { [self] (event: Event) in
+        let next = stringEquals(event.detail, "true")
+        if self.editableCode {
+          self.setDiffSplit(next)
+        } else {
+          ArtifactHydration.splitDiff(next)
+        }
+      }
+    }
+
+    func setDiffSplit(_ on: Bool) {
+      let wasActive = splitActive
+      let willApply = splitApplies
+      let beforeRect: (x: Double, y: Double, width: Double, height: Double)?
+      if willApply && on != wasActive {
+        beforeRect = captureElementRect(
+          root.querySelector(on ? ".artifact-markup-viewport" : ".artifact-compare-viewport"))
+      } else {
+        beforeRect = nil
+      }
+      splitOn = on
+      reflectSplitDiff()
+      if willApply && on != wasActive,
+        let target = root.querySelector(on ? ".artifact-compare-viewport" : ".artifact-markup-viewport")
+      {
+        animateHardFlip(target: target, from: beforeRect)
+      }
+    }
+
+    private func unbindSplitSync() {
+      for (element, handle) in splitScrollListeners {
+        element.removeEventListener(.scroll, handle)
+      }
+      splitScrollListeners = []
+      if splitResizeHandle >= 0 {
+        splitResizePane?.unobserveResize(splitResizeHandle)
+        splitResizeHandle = -1
+        splitResizePane = nil
+      }
+      matchedSplitLeft = nil
+      matchedSplitRight = nil
+    }
+
+    private func reflectSplitDiff() {
+      guard let toggle = splitToggle else { return }
+      let applies = splitApplies
+      let active = splitOn && applies
+      root.setAttribute(data("diff-split"), active ? "true" : "false")
+      toggle.setAttribute("data-pressed", active ? "true" : "false")
+      if let button = toggle.querySelector("button") {
+        button.setAttribute("aria-pressed", active ? "true" : "false")
+        if applies {
+          button.removeAttribute("disabled")
+          button.removeAttribute("aria-disabled")
+        } else {
+          button.setAttribute("disabled", "")
+          button.setAttribute("aria-disabled", "true")
+        }
+      }
+      if let compareBox = root.querySelector(".artifact-compare-box") {
+        if active {
+          let sourceBox = headerVisible
+            ? root.querySelector(".artifact-document-header")
+            : root.querySelector(".artifact-markup-box")
+          let ring = sourceBox?.getAttribute(data("ring")) ?? ""
+          if stringIsEmpty(ring) {
+            compareBox.removeAttribute(data("ring"))
+          } else {
+            compareBox.setAttribute(data("ring"), ring)
+          }
+        } else {
+          compareBox.removeAttribute(data("ring"))
+        }
+      }
+      if active {
+        rebuildSplitDiff()
+      } else {
+        unbindSplitSync()
+      }
+    }
+
+    private static func splitDigitCount(_ value: Int) -> Int {
+      var count = 1
+      var current = value
+      while current >= 10 {
+        current /= 10
+        count += 1
+      }
+      return count
+    }
+
+    private func makeSplitRow(kind: String, number: Int?, sign: String, content: DOM.Node?) -> DOM.Element {
+      let row = document.createElement(.div)
+      row.className = "diff-row"
+      row.setAttribute(data("diff-line"), kind)
+      let num = document.createElement(.span)
+      num.className = "artifact-split-num"
+      num.setAttribute("aria-hidden", "true")
+      num.textContent = number.map(intToString) ?? ""
+      row.appendChild(num)
+      let signEl = document.createElement(.span)
+      signEl.className = "diff-sign"
+      signEl.setAttribute("aria-hidden", "true")
+      signEl.textContent = sign
+      row.appendChild(signEl)
+      if let content {
+        row.appendChild(content)
+      } else {
+        let blank = document.createElement(.span)
+        blank.className = "diff-content"
+        blank.textContent = "\u{00A0}"
+        row.appendChild(blank)
+      }
+      return row
+    }
+
+    private func syncSplitRowHeights(left: DOM.Element, right: DOM.Element) {
+      let leftRows = left.querySelectorAll(".diff-row")
+      let rightRows = right.querySelectorAll(".diff-row")
+      for row in leftRows { _ = row.style.removeProperty("min-height") }
+      for row in rightRows { _ = row.style.removeProperty("min-height") }
+      guard reflowOn else { return }
+      let count = min(leftRows.count, rightRows.count)
+      for idx in 0..<count {
+        let lRow = leftRows[idx]
+        let rRow = rightRows[idx]
+        if let lBox = lRow.getBoundingClientRect(), let rBox = rRow.getBoundingClientRect(),
+          lBox.height > 0 || rBox.height > 0
+        {
+          let height = doubleToString(max(lBox.height, rBox.height)) + "px"
+          lRow.style.setProperty("min-height", height)
+          rRow.style.setProperty("min-height", height)
+        }
+      }
+    }
+
+    private func rebuildSplitDiff() {
+      unbindSplitSync()
+      let sourceLines: DOM.Element?
+      let leftTarget: DOM.Element?
+      if headerVisible {
+        sourceLines = root.querySelector(".artifact-compare-header .diff-box > .diff-lines")
+        leftTarget = root.querySelector(".artifact-split-header-previous")
+      } else if translatable && translationVisible {
+        sourceLines = root.querySelector(".testament-diff[data-active='true'] .testament-translation-diff .diff-box > .diff-lines")
+        leftTarget = root.querySelector(".artifact-split-previous")
+      } else {
+        sourceLines = root.querySelector(".testament-diff[data-active='true'] .frame-diff-view .diff-box > .diff-lines")
+        leftTarget = root.querySelector(".artifact-split-previous")
+      }
+      let rightTarget = root.querySelector(".artifact-split-proposed")
+      guard let leftPane = leftTarget, let rightPane = rightTarget else { return }
+      guard let sourceLines else {
+        leftPane.replaceChildren([])
+        rightPane.replaceChildren([])
+        return
+      }
+      let leftLines = document.createElement(.div)
+      leftLines.className = "artifact-split-lines"
+      let rightLines = document.createElement(.div)
+      rightLines.className = "artifact-split-lines"
+
+      let children = sourceLines.querySelectorAll(":scope > *")
+      var previousNum = 0
+      var proposedNum = 0
+      var idx = 0
+      while idx < children.count {
+        let child = children[idx]
+        if child.classList.contains("diff-gap") {
+          leftLines.appendChild(child.cloneNode(deep: true))
+          rightLines.appendChild(child.cloneNode(deep: true))
+          idx += 1
+          continue
+        }
+        if !child.classList.contains("diff-row") {
+          idx += 1
+          continue
+        }
+        let kind = child.dataset["diff-line"] ?? "unchanged"
+        if stringEquals(kind, "unchanged") {
+          previousNum += 1
+          proposedNum += 1
+          let lContent = child.querySelector(".diff-content")?.cloneNode(deep: true)
+          let rContent = child.querySelector(".diff-content")?.cloneNode(deep: true)
+          leftLines.appendChild(makeSplitRow(kind: "unchanged", number: previousNum, sign: " ", content: lContent))
+          rightLines.appendChild(makeSplitRow(kind: "unchanged", number: proposedNum, sign: " ", content: rContent))
+          idx += 1
+          continue
+        }
+        var removed: [DOM.Element] = []
+        var inserted: [DOM.Element] = []
+        while idx < children.count, children[idx].classList.contains("diff-row") {
+          let stepKind = children[idx].dataset["diff-line"] ?? ""
+          if stringEquals(stepKind, "removed") {
+            removed.append(children[idx])
+            idx += 1
+          } else if stringEquals(stepKind, "inserted") {
+            inserted.append(children[idx])
+            idx += 1
+          } else {
+            break
+          }
+        }
+        let pairCount = max(removed.count, inserted.count)
+        for pairIndex in 0..<pairCount {
+          if pairIndex < removed.count {
+            previousNum += 1
+            let content = removed[pairIndex].querySelector(".diff-content")?.cloneNode(deep: true)
+            leftLines.appendChild(makeSplitRow(kind: "removed", number: previousNum, sign: "\u{2212}", content: content))
+          } else {
+            leftLines.appendChild(makeSplitRow(kind: "spacer", number: nil, sign: " ", content: nil))
+          }
+          if pairIndex < inserted.count {
+            proposedNum += 1
+            let content = inserted[pairIndex].querySelector(".diff-content")?.cloneNode(deep: true)
+            rightLines.appendChild(makeSplitRow(kind: "inserted", number: proposedNum, sign: "+", content: content))
+          } else {
+            rightLines.appendChild(makeSplitRow(kind: "spacer", number: nil, sign: " ", content: nil))
+          }
+        }
+      }
+
+      let digits = max(2, Self.splitDigitCount(max(proposedNum, previousNum)))
+      let numWidth = intToString(digits) + "ch"
+      leftLines.style.setProperty("--split-num-width", numWidth)
+      rightLines.style.setProperty("--split-num-width", numWidth)
+      leftPane.replaceChildren([leftLines])
+      rightPane.replaceChildren([rightLines])
+      syncSplitRowHeights(left: leftLines, right: rightLines)
+
+      let leftHandle = leftPane.addEventListener(.scroll) { [self] _ in
+        if let matched = self.matchedSplitLeft,
+          abs(leftPane.scrollLeft - matched.x) <= 1,
+          abs(leftPane.scrollTop - matched.y) <= 1
+        {
+          return
+        }
+        self.matchedSplitLeft = nil
+        let targetTop = leftPane.scrollTop
+        let targetLeft = leftPane.scrollLeft
+        self.matchedSplitRight = (targetLeft, targetTop)
+        rightPane.scrollTop = targetTop
+        rightPane.scrollLeft = targetLeft
+      }
+      let rightHandle = rightPane.addEventListener(.scroll) { [self] _ in
+        if let matched = self.matchedSplitRight,
+          abs(rightPane.scrollLeft - matched.x) <= 1,
+          abs(rightPane.scrollTop - matched.y) <= 1
+        {
+          return
+        }
+        self.matchedSplitRight = nil
+        let targetTop = rightPane.scrollTop
+        let targetLeft = rightPane.scrollLeft
+        self.matchedSplitLeft = (targetLeft, targetTop)
+        leftPane.scrollTop = targetTop
+        leftPane.scrollLeft = targetLeft
+      }
+      splitScrollListeners = [(leftPane, leftHandle), (rightPane, rightHandle)]
+      splitResizePane = leftPane
+      splitResizeHandle = leftPane.observeResize { [self] _, _ in
+        if self.splitActive && self.reflowOn {
+          self.syncSplitRowHeights(left: leftLines, right: rightLines)
+        }
+      }
+    }
+
+    private func updateAutoCompare() {
+      guard compareAuto, compareToggle != nil else { return }
+      let inCodeMode = rawVisible || headerVisible
+      if inCodeMode {
+        if !compareShown && compareAvailable && !userDismissedCompareInCode {
+          if frameShown { frameBeforeAutoCompare = true }
+          setCompareShown(true, auto: true, animate: false)
+        }
+      } else {
+        userDismissedCompareInCode = false
+        if compareAutoOpened {
+          let restoreFrame = frameBeforeAutoCompare
+          frameBeforeAutoCompare = false
+          setCompareShown(false, auto: false, animate: false)
+          if restoreFrame && frameToggle != nil && frameConfirmed && !frameShown {
+            frameShown = true
+            reflectFrameShown()
+            if frameIndex < serviceIDs.count { showFrame(frameIndex) }
+          }
+        }
+      }
+    }
+
+    private func activateInitialCompareParse() {
+      let panes = comparePanes
+      guard !panes.isEmpty else { return }
+      let asked = startFrame ?? savedFrameIndex()
+      if parseFollowsFrame {
+        let frames = parseFrames
+        let shown = frames.isEmpty || frames.contains(max(0, asked) + 1)
+        for pane in panes {
+          pane.setAttribute(data("active"), shown ? "true" : "false")
+        }
+        return
+      }
+      var matched = false
+      if !stringIsEmpty(startService) {
+        for pane in panes {
+          let id = pane.dataset["service-id"] ?? ""
+          let isActive = !stringIsEmpty(id) && stringEquals(id, startService)
+          if isActive { matched = true }
+          pane.setAttribute(data("active"), isActive ? "true" : "false")
+        }
+      }
+      if !matched {
+        let target = max(0, asked)
+        for (position, pane) in panes.enumerated() {
+          let place = windowed ? (parseInt(pane.dataset["page-index"] ?? "") ?? -1) : position
+          let isActive = place == target
+          if isActive { matched = true }
+          pane.setAttribute(data("active"), isActive ? "true" : "false")
+        }
+      }
+    }
+
+    private func showCompareParse(for index: Int) {
+      let panes = comparePanes
+      guard !panes.isEmpty else { return }
+      let service = index < serviceIDs.count ? serviceIDs[index] : ""
+      if parseFollowsFrame {
+        let frames = parseFrames
+        let shown = frames.isEmpty || frames.contains(index + 1)
+        for pane in panes {
+          if case .none = pane.getAttribute(data("drawn-service-id")) {
+            pane.setAttribute(data("drawn-service-id"), pane.getAttribute(data("service-id")) ?? "")
+          }
+          pane.setAttribute(data("service-id"), service)
+          pane.setAttribute(data("active"), shown ? "true" : "false")
+        }
+        return
+      }
+      var matched = false
+      for pane in panes {
+        let id = pane.dataset["service-id"] ?? ""
+        let isActive = !matched && !stringIsEmpty(service) && stringEquals(id, service)
+        if isActive { matched = true }
+        pane.setAttribute(data("active"), isActive ? "true" : "false")
+      }
+      if !matched {
+        var fallbackMatched = false
+        for (position, pane) in panes.enumerated() {
+          let place = windowed ? (parseInt(pane.dataset["page-index"] ?? "") ?? -1) : position
+          let isActive = !fallbackMatched && place == index
+          if isActive { fallbackMatched = true }
+          pane.setAttribute(data("active"), isActive ? "true" : "false")
+        }
+      }
+    }
+
+    private func shownCompareLayer() -> DOM.Element? {
+      root.querySelector(
+        stringJoin([".artifact-compare-parse .tei-page[data-active='true'] [data-layer='", compareLayerName, "']"], separator: ""))
+    }
+
+    private func showCompareLayers() {
+      let layer = compareLayerName
+      for pane in comparePanes {
+        for element in pane.querySelectorAll("[data-layer]") {
+          let name = element.getAttribute(data("layer")) ?? ""
+          if !stringEquals(name, layer) {
+            element.style.display(.none)
+            element.closest("[data-page-scale='true']")?.style.display(.none)
+          } else {
+            showLayer(element)
+            if let scaleBox = element.closest("[data-page-scale='true']") {
+              if reflowOn { scaleBox.style.display(.contents) } else { scaleBox.style.display(.block) }
+            }
+          }
+        }
+      }
+      if compareActive && !codeShown {
+        applyCompareZoom(about: nil)
+        if compareSyncs { matchCompareToParse() }
+      }
+    }
+
+    private func setupCompareZoom() {
+      guard let pane = compareParsePane else { return }
+      compareResizeHandle = pane.observeResize { [self] _, _ in
+        if let box = self.compareParsePane?.getBoundingClientRect() {
+          if abs(box.width - self.compareLastPaneSize.width) < 0.5 && abs(box.height - self.compareLastPaneSize.height) < 0.5 {
+            return
+          }
+          self.compareLastPaneSize = (box.width, box.height)
+        }
+        if self.compareActive && !self.codeShown {
+          self.applyCompareZoom(about: nil)
+          if self.compareSyncs { self.matchCompareToParse() }
+        }
+      }
+      _ = pane.addEventListener("wheel", { [self] e in self.compareWheel(e) }, capture: false, passive: false)
+      _ = pane.addEventListener("mousedown", { [self] e in self.beginComparePan(e) }, capture: false, passive: false)
+      _ = pane.addEventListener(
+        "mousemove",
+        { [self] e in
+          guard self.comparePanStart == nil, !self.reflowOn, !self.rawVisible, let pane = self.compareParsePane else { return }
+          let over = self.isOnText(x: e.clientX, y: e.clientY) ? "true" : "false"
+          if !stringEquals(pane.getAttribute(data("over-text")) ?? "", over) {
+            pane.setAttribute(data("over-text"), over)
+          }
+        }, capture: false, passive: true)
+      _ = pane.addEventListener(
+        "click",
+        { [self] e in
+          if self.comparePanMoved {
+            self.comparePanMoved = false
+            e.preventDefault()
+            e.stopPropagation()
+          }
+        }, capture: true, passive: false)
+      _ = pane.addEventListener("keydown", { [self] e in self.compareZoomKey(e) }, capture: false, passive: false)
+      _ = pane.addEventListener("scroll", { [self] _ in self.compareScrolled() }, capture: false, passive: true)
+      _ = pane.addEventListener("touchstart", { [self] e in self.comparePinch(e) }, capture: false, passive: false)
+      _ = pane.addEventListener("touchmove", { [self] e in self.comparePinch(e) }, capture: false, passive: false)
+      _ = pane.addEventListener(
+        "touchcancel",
+        { [self] _ in self.comparePinchStart = nil }, capture: false, passive: true)
+      _ = pane.addEventListener(
+        "touchend",
+        { [self] e in if e.touchCount < 2 { self.comparePinchStart = nil } }, capture: false, passive: true)
+      _ = pane.addEventListener(
+        "gesturestart",
+        { [self] e in
+          guard !self.rawVisible else { return }
+          e.preventDefault()
+          self.compareGestureStartZoom = self.currentCompareZoom()
+        }, capture: false, passive: false)
+      _ = pane.addEventListener(
+        "gesturechange",
+        { [self] e in
+          guard !self.rawVisible, let pane = self.compareParsePane, let box = pane.getBoundingClientRect() else { return }
+          e.preventDefault()
+          let x = e.clientX == e.clientX ? e.clientX - box.x : box.width / 2
+          let y = e.clientY == e.clientY ? e.clientY - box.y : box.height / 2
+          self.zoomCompare(to: self.compareGestureStartZoom * e.webKitGestureScale, about: (x, y))
+        }, capture: false, passive: false)
+      _ = pane.addEventListener("gestureend", { [self] e in if !self.rawVisible { e.preventDefault() } }, capture: false, passive: false)
+    }
+
+    private func currentCompareZoom() -> Double {
+      parseDouble(shownCompareLayer()?.getAttribute(data("zoom")) ?? "") ?? ViewerZoom.actualSize
+    }
+
+    private func zoomCompare(to value: Double, about anchor: (x: Double, y: Double)) {
+      if typedParse {
+        typedZoom = value
+        applyCompareZoom(about: anchor)
+        return
+      }
+      compareZoom = value
+      compareAtFit = false
+      applyCompareZoom(about: anchor)
+      if compareSyncs { scheduleParseMatchFromCompare() }
+    }
+
+    private func compareWheel(_ event: Event) {
+      if codeShown { return }
+      if (reflowOn || typedParse) && !event.ctrlKey && !event.metaKey { return }
+      guard let pane = compareParsePane, let box = pane.getBoundingClientRect() else { return }
+      event.preventDefault()
+      zoomCompare(
+        to: currentCompareZoom() * ViewerZoom.wheelFactor(event.deltaY),
+        about: (event.clientX - box.x, event.clientY - box.y))
+    }
+
+    private func comparePinch(_ event: Event) {
+      guard !codeShown, event.touchCount == 2, let pane = compareParsePane, let box = pane.getBoundingClientRect() else { return }
+      let x0 = event.touchClientX(0), y0 = event.touchClientY(0)
+      let x1 = event.touchClientX(1), y1 = event.touchClientY(1)
+      let distance = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).squareRoot()
+      guard distance > 0 else { return }
+      event.preventDefault()
+      guard let start = comparePinchStart else {
+        comparePinchStart = (distance, currentCompareZoom())
+        return
+      }
+      zoomCompare(to: start.zoom * distance / start.distance, about: ((x0 + x1) / 2 - box.x, (y0 + y1) / 2 - box.y))
+    }
+
+    private func beginComparePan(_ event: Event) {
+      guard !reflowOn, !codeShown, let pane = compareParsePane, event.button == 0, event.clickCount <= 1, !event.shiftKey,
+        event.target?.closest(".tei-word, .tei-run, .tei-noted") == nil,
+        !isOnText(x: event.clientX, y: event.clientY)
+      else { return }
+      event.preventDefault()
+      pane.focus(DOM.FocusOptions(preventScroll: true))
+      comparePanMoved = false
+      comparePanStart = (event.clientX, event.clientY, pane.scrollLeft, pane.scrollTop)
+      endComparePan()
+      comparePanMoveListener = window.addEventListener(.mousemove) { [self] e in
+        guard let start = self.comparePanStart, let pane = self.compareParsePane else { return }
+        if e.clientX != start.x || e.clientY != start.y {
+          self.comparePanMoved = true
+          pane.setAttribute(data("dragging"), "true")
+        }
+        pane.scrollLeft = start.left - (e.clientX - start.x)
+        pane.scrollTop = start.top - (e.clientY - start.y)
+        if self.compareSyncs { self.scheduleParseMatchFromCompare() }
+      }
+      comparePanUpListener = window.addEventListener(.mouseup) { [self] _ in
+        let wasClick = !self.comparePanMoved
+        self.comparePanStart = nil
+        self.endComparePan()
+        if wasClick { self.clearCompareSelection() }
+      }
+      comparePanBlurListener = window.addEventListener("blur") { [self] _ in
+        self.comparePanStart = nil
+        self.endComparePan()
+      }
+    }
+
+    private func clearCompareSelection() {
+      guard let pane = compareParsePane, let selection = window.getSelection(), !selection.isCollapsed else { return }
+      if selection.containsNode(pane, allowPartialContainment: true) {
+        selection.removeAllRanges()
+      }
+    }
+
+    private func endComparePan() {
+      if comparePanMoveListener >= 0 { window.removeEventListener(.mousemove, comparePanMoveListener) }
+      if comparePanUpListener >= 0 { window.removeEventListener(.mouseup, comparePanUpListener) }
+      if comparePanBlurListener >= 0 { window.removeEventListener("blur", comparePanBlurListener) }
+      comparePanMoveListener = -1
+      comparePanUpListener = -1
+      comparePanBlurListener = -1
+      compareParsePane?.removeAttribute(data("dragging"))
+    }
+
+    private func compareZoomKey(_ event: Event) {
+      guard !event.metaKey && !event.ctrlKey && !event.altKey else { return }
+      guard !codeShown, let pane = compareParsePane, let target = event.target, target.id == pane.id,
+        let box = pane.getBoundingClientRect()
+      else { return }
+      let key = event.key
+      let middle = (box.width / 2, box.height / 2)
+      if reflowOn && stringStartsWith(key, "Arrow") { return }
+      if stringEquals(key, "+") || stringEquals(key, "=") {
+        zoomCompare(to: currentCompareZoom() * ViewerZoom.wheelFactor(-ViewerZoom.wheelTravel), about: middle)
+      } else if stringEquals(key, "-") {
+        zoomCompare(to: currentCompareZoom() * ViewerZoom.wheelFactor(ViewerZoom.wheelTravel), about: middle)
+      } else if stringEquals(key, "0") {
+        typedZoom = nil
+        compareZoom = nil
+        compareAtFit = false
+        applyCompareZoom(about: nil)
+        if compareSyncs { scheduleParseMatchFromCompare() }
+      } else if stringEquals(key, "ArrowLeft") {
+        pane.scrollLeft -= ViewerZoom.wheelTravel
+      } else if stringEquals(key, "ArrowRight") {
+        pane.scrollLeft += ViewerZoom.wheelTravel
+      } else if stringEquals(key, "ArrowUp") {
+        pane.scrollTop -= ViewerZoom.wheelTravel
+      } else if stringEquals(key, "ArrowDown") {
+        pane.scrollTop += ViewerZoom.wheelTravel
+      } else {
+        return
+      }
+      event.preventDefault()
+      event.stopPropagation()
+    }
+
+    private func compareScrolled() {
+      guard let pane = compareParsePane else { return }
+      if let matched = matchedCompareScroll, abs(pane.scrollLeft - matched.x) <= 1, abs(pane.scrollTop - matched.y) <= 1 {
+        return
+      }
+      matchedCompareScroll = nil
+      if compareSyncs { scheduleParseMatchFromCompare() }
+    }
+
+    private func applyCompareZoom(about anchor: (x: Double, y: Double)?, matching: Bool = false) {
+      guard compareActive, !codeShown, let pane = compareParsePane, let layer = shownCompareLayer() else { return }
+      if typedParse {
+        let left = pane.scrollLeft, top = pane.scrollTop
+        let previous = currentCompareZoom()
+        let oldBox = layer.getBoundingClientRect(), paneBox = pane.getBoundingClientRect()
+        restoreFlow(of: layer)
+        for property in ["min-width", "min-height", "margin-inline-start"] {
+          _ = layer.style.removeProperty(property)
+        }
+        let zoom = max(ViewerZoom.actualSize, min(maxZoom(fit: ViewerZoom.actualSize), typedZoom ?? ViewerZoom.actualSize))
+        layer.style.setProperty("zoom", doubleToString(zoom))
+        layer.setAttribute(data("zoom"), doubleToString(zoom))
+        lastCompareFit = ViewerZoom.actualSize
+        if let anchor, previous > 0, abs(zoom - previous) > 1e-6, let oldBox, let paneBox,
+          let newBox = layer.getBoundingClientRect()
+        {
+          let point = ((paneBox.x + anchor.x - oldBox.x) / previous, (paneBox.y + anchor.y - oldBox.y) / previous)
+          pane.scrollLeft += newBox.x - paneBox.x + point.0 * zoom - anchor.x
+          pane.scrollTop += newBox.y - paneBox.y + point.1 * zoom - anchor.y
+        } else {
+          pane.scrollLeft = left
+          pane.scrollTop = top
+        }
+        matchedCompareScroll = (pane.scrollLeft, pane.scrollTop)
+        return
+      }
+      if !reflowOn {
+        applyComparePageScale(layer, in: pane, about: anchor, matching: matching)
+        return
+      }
+      restoreFlow(of: layer)
+      guard let paneBox = pane.getBoundingClientRect() else { return }
+      let screen = screenScale(of: pane, box: paneBox)
+      let style = window.getComputedStyle(pane)
+      let borderX = pixels(style.getPropertyValue("border-left-width")) + pixels(style.getPropertyValue("border-right-width"))
+      let borderY = pixels(style.getPropertyValue("border-top-width")) + pixels(style.getPropertyValue("border-bottom-width"))
+      let paddingX = pixels(style.getPropertyValue("padding-left")) + pixels(style.getPropertyValue("padding-right"))
+      let paddingY = pixels(style.getPropertyValue("padding-top")) + pixels(style.getPropertyValue("padding-bottom"))
+      let paneWidth = ViewerZoom.layoutFloor(paneBox.width / screen.x - borderX - paddingX)
+      let paneHeight = ViewerZoom.layoutFloor(paneBox.height / screen.y - borderY - paddingY)
+      guard paneWidth > 0, paneHeight > 0 else { return }
+      pane.style.setProperty("overflow", "hidden")
+      guard let box = layer.getBoundingClientRect(), box.width > 0, box.height > 0 else {
+        _ = pane.style.removeProperty("overflow")
+        return
+      }
+      let screenWidth = box.width / screen.x
+      guard let reflowed = reflowedFit(layer, paneHeight: paneHeight, width: screenWidth) else {
+        _ = pane.style.removeProperty("overflow")
+        return
+      }
+      let fit = reflowed
+      var zoom = (anchor == nil && (compareAtFit ?? true))
+        ? fit : max(fit, min(maxZoom(fit: fit), compareZoom ?? ViewerZoom.actualSize))
+      let across = reflowedWidthFit(layer, at: zoom, screenWidth: screenWidth)
+      zoom = min(zoom, across)
+      let finalFit = min(fit, across)
+      setReflowedZoom(layer, zoom, width: screenWidth)
+      layer.setAttribute(data("zoom"), doubleToString(zoom))
+      _ = pane.style.removeProperty("overflow")
+      let roomWidth = pane.clientWidth > 0 ? min(pane.clientWidth - paddingX, paneWidth) : paneWidth
+      let roomHeight = pane.clientHeight > 0 ? min(pane.clientHeight - paddingY, paneHeight) : paneHeight
+      if let page = layer.closest(".tei-page") {
+        page.style.setProperty("min-width", doubleToString(roomWidth) + "px")
+        page.style.setProperty("min-height", doubleToString(roomHeight) + "px")
+      }
+      lastCompareFit = finalFit
+      matchedCompareScroll = (pane.scrollLeft, pane.scrollTop)
+    }
+
+    private func applyComparePageScale(
+      _ layer: DOM.Element, in pane: DOM.Element,
+      about anchor: (x: Double, y: Double)?, matching: Bool
+    ) {
+      if let parent = layer.parentElement, stringEquals(parent.getAttribute(data("page-scale")) ?? "", "true") {
+        _ = parent.style.removeProperty("transform")
+        _ = parent.style.removeProperty("transform-origin")
+      }
+      guard let oldBox = layer.getBoundingClientRect(), let paneBox = pane.getBoundingClientRect(),
+        let parent = layer.parentElement else { return }
+      let previous = currentCompareZoom()
+      let oldScroll = (x: pane.scrollLeft, y: pane.scrollTop)
+      let point = anchor.map { ((paneBox.x + $0.x - oldBox.x) / previous, (paneBox.y + $0.y - oldBox.y) / previous) }
+      let existing = stringEquals(parent.getAttribute(data("page-scale")) ?? "", "true")
+      let screen = screenScale(of: pane, box: paneBox)
+      let style = window.getComputedStyle(pane)
+      let borderLeft = pixels(style.getPropertyValue("border-left-width"))
+      let borderRight = pixels(style.getPropertyValue("border-right-width"))
+      let borderTop = pixels(style.getPropertyValue("border-top-width"))
+      let borderBottom = pixels(style.getPropertyValue("border-bottom-width"))
+      let paddingLeft = pixels(style.getPropertyValue("padding-left"))
+      let paddingRight = pixels(style.getPropertyValue("padding-right"))
+      let paddingTop = pixels(style.getPropertyValue("padding-top"))
+      let paddingBottom = pixels(style.getPropertyValue("padding-bottom"))
+      let paneWidth = ViewerZoom.layoutFloor(paneBox.width / screen.x - borderLeft - borderRight - paddingLeft - paddingRight)
+      let paneHeight = ViewerZoom.layoutFloor(paneBox.height / screen.y - borderTop - borderBottom - paddingTop - paddingBottom)
+      guard paneWidth > 0, paneHeight > 0 else { return }
+      let scaleBox: DOM.Element
+      if existing {
+        scaleBox = parent
+        scaleBox.style.display(.block)
+      } else {
+        scaleBox = document.createElement(.div)
+        scaleBox.setAttribute(data("page-scale"), "true")
+        scaleBox.style.setProperty("position", "relative")
+        scaleBox.style.setProperty("flex-shrink", "0")
+        scaleBox.style.setProperty("overflow", "visible")
+        parent.insertBefore(scaleBox, layer)
+        scaleBox.appendChild(layer)
+      }
+      let ratio = frameIndex < frameWidths.count && frameIndex < frameHeights.count
+        && frameWidths[frameIndex] > 0 && frameHeights[frameIndex] > 0
+        ? Double(frameWidths[frameIndex]) / Double(frameHeights[frameIndex]) : 0.75
+      layer.style.setProperty("zoom", "1")
+      layer.style.setProperty("position", "absolute")
+      layer.style.setProperty("inset", "0 auto auto 0")
+      layer.style.setProperty("margin-inline-start", "0")
+      if stringEquals(layer.getAttribute(data("type-area")) ?? "", "true") {
+        _ = layer.style.removeProperty("min-width")
+        _ = layer.style.removeProperty("min-height")
+      } else {
+        layer.style.setProperty("min-width", "640px")
+        layer.style.setProperty("min-height", stringJoin([doubleToString(640 / ratio), "px"], separator: ""))
+      }
+      layer.style.setProperty("transform-origin", "top left")
+      layer.style.setProperty("transform", "none")
+      guard let shown = layer.getBoundingClientRect(), shown.width > 0, shown.height > 0 else { return }
+      let natural = (width: shown.width / screen.x, height: shown.height / screen.y)
+      let fit = containFit(width: natural.width, height: natural.height, paneWidth: paneWidth, paneHeight: paneHeight)
+      let blank = anchor == nil && isBlank(layer)
+      var resting: Double
+      if blank || (anchor == nil && (compareAtFit ?? storedZoom().atFit || zoomUnset())) {
+        resting = fit
+      } else {
+        resting = max(fit, min(maxZoom(fit: fit), compareZoom ?? storedZoom().zoom ?? ViewerZoom.actualSize))
+      }
+      let span = max(natural.width, natural.height)
+      if (resting - fit) * span < 1 { resting = fit }
+      let settled = (previous - fit) * span >= 1 && abs(resting - previous) * span < 1
+      let zoom = settled ? previous : resting
+      let scaleBoxWidth = ViewerZoom.layoutFloor(natural.width * zoom)
+      let scaleBoxHeight = ViewerZoom.layoutFloor(natural.height * zoom)
+      scaleBox.style.setProperty("width", stringJoin([doubleToString(scaleBoxWidth), "px"], separator: ""))
+      scaleBox.style.setProperty("height", stringJoin([doubleToString(scaleBoxHeight), "px"], separator: ""))
+      layer.style.setProperty("transform", stringJoin(["scale(", doubleToString(zoom), ")"], separator: ""))
+      let centerWidth: Double
+      let centerHeight: Double
+      if scaleBoxWidth <= paneWidth && scaleBoxHeight <= paneHeight {
+        centerWidth = paneWidth
+        centerHeight = paneHeight
+      } else {
+        centerWidth = pane.clientWidth > 0 ? min(paneWidth, pane.clientWidth - paddingLeft - paddingRight) : paneWidth
+        centerHeight = pane.clientHeight > 0 ? min(paneHeight, pane.clientHeight - paddingTop - paddingBottom) : paneHeight
+      }
+      scaleBox.style.setProperty(
+        "margin-inline-start",
+        stringJoin([doubleToString(ViewerZoom.layoutFloor(max(0, (centerWidth - scaleBoxWidth) / 2))), "px"], separator: ""))
+      scaleBox.style.setProperty(
+        "margin-block-start",
+        stringJoin([doubleToString(ViewerZoom.layoutFloor(max(0, (centerHeight - scaleBoxHeight) / 2))), "px"], separator: ""))
+      layer.setAttribute(data("zoom"), doubleToString(zoom))
+      lastCompareFit = fit
+      if !blank && compareAtFit != nil {
+        compareZoom = zoom
+        compareAtFit = zoom <= fit
+      }
+      if !settled, let anchor, let point, let newBox = layer.getBoundingClientRect() {
+        pane.scrollLeft += newBox.x - paneBox.x + point.0 * zoom - anchor.x
+        pane.scrollTop += newBox.y - paneBox.y + point.1 * zoom - anchor.y
+        if !matching && compareSyncs { scheduleParseMatchFromCompare() }
+      } else {
+        pane.scrollLeft = oldScroll.x
+        pane.scrollTop = oldScroll.y
+      }
+      matchedCompareScroll = (pane.scrollLeft, pane.scrollTop)
+    }
+
+    private func parseRegionForCompare() -> ViewerZoom.Region? {
+      guard let pane = parsePane, let layer = shownLayer(), let box = layer.getBoundingClientRect(),
+        let paneBox = pane.getBoundingClientRect(), box.width > 0, box.height > 0, lastFit > 0
+      else { return nil }
+      let zoom = parseDouble(layer.getAttribute(data("zoom")) ?? "") ?? ViewerZoom.actualSize
+      return .init(
+        centerX: (paneBox.x + pane.clientWidth / 2 - box.x) / box.width,
+        centerY: (paneBox.y + pane.clientHeight / 2 - box.y) / box.height,
+        scale: zoom / lastFit, maxScale: maxZoom(fit: lastFit) / lastFit)
+    }
+
+    private func compareRegion() -> ViewerZoom.Region? {
+      guard let pane = compareParsePane, let layer = shownCompareLayer(), let box = layer.getBoundingClientRect(),
+        let paneBox = pane.getBoundingClientRect(), box.width > 0, box.height > 0, lastCompareFit > 0
+      else { return nil }
+      let zoom = parseDouble(layer.getAttribute(data("zoom")) ?? "") ?? ViewerZoom.actualSize
+      return .init(
+        centerX: (paneBox.x + pane.clientWidth / 2 - box.x) / box.width,
+        centerY: (paneBox.y + pane.clientHeight / 2 - box.y) / box.height,
+        scale: zoom / lastCompareFit, maxScale: maxZoom(fit: lastCompareFit) / lastCompareFit)
+    }
+
+    private func scheduleCompareMatch() {
+      pendingCompareMatch = true
+      pendingParseFromCompare = false
+      queueCompareSync()
+    }
+
+    private func scheduleParseMatchFromCompare() {
+      pendingParseFromCompare = true
+      pendingCompareMatch = false
+      queueCompareSync()
+    }
+
+    private func queueCompareSync() {
+      if compareSyncQueued { return }
+      compareSyncQueued = true
+      _ = window.requestAnimationFrame { [self] in
+        self.compareSyncQueued = false
+        let toCompare = self.pendingCompareMatch
+        let toParse = self.pendingParseFromCompare
+        self.pendingCompareMatch = false
+        self.pendingParseFromCompare = false
+        if toCompare {
+          self.matchCompareToParse()
+        } else if toParse {
+          self.matchParseToCompare()
+        }
+      }
+    }
+
+    private func matchCompareToParse() {
+      guard compareSyncs, let region = parseRegionForCompare(),
+        let pane = compareParsePane, let layer = shownCompareLayer()
+      else { return }
+      if isBlank(layer) { return }
+      if region.scale <= Self.wholeScale {
+        compareZoom = nil
+        compareAtFit = true
+      } else {
+        let zoom = max(lastCompareFit, min(maxZoom(fit: lastCompareFit), lastCompareFit * region.scale))
+        compareZoom = zoom
+        compareAtFit = zoom <= lastCompareFit
+      }
+      applyCompareZoom(about: nil, matching: true)
+      guard let box = layer.getBoundingClientRect(), let paneBox = pane.getBoundingClientRect() else { return }
+      let left = box.x - paneBox.x + pane.scrollLeft
+      let top = box.y - paneBox.y + pane.scrollTop
+      pane.scrollLeft = left + region.centerX * box.width - pane.clientWidth / 2
+      pane.scrollTop = top + region.centerY * box.height - pane.clientHeight / 2
+      matchedCompareScroll = (pane.scrollLeft, pane.scrollTop)
+    }
+
+    private func matchParseToCompare() {
+      guard compareSyncs, let region = compareRegion(),
+        let pane = parsePane, let layer = shownLayer()
+      else { return }
+      if isBlank(layer) { return }
+      if region.scale <= Self.wholeScale {
+        setZoom(nil, atFit: true)
+      } else {
+        let zoom = max(lastFit, min(maxZoom(fit: lastFit), lastFit * region.scale))
+        setZoom(zoom, atFit: zoom <= lastFit)
+      }
+      applyZoom(about: nil, matching: true)
+      guard let box = layer.getBoundingClientRect(), let paneBox = pane.getBoundingClientRect() else { return }
+      let left = box.x - paneBox.x + pane.scrollLeft
+      let top = box.y - paneBox.y + pane.scrollTop
+      pane.scrollLeft = left + region.centerX * box.width - pane.clientWidth / 2
+      pane.scrollTop = top + region.centerY * box.height - pane.clientHeight / 2
+      matchedScroll = (pane.scrollLeft, pane.scrollTop)
     }
 
     private func navigate(_ delta: Int) {
