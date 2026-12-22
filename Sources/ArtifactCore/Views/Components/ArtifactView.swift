@@ -1400,14 +1400,17 @@
       // A page whose main text block was measured on its scan (user,
       // 2026-10-14), from overlay on until overlay off has run: the
       // edition's page on top, never scrolled (its zoom and pan the
-      // overlay's own), the scan's structure drawn over it
-      // (`.artifact-structure`).
+      // overlay's own), the scan's structure drawn behind the edition's
+      // glyphs and above the faded scan (`.artifact-structure`).
       selector("&[data-overlay-registered='true'] .artifact-markup-viewport") {
         zIndex(1)
       }
       selector("&[data-overlay-registered='true'] .artifact-markup") {
         overflow(.hidden).important()
         CSS.Property("touch-action", "none")
+      }
+      selector("&[data-overlay-registered='true'] .artifact-markup .tei-page-text") {
+        CSS.Property("isolation", "isolate")
       }
       // The structure overlay's scene (`drawStructure`), in the layer's
       // own pixels: the edition's outlines solid, the scan's dashed, a
@@ -1424,6 +1427,7 @@
         height(0)
         overflow(.visible)
         pointerEvents(.none)
+        zIndex(-1)
       }
       descendant(".artifact-structure svg") {
         position(.absolute)
