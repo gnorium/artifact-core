@@ -396,6 +396,9 @@
       didSet { compositor?.onLoadFailure = onLoadFailure }
     }
 
+    /// Told after the viewport's ResizeObserver updates the surface transform.
+    var onResize: (() -> Void)?
+
     private var lastImages: [String] = []
     private var lastLive = true
 
@@ -413,14 +416,14 @@
 
     /// The image at `region`: its zoom over its fit, clamped, the point at
     /// its middle. Told to no one: it is the text's move, matched.
-    func show(region: ViewerZoom.Region) {
+    func show(region: ViewerZoom.Region, keepSessionZoom: Bool = true) {
       guard frameW > 0, frameH > 0 else { return }
       surface.show(region: region)
       // Kept for the session as its own zoom is: a text zoomed out to its
       // fit leaves the image at its fit for the next page too, never at the
       // zoom it had before, which the next page's text then matched—fitted
       // to its width instead of whole (user, 2026-10-26).
-      keepZoom()
+      if keepSessionZoom { keepZoom() }
       updateTransform()
     }
 
@@ -540,6 +543,7 @@
             frameWidth: surface.frameWidth, frameHeight: surface.frameHeight, viewportWidth: w, viewportHeight: h))
         guard frameW > 0, frameH > 0 else { return }
         updateTransform()
+        onResize?()
       } ?? -1
       setupGestures()
     }
@@ -580,11 +584,18 @@
       updateTransform()
     }
 
-    /// Retries loading this canvas after clearing host cooldowns.
+    /// Retries loading this canvas after clearing host cooldowns, preserving
+    /// its current viewport region when already laid out.
     func retry() {
       guard frameW > 0, frameH > 0 else { return }
+      let preserved = viewportW > 0 && viewportH > 0 ? surface.region : nil
       compositor?.resetHealth()
-      show(width: frameW, height: frameH, images: lastImages, live: lastLive)
+      fitToViewport()
+      if let preserved {
+        surface.show(region: preserved)
+      }
+      compositor?.setCanvas(serviceID: serviceID, width: frameW, height: frameH, images: lastImages, live: lastLive)
+      updateTransform()
     }
 
     /// Put away: its tiles go, so only the image on screen holds images.
@@ -602,6 +613,22 @@
     func refit() {
       guard frameW > 0, frameH > 0 else { return }
       fitToViewport()
+      updateTransform()
+    }
+
+    /// Synchronously updates the surface to the viewport's current layout
+    /// dimensions while preserving the current zoom scale over fit and center.
+    func syncViewport() {
+      guard frameW > 0, frameH > 0, let vp = viewport else { return }
+      let width = vp.clientWidth
+      let height = vp.clientHeight
+      guard width > 0, height > 0 else { return }
+      guard abs(width - viewportW) > 0.5 || abs(height - viewportH) > 0.5 else { return }
+      surface.resize(
+        viewportWidth: width, viewportHeight: height,
+        fit: ViewerZoom.Surface.fit(
+          frameWidth: surface.frameWidth, frameHeight: surface.frameHeight, viewportWidth: width,
+          viewportHeight: height))
       updateTransform()
     }
 
@@ -716,7 +743,7 @@
     /// about a point of the window, held to its fit and its actual size,
     /// the edition laid on it following. The overlay holds the image's own
     /// gestures (`locked`); this is the overlay's.
-    func zoomInOverlay(by factor: Double, clientX: Double, clientY: Double) {
+    func zoomInOverlay(by factor: Double, clientX: Double, clientY: Double, keepSessionZoom: Bool = true) {
       guard frameW > 0, frameH > 0, factor > 0, let box = viewport?.getBoundingClientRect() else { return }
       // The edition rides on it, and the edition goes no smaller than its
       // fit: the overlay's image stops at its own.
@@ -724,17 +751,17 @@
       // Kept as the image's own zoom is: the next image turned to in the
       // overlay lays at it, never back at the zoom the overlay was entered
       // at (user, 2026-10-30).
-      keepZoom()
+      if keepSessionZoom { keepZoom() }
       updateTransform()
     }
 
     /// The overlay's fit, the image's (its 0 key): back to its fit, about
     /// the viewport's middle, and the fit kept for the session (user,
     /// 2026-10-30)—where `refit` lays it at the session's kept zoom again.
-    func fitInOverlay() {
+    func fitInOverlay(keepSessionZoom: Bool = true) {
       guard frameW > 0, frameH > 0 else { return }
       surface.zoom(to: minZoom, aboutX: viewportW / 2, y: viewportH / 2)
-      keepZoom()
+      if keepSessionZoom { keepZoom() }
       updateTransform()
     }
 
@@ -819,7 +846,7 @@
     /// the image is panned and zoomed; the image moved the least that
     /// brings them all into view where they are outside it. None clears
     /// them.
-    func showWord(_ boxes: [[Double]]) {
+    func showWord(_ boxes: [[Double]], scrollIntoView: Bool = true) {
       let boxes = boxes.filter { $0.count == 4 }
       guard !boxes.isEmpty, frameW > 0, frameH > 0 else {
         wordBoxes = []
@@ -831,6 +858,10 @@
           box[0] / Self.zoneExtent * Double(frameW), box[1] / Self.zoneExtent * Double(frameH),
           box[2] / Self.zoneExtent * Double(frameW), box[3] / Self.zoneExtent * Double(frameH),
         ]
+      }
+      guard scrollIntoView else {
+        drawWord()
+        return
       }
       // Into view: each axis moved by the least that shows the word's
       // zones, their near edge first where they are larger than the view.
