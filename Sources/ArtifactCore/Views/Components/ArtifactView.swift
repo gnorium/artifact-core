@@ -1829,6 +1829,17 @@
           height(perc(50)).important()
         }
       }
+      // Starting state when `.artifact-object` enters side-by-side diff overlay
+      // from full-width Parse-over-Parse (`[Frame]` ON): pinned at full-width
+      // for one style pass, then released so CSS `overlayTransition` glides it
+      // to 50% in exact lockstep with `.artifact-markup-viewport`.
+      selector("&[data-frame-compare-overlay='true'] .artifact-object[data-transition-from='full']") {
+        CSS.Property("inset-block-start", "0").important()
+        CSS.Property("inset-inline-start", "0").important()
+        width(perc(100)).important()
+        height(perc(100)).important()
+        CSS.Property("transition", "none").important()
+      }
       selector("&[data-frame-compare-overlay='true'] .artifact-object") {
         zIndex(0)
       }
@@ -2449,6 +2460,7 @@
     private var matchedSplitLeft: (x: Double, y: Double)?
     private var matchedSplitRight: (x: Double, y: Double)?
     private var compareFlipTimer: Int32 = -1
+    private var paneTransitionFrame: Int32 = -1
     private var flipTargets: [DOM.Element] = []
     private var flipFadeTarget: DOM.Element?
     private var overlayFlipActive = false
@@ -3042,7 +3054,7 @@
         if restoreFrame, !overlayOn, pageHasFrame, frameToggle != nil, frameConfirmed {
           root.removeAttribute(data("overlay-put-away"))
           if compareActive, (pageHasParse || compareHasParse) {
-            enterFrameDiffOverlay(from: nil, animate: false, preservedSnapshot: matchingSnapshot)
+            enterFrameDiffOverlay(fromParseOverlay: false, animate: false, preservedSnapshot: matchingSnapshot)
             restoredOverlay = true
           } else if pageHasParse {
             frameShown = true
@@ -3491,11 +3503,10 @@
       frameBeforeOverlayPutAway = false
       let wasOverlayOn = overlayOn
       // Parse-over-Parse onion-skin diff overlay -> Before (Frame+Parse) | After (Frame+Parse):
-      // keep `[±]` ON and smoothly GPU-FLIP into side-by-side overlaid diff.
+      // keep `[±]` ON and smoothly transition layout boxes into side-by-side overlaid diff.
       if shown && compareShown && wasOverlayOn && !codeShown && !reflowOn {
         if pageHasFrame {
-          let beforeRect = captureElementRect(root.querySelector(".artifact-markup-viewport"))
-          enterFrameDiffOverlay(from: beforeRect, animate: true)
+          enterFrameDiffOverlay(fromParseOverlay: true, animate: true)
         } else {
           frameShown = true
           reflectFrameShown()
@@ -3503,7 +3514,8 @@
         return
       }
       // Before (Frame+Parse) | After (Frame+Parse) -> Parse-over-Parse onion-skin diff overlay:
-      // keep `[±]` and `[Overlay]` ON, release both scans, and transition cleanly.
+      // keep `[±]` and `[Overlay]` ON, release both scans, and glide both Parse panes
+      // proportionally from 50% to 100% width across the CSS `overlayTransition` clock.
       if !shown && frameDiffOverlayActive {
         cancelHardFlip()
         overlayMotion += 1
@@ -3528,8 +3540,7 @@
         reflectCompareShown()
         fadeOverlay()
         showCompareLayers()
-        applyZoom(about: nil)
-        scheduleZoom()
+        runPaneTransitionLoop(fadeIn: nil)
         return
       }
       let leavingCompare = shown && compareShown && !codeShown
@@ -5161,6 +5172,10 @@
     /// shows cleanly alone.
     private func applyCompareOverlay() {
       guard !overlayFlipActive else { return }
+      applyCompareOverlayLayout()
+    }
+
+    private func applyCompareOverlayLayout() {
       guard frameDiffOverlayActive else {
         compareOverlayWarp = nil
         drawCompareStructure()
@@ -10025,6 +10040,11 @@
         window.clearTimeout(compareFlipTimer)
         compareFlipTimer = -1
       }
+      if paneTransitionFrame >= 0 {
+        window.cancelAnimationFrame(paneTransitionFrame)
+        paneTransitionFrame = -1
+      }
+      object?.removeAttribute(data("transition-from"))
       for prev in flipTargets {
         _ = prev.style.removeProperty("transition")
         _ = prev.style.removeProperty("transform")
@@ -10046,6 +10066,10 @@
       animateHardFlip(targets: [target], from: before)
     }
 
+    /// Pure translation FLIP for same-size pane swaps (e.g. Parse moving from
+    /// right 50% to left 50% when leaving Compare to Frame). Never applies
+    /// non-uniform `scale(sx, sy)` on containers holding scans, typeset pages,
+    /// or code, which would stretch or squish content out of proportion.
     private func animateHardFlip(
       targets: [DOM.Element],
       from before: (x: Double, y: Double, width: Double, height: Double)?,
@@ -10065,8 +10089,13 @@
         for target in targets { _ = target.style.removeProperty("transition") }
         return
       }
+      // Never distort aspect ratio: skip CSS transform FLIP whenever width or height changes.
+      guard abs(before.width - after.width) <= 1, abs(before.height - after.height) <= 1 else {
+        for target in targets { _ = target.style.removeProperty("transition") }
+        onDone?()
+        return
+      }
       let changed = abs(before.x - after.x) > 1 || abs(before.y - after.y) > 1
-        || abs(before.width - after.width) > 1 || abs(before.height - after.height) > 1
       guard changed else {
         for target in targets { _ = target.style.removeProperty("transition") }
         return
@@ -10076,13 +10105,8 @@
       let generation = flipGeneration
       let dx = before.x - after.x
       let dy = before.y - after.y
-      let sx = before.width / after.width
-      let sy = before.height / after.height
       let transformStr = stringJoin(
-        [
-          "translate(", doubleToString(dx), "px, ", doubleToString(dy), "px) scale(",
-          doubleToString(sx), ", ", doubleToString(sy), ")",
-        ],
+        ["translate(", doubleToString(dx), "px, ", doubleToString(dy), "px)"],
         separator: "")
       flipTargets = targets
       overlayFlipActive = isOverlayFlip
@@ -10133,21 +10157,66 @@
       }
     }
 
-    private func flipOverlayPanes(
-      from beforeRect: (x: Double, y: Double, width: Double, height: Double)?,
-      fadeIn: DOM.Element?
-    ) {
-      var targets: [DOM.Element] = []
-      if let object { targets.append(object) }
-      if let viewport = root.querySelector(".artifact-markup-viewport") { targets.append(viewport) }
-      guard !targets.isEmpty else { return }
-      animateHardFlip(targets: targets, from: beforeRect, fadeIn: fadeIn, isOverlayFlip: true) { [self] in
-        guard self.isInDocument else { return }
-        self.shownFrame?.syncViewport()
-        self.applyZoom(about: nil)
-        if self.frameDiffOverlayActive {
-          self.shownCompareFrame?.syncViewport()
-          self.applyCompareOverlay()
+    /// Drives proportional (1:1 aspect ratio) scan and Parse re-layout on every
+    /// animation frame while CSS `overlayTransition` glides the overlay panes'
+    /// real `inset`/`width`/`height` boxes across `OverlayMotion.milliseconds`.
+    private func runPaneTransitionLoop(fadeIn: DOM.Element?) {
+      cancelHardFlip()
+      flipGeneration += 1
+      let generation = flipGeneration
+      guard !window.matchMedia("(prefers-reduced-motion: reduce)") else {
+        stepPaneTransitionLayout()
+        return
+      }
+      overlayFlipActive = true
+      if let fadeIn {
+        flipFadeTarget = fadeIn
+        fadeIn.style.setProperty("transition", "none")
+        fadeIn.style.setProperty("opacity", "0")
+        _ = fadeIn.offsetWidth
+      }
+      let started = window.performance.now()
+      stepPaneTransitionLayout()
+      if let fadeIn {
+        fadeIn.style.setProperty("transition", "opacity 400ms cubic-bezier(0.42, 0.0, 0.58, 1.0)")
+        fadeIn.style.setProperty("opacity", "1")
+      }
+      schedulePaneTransitionFrame(generation: generation, started: started)
+    }
+
+    private func stepPaneTransitionLayout() {
+      shownFrame?.syncViewport()
+      applyZoomLayout(about: nil)
+      if frameDiffOverlayActive {
+        shownCompareFrame?.syncViewport()
+        applyCompareOverlayLayout()
+      } else if parseDiffOverlayActive {
+        syncCompareParseOverlay(scrollOnly: false)
+      }
+    }
+
+    private func schedulePaneTransitionFrame(generation: Int, started: Double) {
+      paneTransitionFrame = window.requestAnimationFrame { [self] in
+        guard self.isInDocument, self.flipGeneration == generation else { return }
+        self.paneTransitionFrame = -1
+        self.stepPaneTransitionLayout()
+        if window.performance.now() - started < OverlayMotion.milliseconds + 48 {
+          self.schedulePaneTransitionFrame(generation: generation, started: started)
+        } else {
+          if let fade = self.flipFadeTarget {
+            _ = fade.style.removeProperty("transition")
+            _ = fade.style.removeProperty("opacity")
+            self.flipFadeTarget = nil
+          }
+          self.overlayFlipActive = false
+          self.shownFrame?.syncViewport()
+          self.applyZoom(about: nil)
+          if self.frameDiffOverlayActive {
+            self.shownCompareFrame?.syncViewport()
+            self.applyCompareOverlay()
+          } else if self.parseDiffOverlayActive {
+            self.syncCompareParseOverlay(scrollOnly: false)
+          }
         }
       }
     }
@@ -10156,7 +10225,7 @@
     /// (from full-width Frame+Parse overlay via `[±]` ON, from Parse-over-Parse
     /// onion-skin via `[Frame]` ON, or restored by `overlayAside`).
     private func enterFrameDiffOverlay(
-      from beforeRect: (x: Double, y: Double, width: Double, height: Double)?, animate: Bool,
+      fromParseOverlay: Bool, animate: Bool,
       preservedSnapshot: PutAwayOverlaySnapshot? = nil
     ) {
       cancelHardFlip()
@@ -10199,15 +10268,30 @@
       invalidateStructure()
       invalidateCompareStructure()
       setOverlayRegistered(pageHasParse && overlayZone() != nil)
+      let reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)")
+      let shouldAnimate = animate && !reducedMotion
+      if shouldAnimate && fromParseOverlay {
+        object?.setAttribute(data("transition-from"), "full")
+      }
+      let markupViewport = root.querySelector(".artifact-markup-viewport")
+      var snapTargets: [DOM.Element] = []
+      if !shouldAnimate {
+        if let object { snapTargets.append(object) }
+        if let markupViewport { snapTargets.append(markupViewport) }
+        for target in snapTargets { target.style.setProperty("transition", "none") }
+      }
       reflectFrameShown()
       reflectCompareShown()
       showFind()
-      let markupViewport = root.querySelector(".artifact-markup-viewport")
-      var targets: [DOM.Element] = []
-      if let object { targets.append(object) }
-      if let markupViewport { targets.append(markupViewport) }
-      for target in targets { target.style.setProperty("transition", "none") }
-      _ = markupViewport?.offsetWidth
+      if shouldAnimate && fromParseOverlay {
+        // Resolve `.artifact-object` at full-width once, then release so CSS
+        // `overlayTransition` glides it to 50% in lockstep with `.artifact-markup-viewport`.
+        _ = object?.offsetWidth
+        object?.removeAttribute(data("transition-from"))
+      } else if !shouldAnimate {
+        _ = markupViewport?.offsetWidth
+        for target in snapTargets { _ = target.style.removeProperty("transition") }
+      }
       showCompareLayers()
       if frameIndex < serviceIDs.count {
         let wantedService = serviceIDs[frameIndex]
@@ -10215,24 +10299,24 @@
           showFrame(frameIndex)
         }
       }
-      shownFrame?.syncViewport()
       fadeOverlay()
-      applyZoom(about: nil)
       showCompareFrame(frameIndex)
-      applyCompareOverlay()
-      if animate, beforeRect != nil, !targets.isEmpty {
-        flipOverlayPanes(from: beforeRect, fadeIn: root.querySelector(".artifact-compare-viewport"))
+      if shouldAnimate {
+        let fadeIn = fromParseOverlay ? nil : root.querySelector(".artifact-compare-viewport")
+        runPaneTransitionLoop(fadeIn: fadeIn)
       } else {
-        for target in targets { _ = target.style.removeProperty("transition") }
+        shownFrame?.syncViewport()
+        applyZoom(about: nil)
+        shownCompareFrame?.syncViewport()
+        applyCompareOverlay()
       }
     }
 
     /// Transitions from `Before (Frame+Parse) | After (Frame+Parse)` back to
-    /// full-width Frame+Parse overlay when `[±]` is toggled OFF, GPU-FLIPping
-    /// the right overlay pane smoothly to 100% width.
-    private func exitFrameDiffOverlayToFullWidth(
-      from beforeRect: (x: Double, y: Double, width: Double, height: Double)?, animate: Bool
-    ) {
+    /// full-width Frame+Parse overlay when `[±]` is toggled OFF, letting CSS
+    /// `overlayTransition` glide the right overlay pane smoothly to 100% width
+    /// while keeping scan and Parse proportional (1:1) on every frame.
+    private func exitFrameDiffOverlayToFullWidth(animate: Bool) {
       cancelHardFlip()
       clearCorrespondence()
       panStart = nil
@@ -10259,22 +10343,27 @@
         setOverlay(false)
         return
       }
+      let shouldAnimate = animate && !window.matchMedia("(prefers-reduced-motion: reduce)")
+      let markupViewport = root.querySelector(".artifact-markup-viewport")
+      var snapTargets: [DOM.Element] = []
+      if !shouldAnimate {
+        if let object { snapTargets.append(object) }
+        if let markupViewport { snapTargets.append(markupViewport) }
+        for target in snapTargets { target.style.setProperty("transition", "none") }
+      }
       reflectFrameShown()
       reflectCompareShown()
-      let markupViewport = root.querySelector(".artifact-markup-viewport")
-      var targets: [DOM.Element] = []
-      if let object { targets.append(object) }
-      if let markupViewport { targets.append(markupViewport) }
-      for target in targets { target.style.setProperty("transition", "none") }
-      _ = markupViewport?.offsetWidth
-      shownFrame?.syncViewport()
+      if !shouldAnimate {
+        _ = markupViewport?.offsetWidth
+        for target in snapTargets { _ = target.style.removeProperty("transition") }
+      }
       setOverlayRegistered(overlayZone() != nil)
       fadeOverlay()
-      applyZoom(about: nil)
-      if animate, beforeRect != nil, !targets.isEmpty {
-        flipOverlayPanes(from: beforeRect, fadeIn: nil)
+      if shouldAnimate {
+        runPaneTransitionLoop(fadeIn: nil)
       } else {
-        for target in targets { _ = target.style.removeProperty("transition") }
+        shownFrame?.syncViewport()
+        applyZoom(about: nil)
       }
     }
 
@@ -10284,22 +10373,20 @@
       if !auto { frameBeforeOverlayPutAway = false }
       let wasOverlayOn = overlayOn
       // Full-width Frame+Parse Overlay -> Before (Frame+Parse) | After (Frame+Parse):
-      // keep `[Frame]` ON and GPU-FLIP right overlay pane from full-width to right 50%.
+      // keep `[Frame]` ON and glide right overlay pane proportionally from 100% to 50%.
       if shown && wasOverlayOn && framesShown && !codeShown && !reflowOn {
         guard compareAvailable && (pageHasParse || compareHasParse) else {
           reflectCompareShown()
           return
         }
-        let beforeRect = animate ? captureElementRect(root.querySelector(".artifact-markup-viewport")) : nil
         compareAutoOpened = auto
-        enterFrameDiffOverlay(from: beforeRect, animate: animate)
+        enterFrameDiffOverlay(fromParseOverlay: false, animate: animate)
         return
       }
       // Before (Frame+Parse) | After (Frame+Parse) -> Full-width Frame+Parse Overlay:
-      // keep `[Frame]` ON and GPU-FLIP right overlay pane smoothly back to full-width.
+      // keep `[Frame]` ON and glide right overlay pane proportionally back to 100%.
       if !shown && wasOverlayOn && framesShown && compareShown && !codeShown && !reflowOn {
-        let beforeRect = animate ? captureElementRect(root.querySelector(".artifact-markup-viewport")) : nil
-        exitFrameDiffOverlayToFullWidth(from: beforeRect, animate: animate)
+        exitFrameDiffOverlayToFullWidth(animate: animate)
         return
       }
       let shouldFlip = animate && !codeShown && !overlayOn
