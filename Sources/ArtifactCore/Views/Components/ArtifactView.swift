@@ -3544,6 +3544,10 @@
         return
       }
       let leavingCompare = shown && compareShown && !codeShown
+      let preserveParseRegion: ViewerZoom.Region? =
+        (shown && !frameShown && !wasOverlayOn && !codeShown && !reflowOn && !typedParse && syncOn)
+        ? textRegion()
+        : nil
       let beforeRect = (leavingCompare && !wasOverlayOn) ? captureElementRect(root.querySelector(".artifact-markup-viewport")) : nil
       if shown && compareShown {
         if codeShown {
@@ -3574,11 +3578,11 @@
       }
       frameShown = shown
       reflectFrameShown()
-      if leavingCompare && !wasOverlayOn, let viewport = root.querySelector(".artifact-markup-viewport") {
-        animateHardFlip(target: viewport, from: beforeRect)
-      }
       if shown {
-        if frameIndex < serviceIDs.count { showFrame(frameIndex) }
+        if frameIndex < serviceIDs.count { showFrame(frameIndex, matchingParse: preserveParseRegion) }
+        if leavingCompare && !wasOverlayOn, let viewport = root.querySelector(".artifact-markup-viewport") {
+          animateHardFlip(target: viewport, from: beforeRect)
+        }
         if leavingCompare && wasOverlayOn {
           // Switching directly from Parse-over-Parse overlay to Parse-over-Frame overlay.
           if pageHasFrame && pageHasParse {
@@ -7092,7 +7096,7 @@
       errorRetryEl = retry
     }
 
-    private func showFrame(_ idx: Int) {
+    private func showFrame(_ idx: Int, matchingParse: ViewerZoom.Region? = nil) {
       primaryFrameFailed = false
       clearObjectError()
       guard frameShown, object != nil, frameWidths[idx] > 0, frameHeights[idx] > 0 else {
@@ -7125,9 +7129,20 @@
       canvas.show(
         width: frameWidths[idx], height: frameHeights[idx], images: idx < plainImages.count ? plainImages[idx] : [],
         live: idx >= liveImages.count || liveImages[idx])
-      // Synced, the text opens on the image's part of the page, at its
-      // size, rather than at 100%.
-      if syncs, let region = canvas.region { matchText(to: region) }
+      if let parseRegion = matchingParse, syncs {
+        // Opening Frame from Parse diff or Parse alone: bring the scan to where
+        // the reader is already inspecting Parse instead of pulling Parse back
+        // to the scan's stale previous zoom/pan.
+        canvas.show(region: frameTerms(parseRegion))
+        applyMatchTextRegion(parseRegion)
+        pendingFrameRegion = nil
+        pendingFrameMatch = true
+        scheduleMatch()
+      } else if syncs, let region = canvas.region {
+        // Synced, the text opens on the image's part of the page, at its
+        // size, rather than at 100%.
+        matchText(to: region)
+      }
       drawRegion()
       showQuote()
       showFind()
