@@ -2775,7 +2775,7 @@
           self.showCompareFrame(self.frameIndex)
           self.applyCompareOverlay()
         } else if self.syncs, let region = self.shownFrame?.region {
-          self.applyMatchText(self.textTerms(region))
+          self.applyMatchText(frameRegion: region)
         }
       }
       _ = root.addEventListener("artifact-zones-loaded") { [self] _ in
@@ -3927,6 +3927,8 @@
     private var overlayLeaving = false
     /// Whether the reader has the overlay's image zoomed past its fit.
     private var overlayZoomed = false
+    /// Whether the reader zoomed or panned while the overlay was open.
+    private var overlayMoved = false
     /// The room the overlay fits the page in: the text pane's own room
     /// for its fit (`applyPageScale`), its inset from the pane's box and its
     /// size, so a page fitted in the overlay is fitted as its pane fits it,
@@ -3942,8 +3944,8 @@
     /// Where the layer was in the window, and its zoom, when the overlay's
     /// motion began: what the motion leaves from.
     private var overlayFrom: (zoom: Double, x: Double, y: Double)?
-    /// The panes' size at the motion's last frame, to tell when they stop.
-    private var overlayPanes = (0.0, 0.0)
+    /// The panes' size at the motion's last frame (parse + frame), to tell when they stop.
+    private var overlayPanes = (0.0, 0.0, 0.0, 0.0)
     private func setupOverlay() {
       guard let toggle = root.querySelector(".artifact-overlay-toggle") else { return }
       _ = toggle.addEventListener("toggle-button-update") { [self] event in
@@ -4000,6 +4002,7 @@
         setOverlay(false)
       } else if overlayOn {
         overlayZoomed = false
+        overlayMoved = false
         let current = activePageKey
         if !stringIsEmpty(current) && !stringEquals(current, overlayPage) {
           overlayPage = current
@@ -4108,6 +4111,7 @@
         let wasLeaving = self.overlayLeaving
         self.overlayTarget = OverlayTarget()
         self.overlayZoomed = false
+        self.overlayMoved = false
         self.overlayZoomStart = self.currentZoom()
         self.overlayZoomBegan = window.performance.now()
         self.overlayLeaving = false
@@ -4224,26 +4228,28 @@
       self.scheduleZoom()
       self.overlayMotion += 1
       let ticket = self.overlayMotion
-      self.overlayPanes = (-1, -1)
+      self.overlayPanes = (-1, -1, -1, -1)
       @Sendable func frame() {
         guard self.overlayOn == on, self.overlayMotion == ticket, self.isInDocument else { return }
         self.applyZoom(about: nil)
-        // Run until the motion has, and the panes' own move with it (its
+        // Run until the motion has, and both panes' own moves with it (their
         // CSS transition starts a frame later): its end is then exact. Use a
         // half-pixel epsilon and a generous deadline so subpixel jitter at
         // fractional DPR can never stall exit cleanup in `overlayLeaving`.
         let box = self.root.querySelector(".artifact-markup-viewport")?.getBoundingClientRect()
-        let size = (box?.width ?? 0, box?.height ?? 0)
+        let frameBox = self.root.querySelector(".artifact-object")?.getBoundingClientRect()
+        let size = (box?.width ?? 0, box?.height ?? 0, frameBox?.width ?? 0, frameBox?.height ?? 0)
         let moving = abs(size.0 - self.overlayPanes.0) > 0.5 || abs(size.1 - self.overlayPanes.1) > 0.5
+          || abs(size.2 - self.overlayPanes.2) > 0.5 || abs(size.3 - self.overlayPanes.3) > 0.5
         self.overlayPanes = size
         let overdue = window.performance.now() - self.overlayZoomBegan >= OverlayMotion.milliseconds * 3
         if (self.overlayProgress < 1 || moving) && !overdue {
           _ = window.requestAnimationFrame { frame() }
         } else if !on {
-          // The panes apart at their normal sizes: the text at the
-          // zoom it left with, the spot the reader was looking at in its
-          // middle; the scan at the same spot and zoom, where the
-          // registration's way out left it. Matching resumes from there.
+          // The panes apart at their normal sizes: when Sync is on, the text
+          // pane matches the scan's live zoom and pan (including any move
+          // made while the overlay was open); when Sync is off, the text
+          // returns to its own pre-overlay zoom and scroll.
           self.overlayLeaving = false
           // The fade done with (`fadeOverlay`: none once off has run); the
           // XML's stand-in gone, the column's own code shown.
@@ -4252,24 +4258,51 @@
           // The XML that put it away shown now it has landed.
           if self.rawVisible { self.showLayers() }
           let registered = self.overlayRegistered
-          // The edition back where the reader had it before the overlay,
-          // its zoom and its pane's scroll; the image as its pane shows it,
-          // never moved by the overlay (user, 2026-10-28).
           self.setOverlayRegistered(false)
           self.compareOverlayFrom = nil
           self.compareOverlayBefore = nil
           self.clearCompareOverlayTransform()
-          if registered, let before = self.leavingBefore {
-            self.setRenderingZoom(before.zoom, atFit: before.atFit)
-          } else if registered {
-            self.setRenderingZoom(nil, atFit: true)
-          }
-          self.applyZoom(about: nil)
-          if registered, !self.codeShown, let pane = self.parsePane {
-            pane.scrollLeft = self.overlayScrollStart.x
-            pane.scrollTop = self.overlayScrollStart.y
-            self.matchedScroll = (pane.scrollLeft, pane.scrollTop)
+          // Sync the Frame canvas to its final split-pane dimensions before
+          // reading its live region so Parse never aligns against a stale size.
+          self.shownFrame?.syncViewport()
+          if self.syncs {
+            if let layer = self.shownLayer(), self.hasParseContent(layer) {
+              self.setRenderingZoom(nil, atFit: true)
+            }
+            self.applyZoom(about: nil)
+            if let region = self.shownFrame?.region {
+              self.applyMatchText(frameRegion: region)
+            } else {
+              self.matchFrame()
+            }
+            // Re-verify one frame later in case a browser settles a final
+            // subpixel transition or scrollbar clamp after the last rAF.
+            let exitGesture = self.parseGestureGeneration
+            _ = window.requestAnimationFrame { [self] in
+              guard self.overlayMotion == ticket, !self.overlayOn, !self.overlayLeaving,
+                self.syncs, self.isInDocument,
+                self.parseGestureGeneration == exitGesture,
+                self.panStart == nil, !self.pendingFrameMatch
+              else { return }
+              self.shownFrame?.syncViewport()
+              if let region = self.shownFrame?.region {
+                self.applyMatchText(frameRegion: region)
+              }
+            }
+          } else if registered, !self.codeShown {
+            if let before = self.leavingBefore {
+              self.setRenderingZoom(before.zoom, atFit: before.atFit)
+            } else {
+              self.setRenderingZoom(nil, atFit: true)
+            }
+            self.applyZoom(about: nil)
+            if let pane = self.parsePane {
+              pane.scrollLeft = self.overlayScrollStart.x
+              pane.scrollTop = self.overlayScrollStart.y
+              self.matchedScroll = (pane.scrollLeft, pane.scrollTop)
+            }
           } else if self.compareActive && !self.codeShown {
+            self.applyZoom(about: nil)
             if let pane = self.parsePane {
               pane.scrollLeft = self.overlayScrollStart.x
               pane.scrollTop = self.overlayScrollStart.y
@@ -4283,14 +4316,15 @@
               comparePane.scrollTop = self.compareOverlayScrollStart.y
               self.matchedCompareScroll = (comparePane.scrollLeft, comparePane.scrollTop)
             }
-          } else if self.syncs {
-            self.matchFrame()
+          } else {
+            self.applyZoom(about: nil)
           }
           self.reflectSyncApplies()
           self.drawStructure()
           self.leavingBefore = nil
           self.editionBefore = nil
           self.overlayPage = ""
+          self.overlayMoved = false
         } else {
           // Back on the scan: an edition that faded out as a pane took its
           // place has faded back in (`overlayAside`).
@@ -4847,17 +4881,69 @@
       } else if overlayOn {
         view = (between(from.zoom, onFrame.zoom), between(from.x, onFrame.x), between(from.y, onFrame.y))
       } else {
-        // Out: from where it lay on the image back to where the reader had
-        // it in its pane (`editionBefore`), the pane sliding back on the
-        // same clock. When `editionBefore` is absent (e.g., after turning pages
-        // while Overlay was on), slide toward the centered fit in the pane
-        // rather than freezing at the 100%-wide overlay coordinates (`from`).
+        // Out: from where it lay on the image back to its split-pane target.
+        // When Sync is on and the reader zoomed or panned inside the overlay,
+        // glide straight to the Frame's live spot instead of pulling back to
+        // a stale pre-overlay scroll and snapping at landing.
         let fittedBack = (
           zoom: fit,
           x: max(0.0, (room.width - natural.width * fit) / 2),
           y: max(0.0, (room.height - natural.height * fit) / 2)
         )
-        let back = editionBefore.map { (zoom: $0.zoom, x: paneBox.x + $0.x - origin.x, y: paneBox.y + $0.y - origin.y) } ?? fittedBack
+        let syncedBack: (zoom: Double, x: Double, y: Double)? = {
+          guard syncOn && tracesFrame && overlayMoved, let region = shownFrame?.region else { return nil }
+          if !hasParseContent(layer) || region.scale <= Self.wholeScale { return fittedBack }
+          let tx: Double
+          let ty: Double
+          let targetZoom: Double
+          let layerW = layer.offsetWidth > 0 ? layer.offsetWidth : natural.width
+          let layerH = layer.offsetHeight > 0 ? layer.offsetHeight : natural.height
+          if let sizing = shownFrame?.sizing, let zone = overlayZone(),
+            let scan = scanBlock(zone: zone, sizing: (sizing.width, sizing.height)),
+            let block = textBlock(in: layer, drawnAt: 1),
+            block.count == 4, block[2] > block[0], block[3] > block[1],
+            sizing.fit > 0, sizing.viewportWidth > 0, region.scale > 0,
+            pane.clientWidth > 0, layerW > 0, layerH > 0, fit > 0
+          {
+            let u = (region.centerX * sizing.width - scan[0]) / (scan[2] - scan[0])
+            let v = (region.centerY * sizing.height - scan[1]) / (scan[3] - scan[1])
+            tx = (block[0] + u * (block[2] - block[0])) / layerW
+            ty = (block[1] + v * (block[3] - block[1])) / layerH
+            let share = sizing.viewportWidth / (region.scale * sizing.fit) / (scan[2] - scan[0])
+            let mappedZoom = Double(pane.clientWidth) / (share * (block[2] - block[0]))
+            if mappedZoom / fit <= Self.wholeScale { return fittedBack }
+            let limit = region.maxScale > 0 ? max(fit, mappedZoom * (region.maxScale / region.scale)) : maxZoom(fit: fit)
+            targetZoom = max(fit, min(limit, mappedZoom))
+          } else {
+            tx = region.centerX
+            ty = region.centerY
+            let mappedZoom = fit * region.scale
+            let limit = region.maxScale > 0 ? max(fit, fit * region.maxScale) : maxZoom(fit: fit)
+            targetZoom = max(fit, min(limit, mappedZoom))
+          }
+          let span = max(natural.width, natural.height)
+          if (targetZoom - fit) * span < 1 { return fittedBack }
+          let targetW = natural.width * targetZoom
+          let targetH = natural.height * targetZoom
+          let x: Double
+          if targetW <= room.width {
+            x = (room.width - targetW) / 2
+          } else {
+            let centerX = pane.clientWidth > 0 ? pane.clientWidth / 2 - room.x : room.width / 2
+            x = min(0.0, max(room.width - targetW, centerX - tx * targetW))
+          }
+          let y: Double
+          if targetH <= room.height {
+            y = (room.height - targetH) / 2
+          } else {
+            let centerY = pane.clientHeight > 0 ? pane.clientHeight / 2 - room.y : room.height / 2
+            y = min(0.0, max(room.height - targetH, centerY - ty * targetH))
+          }
+          return (zoom: targetZoom, x: x, y: y)
+        }()
+        let back = syncedBack
+          ?? editionBefore.map { (zoom: $0.zoom, x: paneBox.x + $0.x - origin.x, y: paneBox.y + $0.y - origin.y) }
+          ?? fittedBack
         view = (between(from.zoom, back.zoom), between(from.x, back.x), between(from.y, back.y))
       }
       scaleBox.style.setProperty("width", doubleToString(natural.width * view.zoom) + "px")
@@ -4978,6 +5064,7 @@
       else { return }
       canvas.zoomInOverlay(by: factor, clientX: paneBox.x + anchor.x, clientY: paneBox.y + anchor.y)
       overlayZoomed = !(canvas.isAtFit)
+      overlayMoved = true
       applyZoom(about: nil)
       if frameDiffOverlayActive && syncOn && compareOverlayCanMove, let region = canvas.region {
         shownCompareFrame?.show(region: region, keepSessionZoom: false)
@@ -4994,6 +5081,7 @@
       guard !overlayFlipActive, overlayCanMove, let canvas = shownFrame else { return }
       canvas.fitInOverlay()
       overlayZoomed = false
+      overlayMoved = true
       applyZoom(about: nil)
       if frameDiffOverlayActive && syncOn && compareOverlayCanMove, let region = canvas.region {
         shownCompareFrame?.show(region: region, keepSessionZoom: false)
@@ -5007,6 +5095,7 @@
     private func panOverlay(by dx: Double, _ dy: Double) {
       guard !overlayFlipActive, overlayCanMove, let canvas = shownFrame else { return }
       canvas.panInOverlay(by: dx, dy)
+      overlayMoved = true
       applyZoom(about: nil)
       if frameDiffOverlayActive && syncOn && compareOverlayCanMove, let region = canvas.region {
         shownCompareFrame?.show(region: region, keepSessionZoom: false)
@@ -5023,6 +5112,7 @@
       if frameDiffOverlayActive && syncOn && overlayCanMove, let region = canvas.region {
         shownFrame?.show(region: region)
         overlayZoomed = !(shownFrame?.isAtFit ?? true)
+        overlayMoved = true
         applyZoom(about: nil)
       }
     }
@@ -5039,6 +5129,7 @@
       if frameDiffOverlayActive && syncOn && overlayCanMove, let region = canvas.region {
         shownFrame?.show(region: region)
         overlayZoomed = !(shownFrame?.isAtFit ?? true)
+        overlayMoved = true
         applyZoom(about: nil)
       }
     }
@@ -5049,6 +5140,7 @@
       applyCompareOverlay()
       if frameDiffOverlayActive && syncOn && overlayCanMove, let region = canvas.region {
         shownFrame?.show(region: region)
+        overlayMoved = true
         applyZoom(about: nil)
       }
     }
@@ -5272,7 +5364,7 @@
         self.invalidateStructure()
         if self.storedZoom().atFit {
           self.scheduleZoom()
-        } else if self.syncs, let region = self.shownFrame?.region {
+        } else if self.syncs, self.panStart == nil, !self.pendingFrameMatch, let region = self.shownFrame?.region {
           self.matchText(to: region)
         }
       }
@@ -5531,6 +5623,7 @@
       event.preventDefault()
       pane.focus(DOM.FocusOptions(preventScroll: true))
       textMatchAnimation += 1
+      parseGestureGeneration += 1
       matchFrame()
       panMoved = false
       panStart = (event.clientX, event.clientY, pane.scrollLeft, pane.scrollTop)
@@ -5623,28 +5716,39 @@
       // Reflowed or as code, the arrows scroll the text pane as the
       // browser's own.
       if (reflowOn || rawVisible) && stringStartsWith(key, "Arrow") { return }
-      textMatchAnimation += 1
       if stringEquals(key, "+") || stringEquals(key, "=") {
+        textMatchAnimation += 1
         zoom(to: currentZoom() * ViewerZoom.wheelFactor(-ViewerZoom.wheelTravel), about: middle)
       } else if stringEquals(key, "-") {
+        textMatchAnimation += 1
         zoom(to: currentZoom() * ViewerZoom.wheelFactor(ViewerZoom.wheelTravel), about: middle)
       } else if stringEquals(key, "0") {
         // Its actual size (100%), as the image's 0 sets its own.
+        textMatchAnimation += 1
+        parseGestureGeneration += 1
         typedZoom = nil
         setZoom(nil, atFit: false)
         sessionStorage.removeItem(Self.zoomKey + zoomKind)
         applyZoom(about: nil)
         matchFrame()
       } else if stringEquals(key, "ArrowLeft") {
+        textMatchAnimation += 1
+        parseGestureGeneration += 1
         pane.scrollLeft -= ViewerZoom.wheelTravel
         if parseDiffOverlayActive { syncCompareParseOverlay(scrollOnly: true) }
       } else if stringEquals(key, "ArrowRight") {
+        textMatchAnimation += 1
+        parseGestureGeneration += 1
         pane.scrollLeft += ViewerZoom.wheelTravel
         if parseDiffOverlayActive { syncCompareParseOverlay(scrollOnly: true) }
       } else if stringEquals(key, "ArrowUp") {
+        textMatchAnimation += 1
+        parseGestureGeneration += 1
         pane.scrollTop -= ViewerZoom.wheelTravel
         if parseDiffOverlayActive { syncCompareParseOverlay(scrollOnly: true) }
       } else if stringEquals(key, "ArrowDown") {
+        textMatchAnimation += 1
+        parseGestureGeneration += 1
         pane.scrollTop += ViewerZoom.wheelTravel
         if parseDiffOverlayActive { syncCompareParseOverlay(scrollOnly: true) }
       } else {
@@ -5655,6 +5759,7 @@
     }
 
     private func zoom(to value: Double, about anchor: (x: Double, y: Double)) {
+      parseGestureGeneration += 1
       // Text typed in zooms alone (`typedZoom`): the image never follows it.
       if typedLayerShown {
         typedZoom = value
@@ -5663,7 +5768,7 @@
       }
       textMatchAnimation += 1
       // A new wording gesture supersedes an image move awaiting its frame.
-      pendingTextRegion = nil
+      pendingFrameRegion = nil
       setZoom(value, atFit: false)
       applyZoom(about: anchor)
       // Even at a zoom limit, cancelling a reattach must bring the image
@@ -5813,46 +5918,55 @@
         scale: zoom / lastFit, maxScale: maxZoom(fit: lastFit) / lastFit)
     }
 
-    /// The image's latest region, for the text to take at the next frame:
-    /// a burst of wheel events (several a frame) moves the text once a
-    /// frame, the latest region winning, so it never stutters.
-    private var pendingTextRegion: ViewerZoom.Region?
+    /// The image's latest raw Frame region, for the text to take at the next
+    /// frame: a burst of wheel events moves the text once a frame, and keeping
+    /// it in Frame space until applied ensures `textTerms` always uses the
+    /// pane's current `lastFit` (never double-scaling on resize).
+    private var pendingFrameRegion: ViewerZoom.Region?
     private var matchQueued = false
     private var pendingFrameMatch = false
+    /// Incremented on any user-initiated Parse gesture (scroll, pan, wheel/key
+    /// zoom, Parse-to-Frame match) so deferred Frame-to-Parse callbacks (e.g.
+    /// the 1-frame overlay-exit verification rAF) never overwrite it.
+    private var parseGestureGeneration = 0
 
     private var textMatchAnimation = 0
 
     /// Reattaching is a reader action, so visibly move into the image's view.
     /// A newer gesture or mode change cancels the interpolation.
-    private func animateTextMatch(to target: ViewerZoom.Region) {
+    private func animateTextMatch(to rawTarget: ViewerZoom.Region) {
       textMatchAnimation += 1
-      pendingTextRegion = nil
+      pendingFrameRegion = nil
       pendingFrameMatch = false
       guard syncs, let start = textRegion(), !window.matchMedia("(prefers-reduced-motion: reduce)") else {
-        matchText(to: target)
+        matchText(to: rawTarget)
         return
       }
-      let target = textTerms(target)
+      let target = textTerms(rawTarget)
       let ticket = textMatchAnimation
       let began = window.performance.now()
       @Sendable func step() {
         guard ticket == self.textMatchAnimation, self.syncs, self.isInDocument else { return }
         let progress = min(1, max(0, (window.performance.now() - began) / 400))
+        if progress >= 1 {
+          self.applyMatchText(frameRegion: rawTarget)
+          return
+        }
         let eased = progress * progress * (3 - 2 * progress)
         func between(_ a: Double, _ b: Double) -> Double { a + (b - a) * eased }
-        self.applyMatchText(.init(
+        self.applyMatchTextRegion(.init(
           centerX: between(start.centerX, target.centerX),
           centerY: between(start.centerY, target.centerY),
           scale: between(start.scale, target.scale), maxScale: target.maxScale))
-        if progress < 1 { _ = window.requestAnimationFrame { step() } }
+        _ = window.requestAnimationFrame { step() }
       }
       _ = window.requestAnimationFrame { step() }
     }
 
     /// The text at the image's region, at the next frame.
-    private func matchText(to region: ViewerZoom.Region) {
+    private func matchText(to frameRegion: ViewerZoom.Region) {
       textMatchAnimation += 1
-      pendingTextRegion = textTerms(region)
+      pendingFrameRegion = frameRegion
       pendingFrameMatch = false
       scheduleMatch()
     }
@@ -5864,28 +5978,34 @@
       matchQueued = true
       _ = window.requestAnimationFrame { [self] in
         self.matchQueued = false
-        let region = self.pendingTextRegion
+        let frameRegion = self.pendingFrameRegion
         let frame = self.pendingFrameMatch
-        self.pendingTextRegion = nil
+        self.pendingFrameRegion = nil
         self.pendingFrameMatch = false
-        if let region {
-          self.applyMatchText(region)
+        if let frameRegion {
+          self.applyMatchText(frameRegion: frameRegion)
         } else if frame, self.syncs, let canvas = self.shownFrame, let region = self.textRegion() {
           canvas.show(region: self.frameTerms(region))
         }
       }
     }
 
-    /// The text's zoom, then its scroll, in one frame: the scroll from the
-    /// region's own point, never from the scroll before, so no rounding
-    /// adds up.
-    private func applyMatchText(_ region: ViewerZoom.Region) {
+    /// The text's zoom, then its scroll, in one frame: converts the raw Frame
+    /// region through `textTerms` against a fresh `lastFit` (recomputing from
+    /// the original `frameRegion` if `applyZoom` updated `lastFit`), so a
+    /// resize never double-scales, and sets scroll from the region's own point
+    /// so no rounding adds up.
+    private func applyMatchText(frameRegion: ViewerZoom.Region) {
       guard syncs else { return }
       guard let pane = parsePane, let layer = shownLayer() else {
-        if region.scale <= Self.wholeScale { setZoom(nil, atFit: true) }
+        if frameRegion.scale <= Self.wholeScale { setZoom(nil, atFit: true) }
         return
       }
-      if isBlank(layer) {
+      let fitBefore = lastFit
+      let hasContent = hasParseContent(layer)
+      let needsScaleBox = !stringEquals(layer.parentElement?.getAttribute(data("page-scale")) ?? "", "true")
+      var region = textTerms(frameRegion)
+      if !hasContent {
         // Shown at its fit, the reader's zoom kept (`applyPageScale`).
       } else if region.scale <= Self.wholeScale {
         // At its fit, the page's own fit, measured as it is laid out.
@@ -5895,6 +6015,50 @@
         setZoom(zoom, atFit: zoom <= lastFit)
       }
       applyZoom(about: nil, matching: true)
+      if hasContent, abs(lastFit - fitBefore) > 1e-4 || needsScaleBox {
+        region = textTerms(frameRegion)
+        if frameRegion.scale > Self.wholeScale {
+          if region.scale <= Self.wholeScale {
+            setZoom(nil, atFit: true)
+          } else {
+            let zoom = max(lastFit, min(maxZoom(fit: lastFit), lastFit * region.scale))
+            setZoom(zoom, atFit: zoom <= lastFit)
+          }
+          applyZoom(about: nil, matching: true)
+        }
+      }
+      scrollParse(to: region, in: pane, layer: layer)
+    }
+
+    /// Applies an already-converted text-space `region` (used by
+    /// `animateTextMatch` while interpolating in text-region space).
+    private func applyMatchTextRegion(_ textRegion: ViewerZoom.Region) {
+      guard syncs else { return }
+      guard let pane = parsePane, let layer = shownLayer() else {
+        if textRegion.scale <= Self.wholeScale { setZoom(nil, atFit: true) }
+        return
+      }
+      let fitBefore = lastFit
+      let hasContent = hasParseContent(layer)
+      if !hasContent {
+        // Shown at its fit, the reader's zoom kept (`applyPageScale`).
+      } else if textRegion.scale <= Self.wholeScale {
+        // At its fit, the page's own fit, measured as it is laid out.
+        setZoom(nil, atFit: true)
+      } else {
+        let zoom = max(lastFit, min(maxZoom(fit: lastFit), lastFit * textRegion.scale))
+        setZoom(zoom, atFit: zoom <= lastFit)
+      }
+      applyZoom(about: nil, matching: true)
+      if hasContent, textRegion.scale > Self.wholeScale, abs(lastFit - fitBefore) > 1e-4 {
+        let zoom = max(lastFit, min(maxZoom(fit: lastFit), lastFit * textRegion.scale))
+        setZoom(zoom, atFit: zoom <= lastFit)
+        applyZoom(about: nil, matching: true)
+      }
+      scrollParse(to: textRegion, in: pane, layer: layer)
+    }
+
+    private func scrollParse(to region: ViewerZoom.Region, in pane: DOM.Element, layer: DOM.Element) {
       guard let box = layer.getBoundingClientRect(), let paneBox = pane.getBoundingClientRect() else { return }
       // The layer's place in what the pane scrolls, and the point to center.
       let left = box.x - paneBox.x + pane.scrollLeft
@@ -5907,7 +6071,8 @@
     /// The image at the text's region, when the reader moved the text: at
     /// the next frame, once however many moves it saw.
     private func matchFrame() {
-      pendingTextRegion = nil
+      parseGestureGeneration += 1
+      pendingFrameRegion = nil
       pendingFrameMatch = true
       if compareSyncs { scheduleCompareMatch() }
       scheduleMatch()
@@ -5922,6 +6087,7 @@
       }
       matchedScroll = nil
       textMatchAnimation += 1
+      parseGestureGeneration += 1
       if parseDiffOverlayActive {
         syncCompareParseOverlay(scrollOnly: true)
       } else {
@@ -6211,7 +6377,7 @@
       // the image's zoom through, and the zoom the reader chose by hand
       // is kept, never stored over, for the next page that has one, which
       // takes it from the image (as a ratio to the image's fit).
-      let blank = anchor == nil && isBlank(layer)
+      let blank = anchor == nil && !hasParseContent(layer)
       if blank { resting = fit }
       // Within a pixel of its fit the page is at its fit: a zoom a hair
       // over it (one read back from its attribute, a sync's ratio, the
@@ -7054,7 +7220,14 @@
       canvas.setCropping(mayCrop(service))
       canvas.onRegion = { [self] region in self.matchText(to: region) }
       canvas.onResize = { [self] in
-        if self.overlayOn && !self.overlayFlipActive { self.scheduleZoom() }
+        if self.overlayOn && !self.overlayFlipActive {
+          self.scheduleZoom()
+        } else if !self.overlayOn && !self.overlayLeaving && self.syncs,
+          self.panStart == nil && !self.pendingFrameMatch,
+          let shown = self.shownFrame, shown === canvas, let region = canvas.region
+        {
+          self.matchText(to: region)
+        }
       }
       frameViews.append(canvas)
       return canvas
@@ -11050,7 +11223,7 @@
       guard let shown = layer.getBoundingClientRect(), shown.width > 0, shown.height > 0 else { return }
       let natural = (width: shown.width / screen.x, height: shown.height / screen.y)
       let fit = containFit(width: natural.width, height: natural.height, paneWidth: paneWidth, paneHeight: paneHeight)
-      let blank = anchor == nil && isBlank(layer)
+      let blank = anchor == nil && !hasParseContent(layer)
       var resting: Double
       if blank || (anchor == nil && (compareAtFit ?? storedZoom().atFit || zoomUnset())) {
         resting = fit
@@ -11153,7 +11326,7 @@
       guard compareSyncs, let region = parseRegionForCompare(),
         let pane = compareParsePane, let layer = shownCompareLayer()
       else { return }
-      if isBlank(layer) { return }
+      if !hasParseContent(layer) { return }
       if region.scale <= Self.wholeScale {
         compareZoom = nil
         compareAtFit = true
@@ -11175,7 +11348,7 @@
       guard compareSyncs, let region = compareRegion(),
         let pane = parsePane, let layer = shownLayer()
       else { return }
-      if isBlank(layer) { return }
+      if !hasParseContent(layer) { return }
       if region.scale <= Self.wholeScale {
         setZoom(nil, atFit: true)
       } else {
