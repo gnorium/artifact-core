@@ -754,7 +754,7 @@
         alignItems(.stretch)
         // No gap: the bar carries the 12 above it as its own inset, so
         // closed to no height it takes no room, and its opening animates
-        // its height alone (`TestamentFindHydration`).
+        // its height alone (`ArtifactFindHydration`).
         // The bar is 56 and its controls medium, 40 (user, 2026-10-10):
         // the 8 on every side of them is the row's own, so its label and
         // controls clear the box's rounded corners and its scrollport
@@ -2680,7 +2680,7 @@
       // A host that marks a quote's words itself (a Source box's sentence,
       // gnorium-web `QuoteSentenceSelection`) says so: the scan shows them.
       _ = root.addEventListener("artifact-quote-change") { [self] _ in self.showQuote() }
-      // Find-in-page matches projected onto the scan (`TestamentFindHydration`):
+      // Find-in-page matches projected onto the scan (`ArtifactFindHydration`):
       // `<group1>,<group2>|`<currentGroup> where each group is space-separated
       // `line:word` places; empty detail clears all scan find highlights.
       _ = root.addEventListener("artifact-find-highlights") { [self] (event: Event) in

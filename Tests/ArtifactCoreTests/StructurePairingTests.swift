@@ -44,7 +44,38 @@ final class StructurePairingTests: XCTestCase {
     imprint.baseline = 50
     var date = Self.row(60, 72)
     date.baseline = 70
+    XCTAssertFalse(StructurePairing.beside(imprint, date))
+    XCTAssertFalse(StructurePairing.beside(date, imprint))
     XCTAssertEqual(StructurePairing.rows([imprint, date]).count, 2)
+  }
+
+  func testBesideStrictHeightThresholdsAndMissingBaselineFallback() {
+    // Shorter-height guard is strict (<): apart == minHeight fails even when apart < maxHeight / 2.
+    var tall = Self.row(0, 54)
+    tall.baseline = 50
+    var short = Self.row(50, 62)
+    short.baseline = 62
+    XCTAssertFalse(StructurePairing.beside(tall, short))
+    short.baseline = 61.5
+    XCTAssertTrue(StructurePairing.beside(tall, short))
+
+    // Half-taller guard is strict (<): apart == maxHeight / 2 fails even when apart < minHeight.
+    var first = Self.row(0, 10)
+    first.baseline = 10
+    var second = Self.row(5, 15)
+    second.baseline = 15
+    XCTAssertFalse(StructurePairing.beside(first, second))
+    second.baseline = 14.5
+    XCTAssertTrue(StructurePairing.beside(first, second))
+
+    // Missing baseline falls back to strict vertical overlap > minHeight / 2.
+    let noBaseline = Self.row(0, 10)
+    var halfOverlap = Self.row(5, 15)
+    halfOverlap.baseline = 10
+    XCTAssertFalse(StructurePairing.beside(noBaseline, halfOverlap))
+    var moreOverlap = Self.row(4, 14)
+    moreOverlap.baseline = 10
+    XCTAssertTrue(StructurePairing.beside(noBaseline, moreOverlap))
   }
 
   func testRowsInPlaceArePairedWithinTheTolerance() {
