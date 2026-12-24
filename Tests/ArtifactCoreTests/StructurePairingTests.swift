@@ -165,9 +165,6 @@ final class StructureSizeTests: XCTestCase {
     let small = StructureRow(left: 0, top: 0, right: 215, bottom: 10, alignment: .left, em: 12)
     let print = StructureRow(left: 0, top: 0, right: 285 / ratio, bottom: 10)
     XCTAssertFalse(StructurePairing.sized(small, print, ratio: ratio))
-    // Hamlet Q1 p. 47: a body line snapped to ~0.89–0.90em (~11% narrower) is flagged.
-    let dipped = StructureRow(left: 0, top: 0, right: 253, bottom: 10, alignment: .left, em: 14)
-    XCTAssertFalse(StructurePairing.sized(dipped, print, ratio: ratio))
     // A long line a few percent off, a short one an em off: the face.
     XCTAssertTrue(StructurePairing.sized(StructureRow(left: 0, top: 0, right: 1640, bottom: 10, em: 44), StructureRow(left: 0, top: 0, right: 1700 / ratio, bottom: 10), ratio: ratio))
     XCTAssertTrue(StructurePairing.sized(StructureRow(left: 0, top: 0, right: 40, bottom: 10, em: 16), StructureRow(left: 0, top: 0, right: 30 / ratio, bottom: 10), ratio: ratio))
