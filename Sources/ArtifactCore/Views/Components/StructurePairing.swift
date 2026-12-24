@@ -188,9 +188,9 @@ enum StructurePairing {
 
   /// How far a line's width may stray from the page's ratio: Noto set at
   /// the print's measured size runs within a few percent of the print's
-  /// line widths across a page (Hamlet Q1 p. 19: 1–5%); a line a sixth
-  /// narrower or wider is set at another size.
-  static let widthShare = 0.15
+  /// line widths across a page (Hamlet Q1 p. 19: 1–5%); a line a tenth
+  /// narrower or wider is set at another size (Hamlet Q1 p. 47).
+  static let widthShare = 0.10
 
   /// The page's ratio of the edition's line widths to the print's: the
   /// median over its paired rows (`matches`); 0 with none.

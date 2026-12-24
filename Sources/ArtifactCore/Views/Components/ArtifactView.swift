@@ -4477,6 +4477,7 @@
       if !registered {
         overlayFrom = nil
         overlayWarp = nil
+        overlayPanState = nil
         for scaleBox in root.querySelectorAll(".artifact-markup [data-page-scale='true']") {
           _ = scaleBox.style.removeProperty("transform")
           _ = scaleBox.style.removeProperty("transform-origin")
@@ -4970,10 +4971,12 @@
       pane.scrollLeft = 0
       pane.scrollTop = 0
       overlayWarp = nil
+      overlayPanState = nil
       if let base = layer.getBoundingClientRect(), let unmoved = scaleBox.getBoundingClientRect() {
         let shift = (x: origin.x + view.x - base.x, y: origin.y + view.y - base.y)
-        let plain = "translate(" + doubleToString(shift.x) + "px, " + doubleToString(shift.y) + "px)"
+        let plain = stringJoin(["translate3d(", doubleToString(shift.x), "px, ", doubleToString(shift.y), "px, 0)"], separator: "")
         scaleBox.style.setProperty("transform", plain)
+        var turnedMatrix: [Double]? = nil
         // Turned as the scan is photographed (user, 2026-10-28: the image
         // stays as it is, the edition laid on it): the leveled block the
         // registration lays on the image's text block taken to that
@@ -4991,13 +4994,20 @@
             to.append(leveled.y + (quads.photographed[2 * corner + 1] - leveled.y) * warp - unmoved.y)
           }
           if let turned = Homography(from: from, to: to) {
+            let cssM = turned.cssMatrix3D
             var entries: [String] = []
-            for value in turned.cssMatrix3D { entries.append(doubleToString(value)) }
-            let matrix = "matrix3d(" + stringJoin(entries, separator: ", ") + ")"
+            for value in cssM { entries.append(doubleToString(value)) }
+            let matrix = stringJoin(["matrix3d(", stringJoin(entries, separator: ", "), ")"], separator: "")
             scaleBox.style.setProperty("transform-origin", "0 0")
             scaleBox.style.setProperty("transform", matrix)
             overlayWarp = (scaleBox, plain)
+            turnedMatrix = cssM
           }
+        }
+        if overlayOn && progress >= 1 && !overlayLeaving, let canvas = shownFrame {
+          overlayPanState = OverlayPanState(
+            scaleBox: scaleBox, panOrigin: canvas.panPosition, frameZoom: canvas.currentZoom,
+            shift: shift, matrix: turnedMatrix)
         }
       }
       lastFit = fit
@@ -5011,6 +5021,52 @@
     /// bounds.
     private var overlayWarp: (scaleBox: DOM.Element, plain: String)?
     private var compareOverlayWarp: (scaleBox: DOM.Element, plain: String)?
+
+    /// Cached rested overlay registration transform for zero-reflow GPU panning:
+    /// panning the underlying scan shifts every projected point by the exact
+    /// clamped pan delta `(adx, ady)`, updating `translate3d` or pre-multiplying
+    /// the cached `matrix3d` in 6 flops without touching layout or Homography.
+    private struct OverlayPanState {
+      let scaleBox: DOM.Element
+      let panOrigin: (x: Double, y: Double)
+      let frameZoom: Double
+      let shift: (x: Double, y: Double)
+      let matrix: [Double]?
+    }
+    private var overlayPanState: OverlayPanState?
+    private var compareOverlayPanState: OverlayPanState?
+
+    private func applyOverlayPanTransform(
+      _ state: OverlayPanState, currentPan: (x: Double, y: Double), compare: Bool
+    ) -> Bool {
+      guard state.scaleBox.isConnected else { return false }
+      let adx = currentPan.x - state.panOrigin.x
+      let ady = currentPan.y - state.panOrigin.y
+      let sx = state.shift.x + adx
+      let sy = state.shift.y + ady
+      let plain = stringJoin(["translate3d(", doubleToString(sx), "px, ", doubleToString(sy), "px, 0)"], separator: "")
+      if var m = state.matrix, m.count == 16 {
+        m[0] += adx * m[3]
+        m[4] += adx * m[7]
+        m[12] += adx * m[15]
+        m[1] += ady * m[3]
+        m[5] += ady * m[7]
+        m[13] += ady * m[15]
+        var entries: [String] = []
+        for value in m { entries.append(doubleToString(value)) }
+        state.scaleBox.style.setProperty("transform-origin", "0 0")
+        state.scaleBox.style.setProperty(
+          "transform", stringJoin(["matrix3d(", stringJoin(entries, separator: ", "), ")"], separator: ""))
+        if compare {
+          compareOverlayWarp = (state.scaleBox, plain)
+        } else {
+          overlayWarp = (state.scaleBox, plain)
+        }
+      } else {
+        state.scaleBox.style.setProperty("transform", plain)
+      }
+      return true
+    }
 
     private func frameZoneQuads(compare: Bool = false) -> (photographed: [Double], leveled: [Double])? {
       let frameSource = compare ? shownCompareFrame : shownFrame
@@ -5111,10 +5167,23 @@
       guard !overlayFlipActive, overlayCanMove, let canvas = shownFrame else { return }
       canvas.panInOverlay(by: dx, dy)
       overlayMoved = true
-      applyZoom(about: nil)
-      if frameDiffOverlayActive && syncOn && compareOverlayCanMove, let region = canvas.region {
-        shownCompareFrame?.show(region: region, keepSessionZoom: false)
-        applyCompareOverlay()
+      if let state = overlayPanState, abs(canvas.currentZoom - state.frameZoom) < 1e-9,
+        applyOverlayPanTransform(state, currentPan: canvas.panPosition, compare: false)
+      {
+      } else {
+        applyZoom(about: nil)
+      }
+      if frameDiffOverlayActive && syncOn && compareOverlayCanMove, let region = canvas.region,
+        let compareCanvas = shownCompareFrame
+      {
+        compareCanvas.show(region: region, keepSessionZoom: false)
+        if let compareState = compareOverlayPanState,
+          abs(compareCanvas.currentZoom - compareState.frameZoom) < 1e-9,
+          applyOverlayPanTransform(compareState, currentPan: compareCanvas.panPosition, compare: true)
+        {
+        } else {
+          applyCompareOverlay()
+        }
       }
     }
 
@@ -5152,11 +5221,24 @@
     private func panCompareOverlay(by dx: Double, _ dy: Double) {
       guard !overlayFlipActive, compareOverlayCanMove, let canvas = shownCompareFrame else { return }
       canvas.panInOverlay(by: dx, dy)
-      applyCompareOverlay()
-      if frameDiffOverlayActive && syncOn && overlayCanMove, let region = canvas.region {
-        shownFrame?.show(region: region)
+      if let state = compareOverlayPanState, abs(canvas.currentZoom - state.frameZoom) < 1e-9,
+        applyOverlayPanTransform(state, currentPan: canvas.panPosition, compare: true)
+      {
+      } else {
+        applyCompareOverlay()
+      }
+      if frameDiffOverlayActive && syncOn && overlayCanMove, let region = canvas.region,
+        let primaryCanvas = shownFrame
+      {
+        primaryCanvas.show(region: region)
         overlayMoved = true
-        applyZoom(about: nil)
+        if let primaryState = overlayPanState,
+          abs(primaryCanvas.currentZoom - primaryState.frameZoom) < 1e-9,
+          applyOverlayPanTransform(primaryState, currentPan: primaryCanvas.panPosition, compare: false)
+        {
+        } else {
+          applyZoom(about: nil)
+        }
       }
     }
 
@@ -5180,6 +5262,7 @@
     }
 
     private func applyCompareOverlayLayout() {
+      compareOverlayPanState = nil
       guard frameDiffOverlayActive else {
         compareOverlayWarp = nil
         drawCompareStructure()
@@ -5229,21 +5312,31 @@
       let ratio = frameIndex < frameWidths.count && frameIndex < frameHeights.count
         && frameWidths[frameIndex] > 0 && frameHeights[frameIndex] > 0
         ? Double(frameWidths[frameIndex]) / Double(frameHeights[frameIndex]) : 0.75
-      layer.style.setProperty("zoom", "1")
-      layer.style.setProperty("position", "absolute")
-      layer.style.setProperty("inset", "0 auto auto 0")
-      layer.style.setProperty("margin-inline-start", "0")
-      if stringEquals(layer.getAttribute(data("type-area")) ?? "", "true") {
-        _ = layer.style.removeProperty("min-width")
-        _ = layer.style.removeProperty("min-height")
+      let natural: (width: Double, height: Double)
+      if compareFittedLeaf.layerID == layer.id && compareFittedLeaf.width > 0 && compareFittedLeaf.height > 0
+        && abs(layer.offsetWidth - compareFittedLeaf.width) <= 1 && abs(layer.offsetHeight - compareFittedLeaf.height) <= 1
+        && stringEquals(layer.style.getPropertyValue("position"), "absolute")
+        && stringEquals(layer.style.getPropertyValue("zoom"), "1")
+      {
+        natural = (compareFittedLeaf.width, compareFittedLeaf.height)
       } else {
-        layer.style.setProperty("min-width", "640px")
-        layer.style.setProperty("min-height", stringJoin([doubleToString(640 / ratio), "px"], separator: ""))
+        layer.style.setProperty("zoom", "1")
+        layer.style.setProperty("position", "absolute")
+        layer.style.setProperty("inset", "0 auto auto 0")
+        layer.style.setProperty("margin-inline-start", "0")
+        if stringEquals(layer.getAttribute(data("type-area")) ?? "", "true") {
+          _ = layer.style.removeProperty("min-width")
+          _ = layer.style.removeProperty("min-height")
+        } else {
+          layer.style.setProperty("min-width", "640px")
+          layer.style.setProperty("min-height", stringJoin([doubleToString(640 / ratio), "px"], separator: ""))
+        }
+        layer.style.setProperty("transform-origin", "top left")
+        layer.style.setProperty("transform", "none")
+        guard let shown = layer.getBoundingClientRect(), shown.width > 0, shown.height > 0 else { return }
+        natural = (width: shown.width / screen.x, height: shown.height / screen.y)
+        compareFittedLeaf = (layer.id, natural.width, natural.height)
       }
-      layer.style.setProperty("transform-origin", "top left")
-      layer.style.setProperty("transform", "none")
-      guard let shown = layer.getBoundingClientRect(), shown.width > 0, shown.height > 0 else { return }
-      let natural = (width: shown.width / screen.x, height: shown.height / screen.y)
       let fit = containFit(width: natural.width, height: natural.height, paneWidth: paneWidth, paneHeight: paneHeight)
       lastCompareFit = fit
 
@@ -5271,8 +5364,9 @@
       pane.scrollTop = 0
       if let base = layer.getBoundingClientRect(), let unmoved = scaleBox.getBoundingClientRect() {
         let shift = (x: origin.x + view.x - base.x, y: origin.y + view.y - base.y)
-        let plain = stringJoin(["translate(", doubleToString(shift.x), "px, ", doubleToString(shift.y), "px)"], separator: "")
+        let plain = stringJoin(["translate3d(", doubleToString(shift.x), "px, ", doubleToString(shift.y), "px, 0)"], separator: "")
         scaleBox.style.setProperty("transform", plain)
+        var turnedMatrix: [Double]? = nil
         if onFrame != nil, let quads = frameZoneQuads(compare: true) {
           var from: [Double] = []
           var to: [Double] = []
@@ -5284,13 +5378,20 @@
             to.append(quads.photographed[2 * corner + 1] - unmoved.y)
           }
           if let turned = Homography(from: from, to: to) {
+            let cssM = turned.cssMatrix3D
             var entries: [String] = []
-            for value in turned.cssMatrix3D { entries.append(doubleToString(value)) }
+            for value in cssM { entries.append(doubleToString(value)) }
             let matrix = stringJoin(["matrix3d(", stringJoin(entries, separator: ", "), ")"], separator: "")
             scaleBox.style.setProperty("transform-origin", "0 0")
             scaleBox.style.setProperty("transform", matrix)
             compareOverlayWarp = (scaleBox, plain)
+            turnedMatrix = cssM
           }
+        }
+        if onFrame != nil && !overlayLeaving, let canvas = shownCompareFrame {
+          compareOverlayPanState = OverlayPanState(
+            scaleBox: scaleBox, panOrigin: canvas.panPosition, frameZoom: canvas.currentZoom,
+            shift: shift, matrix: turnedMatrix)
         }
       }
       matchedCompareScroll = (0, 0)
@@ -5361,6 +5462,7 @@
     /// was fitted at, in its own CSS pixels.
     private var leafWatch: (leaf: DOM.Element, handle: Int32)?
     private var fittedLeaf = (width: 0.0, height: 0.0)
+    private var compareFittedLeaf: (layerID: Int32, width: Double, height: Double) = (-1, 0, 0)
 
     /// A leaf at its fit is fitted again when its size changes after it was
     /// fitted, with nothing added to the pane to say so: its fonts settling,
@@ -5379,6 +5481,7 @@
         else { return }
         // Its text block, measured once a page (`textBlock`), measured
         // again: the one kept was the leaf's before.
+        self.fittedLeaf = (0, 0)
         self.overlayTarget = OverlayTarget()
         self.invalidateStructure()
         if self.storedZoom().atFit {
@@ -5407,6 +5510,7 @@
       }
       paneMutationHandle = pane.observeMutations(childList: true, subtree: true) { [self] in
         guard !self.overlayFlipActive else { return }
+        self.fittedLeaf = (0, 0)
         self.scheduleZoom()
       }
       _ = pane.addEventListener("wheel", { [self] e in self.wheel(e) }, capture: false, passive: false)
@@ -5418,13 +5522,25 @@
       // browser's own.
       _ = pane.addEventListener("mousedown", { [self] e in self.beginPan(e) }, capture: false, passive: false)
       // The cursor says which a drag would do: the I-beam over the text,
-      // the hand elsewhere.
+      // the hand elsewhere. Coalesced to one frame so high-rate trackpad/mouse
+      // movement does not trigger layout/caret probing multiple times per frame.
       _ = pane.addEventListener(
         "mousemove",
         { [self] e in
-          guard self.panStart == nil, !self.reflowOn, !self.rawVisible, let pane = self.parsePane else { return }
-          let over = self.isOnText(x: e.clientX, y: e.clientY) ? "true" : "false"
-          if !stringEquals(pane.getAttribute(data("over-text")) ?? "", over) { pane.setAttribute(data("over-text"), over) }
+          guard self.panStart == nil, !self.reflowOn, !self.rawVisible else { return }
+          self.pendingHoverPoint = (e.clientX, e.clientY)
+          if self.hoverCheckQueued { return }
+          self.hoverCheckQueued = true
+          _ = window.requestAnimationFrame { [self] in
+            self.hoverCheckQueued = false
+            guard self.panStart == nil, !self.reflowOn, !self.rawVisible,
+              let pane = self.parsePane, let pt = self.pendingHoverPoint
+            else { return }
+            let over = self.isOnText(x: pt.x, y: pt.y) ? "true" : "false"
+            if !stringEquals(pane.getAttribute(data("over-text")) ?? "", over) {
+              pane.setAttribute(data("over-text"), over)
+            }
+          }
         }, capture: false, passive: true)
       // A press that moved was a pan, not a click: no gloss, no link.
       _ = pane.addEventListener(
@@ -5561,6 +5677,14 @@
     private var touchStart: (x: Double, y: Double)?
     /// A drag under way: where it began, and the scroll it began at.
     private var panStart: (x: Double, y: Double, left: Double, top: Double)?
+    private var pendingOverlayDrag: (dx: Double, dy: Double) = (0, 0)
+    private var overlayDragQueued = false
+    private var pendingScrollDrag: (x: Double, y: Double)? = nil
+    private var scrollDragQueued = false
+    private var pendingCompareOverlayDrag: (dx: Double, dy: Double) = (0, 0)
+    private var compareOverlayDragQueued = false
+    private var pendingCompareScrollDrag: (x: Double, y: Double)? = nil
+    private var compareScrollDragQueued = false
     private var panMoveListener: Int32 = -1
     private var panUpListener: Int32 = -1
     private var panBlurListener: Int32 = -1
@@ -5606,17 +5730,27 @@
         pane.focus(DOM.FocusOptions(preventScroll: true))
         panMoved = false
         panStart = (event.clientX, event.clientY, 0, 0)
+        pendingOverlayDrag = (0, 0)
         endPan()
         panMoveListener = window.addEventListener(.mousemove) { [self] e in
           guard let start = self.panStart else { return }
-          if e.clientX != start.x || e.clientY != start.y {
+          let dx = e.clientX - start.x
+          let dy = e.clientY - start.y
+          if dx != 0 || dy != 0 {
             self.panMoved = true
             self.parsePane?.setAttribute(data("dragging"), "true")
           }
-          self.panOverlay(by: e.clientX - start.x, e.clientY - start.y)
           self.panStart = (e.clientX, e.clientY, 0, 0)
+          self.pendingOverlayDrag = (self.pendingOverlayDrag.dx + dx, self.pendingOverlayDrag.dy + dy)
+          if self.overlayDragQueued { return }
+          self.overlayDragQueued = true
+          _ = window.requestAnimationFrame { [self] in
+            self.overlayDragQueued = false
+            self.flushOverlayDrag()
+          }
         }
         panUpListener = window.addEventListener(.mouseup) { [self] _ in
+          self.flushOverlayDrag()
           let wasClick = !self.panMoved
           self.panStart = nil
           self.endPan()
@@ -5646,6 +5780,7 @@
       matchFrame()
       panMoved = false
       panStart = (event.clientX, event.clientY, pane.scrollLeft, pane.scrollTop)
+      pendingScrollDrag = nil
       endPan()
       panMoveListener = window.addEventListener(.mousemove) { [self] e in
         guard let start = self.panStart, let pane = self.parsePane else { return }
@@ -5653,15 +5788,16 @@
           self.panMoved = true
           pane.setAttribute(data("dragging"), "true")
         }
-        pane.scrollLeft = start.left - (e.clientX - start.x)
-        pane.scrollTop = start.top - (e.clientY - start.y)
-        if self.parseDiffOverlayActive {
-          self.syncCompareParseOverlay(scrollOnly: true)
-        } else {
-          self.matchFrame()
+        self.pendingScrollDrag = (e.clientX, e.clientY)
+        if self.scrollDragQueued { return }
+        self.scrollDragQueued = true
+        _ = window.requestAnimationFrame { [self] in
+          self.scrollDragQueued = false
+          self.flushScrollDrag()
         }
       }
       panUpListener = window.addEventListener(.mouseup) { [self] _ in
+        self.flushScrollDrag()
         let wasClick = !self.panMoved
         self.panStart = nil
         self.endPan()
@@ -5670,6 +5806,28 @@
       panBlurListener = window.addEventListener("blur") { [self] _ in
         self.panStart = nil
         self.endPan()
+      }
+    }
+
+    private func flushOverlayDrag() {
+      let delta = pendingOverlayDrag
+      pendingOverlayDrag = (0, 0)
+      guard delta.dx != 0 || delta.dy != 0 else { return }
+      panOverlay(by: delta.dx, delta.dy)
+    }
+
+    private func flushScrollDrag() {
+      guard let pt = pendingScrollDrag, let start = panStart, let pane = parsePane else {
+        pendingScrollDrag = nil
+        return
+      }
+      pendingScrollDrag = nil
+      pane.scrollLeft = start.left - (pt.x - start.x)
+      pane.scrollTop = start.top - (pt.y - start.y)
+      if parseDiffOverlayActive {
+        syncCompareParseOverlay(scrollOnly: true)
+      } else {
+        matchFrame()
       }
     }
 
@@ -5684,6 +5842,8 @@
     }
 
     private func endPan() {
+      pendingOverlayDrag = (0, 0)
+      pendingScrollDrag = nil
       if panMoveListener >= 0 { window.removeEventListener(.mousemove, panMoveListener) }
       if panUpListener >= 0 { window.removeEventListener(.mouseup, panUpListener) }
       if panBlurListener >= 0 { window.removeEventListener("blur", panBlurListener) }
@@ -6024,6 +6184,20 @@
       let hasContent = hasParseContent(layer)
       let needsScaleBox = !stringEquals(layer.parentElement?.getAttribute(data("page-scale")) ?? "", "true")
       var region = textTerms(frameRegion)
+      // Pan-only fast path: when scaling is already in place and zoom did not
+      // change, skip `applyZoom` / `applyPageScale` (which would otherwise run
+      // full layout + style recalc on every single synced Frame pan frame).
+      if hasContent && !needsScaleBox && !overlayOn && !overlayLeaving && !reflowOn
+        && !codeLayerShown && !typedLayerShown && lastFit > 0 && layer.hasAttribute(data("zoom"))
+      {
+        let targetAtFit = region.scale <= Self.wholeScale
+        let targetZoom = targetAtFit ? lastFit : max(lastFit, min(maxZoom(fit: lastFit), lastFit * region.scale))
+        if abs(targetZoom - currentZoom()) < 1e-4 {
+          setZoom(targetAtFit ? nil : targetZoom, atFit: targetAtFit || targetZoom <= lastFit)
+          scrollParse(to: region, in: pane, layer: layer)
+          return
+        }
+      }
       if !hasContent {
         // Shown at its fit, the reader's zoom kept (`applyPageScale`).
       } else if region.scale <= Self.wholeScale {
@@ -6293,9 +6467,12 @@
     ) {
       // Measured where its own layout puts it: the overlay's translation
       // (`placeOverlay`) is set again below.
+      overlayPanState = nil
       if let parent = layer.parentElement, stringEquals(parent.getAttribute(data("page-scale")) ?? "", "true") {
-        _ = parent.style.removeProperty("transform")
-        _ = parent.style.removeProperty("transform-origin")
+        if !stringIsEmpty(parent.style.getPropertyValue("transform")) {
+          _ = parent.style.removeProperty("transform")
+          _ = parent.style.removeProperty("transform-origin")
+        }
       }
       overlayWarp = nil
       reflowedPass = nil
@@ -6355,25 +6532,34 @@
       let ratio = frameIndex < frameWidths.count && frameIndex < frameHeights.count
         && frameWidths[frameIndex] > 0 && frameHeights[frameIndex] > 0
         ? Double(frameWidths[frameIndex]) / Double(frameHeights[frameIndex]) : 0.75
-      layer.style.setProperty("zoom", "1")
-      layer.style.setProperty("position", "absolute")
-      layer.style.setProperty("inset", "0 auto auto 0")
-      layer.style.setProperty("margin-inline-start", "0")
-      // A page set in its work's type area is its own size (TEIView: its type area,
-      // its marginalia, its margins), and the zoom fits that page (user,
-      // 2026-10-14); one with no type area takes its canvas's proportions.
-      if stringEquals(layer.getAttribute(data("type-area")) ?? "", "true") {
-        _ = layer.style.removeProperty("min-width")
-        _ = layer.style.removeProperty("min-height")
+      let natural: (width: Double, height: Double)
+      if existing && leafWatch?.leaf.id == layer.id && fittedLeaf.width > 0 && fittedLeaf.height > 0
+        && abs(layer.offsetWidth - fittedLeaf.width) <= 1 && abs(layer.offsetHeight - fittedLeaf.height) <= 1
+        && stringEquals(layer.style.getPropertyValue("position"), "absolute")
+        && stringEquals(layer.style.getPropertyValue("zoom"), "1")
+      {
+        natural = fittedLeaf
       } else {
-        layer.style.setProperty("min-width", "640px")
-        layer.style.setProperty("min-height", doubleToString(640 / ratio) + "px")
+        layer.style.setProperty("zoom", "1")
+        layer.style.setProperty("position", "absolute")
+        layer.style.setProperty("inset", "0 auto auto 0")
+        layer.style.setProperty("margin-inline-start", "0")
+        // A page set in its work's type area is its own size (TEIView: its type area,
+        // its marginalia, its margins), and the zoom fits that page (user,
+        // 2026-10-14); one with no type area takes its canvas's proportions.
+        if stringEquals(layer.getAttribute(data("type-area")) ?? "", "true") {
+          _ = layer.style.removeProperty("min-width")
+          _ = layer.style.removeProperty("min-height")
+        } else {
+          layer.style.setProperty("min-width", "640px")
+          layer.style.setProperty("min-height", stringJoin([doubleToString(640 / ratio), "px"], separator: ""))
+        }
+        layer.style.setProperty("transform-origin", "top left")
+        layer.style.setProperty("transform", "none")
+        guard let shown = layer.getBoundingClientRect(), shown.width > 0, shown.height > 0 else { return }
+        natural = (width: shown.width / screen.x, height: shown.height / screen.y)
+        watchLeaf(layer, natural: natural)
       }
-      layer.style.setProperty("transform-origin", "top left")
-      layer.style.setProperty("transform", "none")
-      guard let shown = layer.getBoundingClientRect(), shown.width > 0, shown.height > 0 else { return }
-      let natural = (width: shown.width / screen.x, height: shown.height / screen.y)
-      watchLeaf(layer, natural: natural)
       // Its fit: the whole leaf in the pane, no room past it (user,
       // 2026-10-31: the pane shows the leaf alone—the rest of the
       // photograph is not in the TEI—so fully zoomed out is the leaf
@@ -6491,6 +6677,10 @@
     /// toggled slowly, its border a 590 KB path cloned, parsed and drawn
     /// again each time), and its mutation set off one more zoom pass.
     private func restoreFlow(of layer: DOM.Element) {
+      if leafWatch?.leaf.id == layer.id { fittedLeaf = (0, 0) }
+      if compareFittedLeaf.layerID == layer.id { compareFittedLeaf = (-1, 0, 0) }
+      overlayPanState = nil
+      compareOverlayPanState = nil
       guard let scaleBox = layer.parentElement,
         stringEquals(scaleBox.getAttribute(data("page-scale")) ?? "", "true") else { return }
       scaleBox.style.display(.contents)
@@ -6995,6 +7185,8 @@
     private func loadFrame(_ idx: Int) {
       guard idx >= 0, idx < serviceIDs.count else { return }
       // Another page's code names other regions.
+      overlayPanState = nil
+      compareOverlayPanState = nil
       caretRegion = nil
       hoverRegion = nil
       shownFrame?.clearRegion()
@@ -7330,6 +7522,7 @@
     }
 
     private func hideCompareFrame() {
+      compareOverlayPanState = nil
       for element in compareFrameSlot?.querySelectorAll("[data-service-id]") ?? [] {
         element.setAttribute(data("active"), "false")
       }
@@ -7342,10 +7535,21 @@
       }
     }
 
+    private var hoverCheckQueued = false
+    private var pendingHoverPoint: (x: Double, y: Double)? = nil
+    private var compareHoverCheckQueued = false
+    private var pendingCompareHoverPoint: (x: Double, y: Double)? = nil
     private var compareOverlayShift = (x: 0.0, y: 0.0)
+    private var compareOverlayShiftOrigin: (x: Double, y: Double)? = nil
+    private var compareOverlayScrollOrigin: (x: Double, y: Double)? = nil
+    private var compareOverlayShiftTarget: DOM.Element? = nil
 
     private func clearCompareOverlayTransform() {
+      compareOverlayPanState = nil
       compareOverlayShift = (0, 0)
+      compareOverlayShiftOrigin = nil
+      compareOverlayScrollOrigin = nil
+      compareOverlayShiftTarget = nil
       for scaleBox in root.querySelectorAll(".artifact-compare-parse [data-page-scale='true']") {
         _ = scaleBox.style.removeProperty("transform")
         _ = scaleBox.style.removeProperty("transform-origin")
@@ -7405,7 +7609,25 @@
     /// tracking pan/scroll with a zero-reflow `translate` fast path.
     private func syncCompareParseOverlay(scrollOnly: Bool) {
       let active = parseDiffOverlayActive || parseDiffOverlayLeaving
-      guard active, let pane = parsePane, let comparePane = compareParsePane,
+      guard active, let pane = parsePane else { return }
+      // Scroll-only fast path: zero layout reads (`getBoundingClientRect` /
+      // `getComputedStyle`), pure delta arithmetic from the cached alignment
+      // origin with GPU-composited `translate3d` so scrolling stays locked
+      // even under Safari compositor scrolling and thermal throttling.
+      if scrollOnly && overlayOn && overlayProgress >= 1 && !overlayLeaving,
+        let shiftOrigin = compareOverlayShiftOrigin,
+        let scrollOrigin = compareOverlayScrollOrigin,
+        let target = compareOverlayShiftTarget, target.isConnected
+      {
+        let dx = shiftOrigin.x - (pane.scrollLeft - scrollOrigin.x)
+        let dy = shiftOrigin.y - (pane.scrollTop - scrollOrigin.y)
+        compareOverlayShift = (dx, dy)
+        target.style.setProperty(
+          "transform",
+          stringJoin(["translate3d(", doubleToString(dx), "px, ", doubleToString(dy), "px, 0)"], separator: ""))
+        return
+      }
+      guard let comparePane = compareParsePane,
         let layer = shownLayer(), let compareLayer = shownCompareLayer()
       else { return }
       guard let propBox = layer.getBoundingClientRect(), propBox.width > 0, propBox.height > 0,
@@ -7453,7 +7675,18 @@
         let dx = (targetX - base.x) / screen.x
         let dy = (targetY - base.y) / screen.y
         compareOverlayShift = (dx, dy)
-        compareLayer.style.setProperty("transform", stringJoin(["translate(", doubleToString(dx), "px, ", doubleToString(dy), "px)"], separator: ""))
+        if overlayOn && progress >= 1 && !overlayLeaving {
+          compareOverlayShiftOrigin = (dx, dy)
+          compareOverlayScrollOrigin = (pane.scrollLeft, pane.scrollTop)
+          compareOverlayShiftTarget = compareLayer
+        } else {
+          compareOverlayShiftOrigin = nil
+          compareOverlayScrollOrigin = nil
+          compareOverlayShiftTarget = nil
+        }
+        compareLayer.style.setProperty(
+          "transform",
+          stringJoin(["translate3d(", doubleToString(dx), "px, ", doubleToString(dy), "px, 0)"], separator: ""))
         matchedCompareScroll = (0, 0)
         return
       }
@@ -7576,7 +7809,18 @@
         let dx = (viewX - base.x) / screen.x
         let dy = (viewY - base.y) / screen.y
         compareOverlayShift = (dx, dy)
-        scaleBox.style.setProperty("transform", stringJoin(["translate(", doubleToString(dx), "px, ", doubleToString(dy), "px)"], separator: ""))
+        if overlayOn && progress >= 1 && !overlayLeaving {
+          compareOverlayShiftOrigin = (dx, dy)
+          compareOverlayScrollOrigin = (pane.scrollLeft, pane.scrollTop)
+          compareOverlayShiftTarget = scaleBox
+        } else {
+          compareOverlayShiftOrigin = nil
+          compareOverlayScrollOrigin = nil
+          compareOverlayShiftTarget = nil
+        }
+        scaleBox.style.setProperty(
+          "transform",
+          stringJoin(["translate3d(", doubleToString(dx), "px, ", doubleToString(dy), "px, 0)"], separator: ""))
       }
       matchedCompareScroll = (0, 0)
     }
@@ -8644,17 +8888,24 @@
       return made
     }
 
+    private var structureDrawn = false
+    private var compareStructureDrawn = false
+
     private func drawStructure() {
       let showParseDiff = (parseDiffOverlayActive || parseDiffOverlayLeaving) && !reflowOn
       let showFrame = overlayRegistered && (overlayOn || overlayLeaving) && !reflowOn && !showParseDiff
       let shown = showFrame || showParseDiff
-      for drawn in root.querySelectorAll(".artifact-markup .artifact-structure") {
-        if !shown {
+      if !shown {
+        guard structureDrawn else { return }
+        structureDrawn = false
+        for drawn in root.querySelectorAll(".artifact-markup .artifact-structure") {
           drawn.remove()
           drawn.forgetIfDetached()
         }
+        return
       }
-      guard shown, let layer = shownLayer(), let page = layer.closest(".tei-page") else { return }
+      guard let layer = shownLayer(), let page = layer.closest(".tei-page") else { return }
+      structureDrawn = true
       if showParseDiff {
         drawParseDiffStructure(layer: layer, page: page)
         return
@@ -8664,21 +8915,27 @@
 
     private func drawCompareStructure() {
       let shown = frameDiffOverlayActive && !reflowOn && compareHasParse && shownCompareFrame != nil
-      for drawn in root.querySelectorAll(".artifact-compare-parse .artifact-structure") {
-        if !shown {
-          drawn.remove()
-          drawn.forgetIfDetached()
-        }
-      }
-      guard shown, let layer = shownCompareLayer(), hasParseContent(layer),
-        let page = layer.closest(".tei-page"), overlayZone(in: page) != nil
-      else {
+      if !shown {
+        guard compareStructureDrawn else { return }
+        compareStructureDrawn = false
         for drawn in root.querySelectorAll(".artifact-compare-parse .artifact-structure") {
           drawn.remove()
           drawn.forgetIfDetached()
         }
         return
       }
+      guard let layer = shownCompareLayer(), hasParseContent(layer),
+        let page = layer.closest(".tei-page"), overlayZone(in: page) != nil
+      else {
+        guard compareStructureDrawn else { return }
+        compareStructureDrawn = false
+        for drawn in root.querySelectorAll(".artifact-compare-parse .artifact-structure") {
+          drawn.remove()
+          drawn.forgetIfDetached()
+        }
+        return
+      }
+      compareStructureDrawn = true
       drawFrameStructure(in: layer, page: page, compare: true)
     }
 
@@ -9546,7 +9803,10 @@
         _ = comparePane.addEventListener(.mouseleave) { [self] _ in self.pointCompareParse(at: nil) }
       }
       guard let object else { return }
-      _ = object.addEventListener(.mousemove) { [self] event in self.pointFrame(x: event.clientX, y: event.clientY) }
+      _ = object.addEventListener(.mousemove) { [self] event in
+        guard !(self.shownFrame?.isDragging ?? false) else { return }
+        self.pointFrame(x: event.clientX, y: event.clientY)
+      }
       _ = object.addEventListener(.mousedown) { [self] event in
         self.scanPress = (event.clientX, event.clientY)
         self.pointFrame(x: event.clientX, y: event.clientY)
@@ -9925,6 +10185,7 @@
 
     /// Edition words marked as corresponding; the others unmarked.
     private func mark(_ words: [DOM.Element]) {
+      if words.isEmpty && correspondingWords.isEmpty { return }
       for previous in correspondingWords where !words.contains(where: { $0.id == previous.id }) {
         previous.removeAttribute(data("corresponding"))
       }
@@ -9935,6 +10196,7 @@
     }
 
     private func markCompare(_ words: [DOM.Element]) {
+      if words.isEmpty && compareCorrespondingWords.isEmpty { return }
       for previous in compareCorrespondingWords where !words.contains(where: { $0.id == previous.id }) {
         previous.removeAttribute(data("corresponding"))
       }
@@ -10905,10 +11167,19 @@
       _ = pane.addEventListener(
         "mousemove",
         { [self] e in
-          guard self.comparePanStart == nil, !self.reflowOn, !self.rawVisible, let pane = self.compareParsePane else { return }
-          let over = self.isOnText(x: e.clientX, y: e.clientY) ? "true" : "false"
-          if !stringEquals(pane.getAttribute(data("over-text")) ?? "", over) {
-            pane.setAttribute(data("over-text"), over)
+          guard self.comparePanStart == nil, !self.reflowOn, !self.rawVisible else { return }
+          self.pendingCompareHoverPoint = (e.clientX, e.clientY)
+          if self.compareHoverCheckQueued { return }
+          self.compareHoverCheckQueued = true
+          _ = window.requestAnimationFrame { [self] in
+            self.compareHoverCheckQueued = false
+            guard self.comparePanStart == nil, !self.reflowOn, !self.rawVisible,
+              let pane = self.compareParsePane, let pt = self.pendingCompareHoverPoint
+            else { return }
+            let over = self.isOnText(x: pt.x, y: pt.y) ? "true" : "false"
+            if !stringEquals(pane.getAttribute(data("over-text")) ?? "", over) {
+              pane.setAttribute(data("over-text"), over)
+            }
           }
         }, capture: false, passive: true)
       _ = pane.addEventListener(
@@ -11058,17 +11329,27 @@
         pane.focus(DOM.FocusOptions(preventScroll: true))
         comparePanMoved = false
         comparePanStart = (event.clientX, event.clientY, 0, 0)
+        pendingCompareOverlayDrag = (0, 0)
         endComparePan()
         comparePanMoveListener = window.addEventListener(.mousemove) { [self] e in
           guard let start = self.comparePanStart else { return }
-          if e.clientX != start.x || e.clientY != start.y {
+          let dx = e.clientX - start.x
+          let dy = e.clientY - start.y
+          if dx != 0 || dy != 0 {
             self.comparePanMoved = true
             self.compareParsePane?.setAttribute(data("dragging"), "true")
           }
-          self.panCompareOverlay(by: e.clientX - start.x, e.clientY - start.y)
           self.comparePanStart = (e.clientX, e.clientY, 0, 0)
+          self.pendingCompareOverlayDrag = (self.pendingCompareOverlayDrag.dx + dx, self.pendingCompareOverlayDrag.dy + dy)
+          if self.compareOverlayDragQueued { return }
+          self.compareOverlayDragQueued = true
+          _ = window.requestAnimationFrame { [self] in
+            self.compareOverlayDragQueued = false
+            self.flushCompareOverlayDrag()
+          }
         }
         comparePanUpListener = window.addEventListener(.mouseup) { [self] _ in
+          self.flushCompareOverlayDrag()
           let wasClick = !self.comparePanMoved
           self.comparePanStart = nil
           self.endComparePan()
@@ -11088,6 +11369,7 @@
       pane.focus(DOM.FocusOptions(preventScroll: true))
       comparePanMoved = false
       comparePanStart = (event.clientX, event.clientY, pane.scrollLeft, pane.scrollTop)
+      pendingCompareScrollDrag = nil
       endComparePan()
       comparePanMoveListener = window.addEventListener(.mousemove) { [self] e in
         guard let start = self.comparePanStart, let pane = self.compareParsePane else { return }
@@ -11095,11 +11377,16 @@
           self.comparePanMoved = true
           pane.setAttribute(data("dragging"), "true")
         }
-        pane.scrollLeft = start.left - (e.clientX - start.x)
-        pane.scrollTop = start.top - (e.clientY - start.y)
-        if self.compareSyncs { self.scheduleParseMatchFromCompare() }
+        self.pendingCompareScrollDrag = (e.clientX, e.clientY)
+        if self.compareScrollDragQueued { return }
+        self.compareScrollDragQueued = true
+        _ = window.requestAnimationFrame { [self] in
+          self.compareScrollDragQueued = false
+          self.flushCompareScrollDrag()
+        }
       }
       comparePanUpListener = window.addEventListener(.mouseup) { [self] _ in
+        self.flushCompareScrollDrag()
         let wasClick = !self.comparePanMoved
         self.comparePanStart = nil
         self.endComparePan()
@@ -11111,6 +11398,24 @@
       }
     }
 
+    private func flushCompareOverlayDrag() {
+      let delta = pendingCompareOverlayDrag
+      pendingCompareOverlayDrag = (0, 0)
+      guard delta.dx != 0 || delta.dy != 0 else { return }
+      panCompareOverlay(by: delta.dx, delta.dy)
+    }
+
+    private func flushCompareScrollDrag() {
+      guard let pt = pendingCompareScrollDrag, let start = comparePanStart, let pane = compareParsePane else {
+        pendingCompareScrollDrag = nil
+        return
+      }
+      pendingCompareScrollDrag = nil
+      pane.scrollLeft = start.left - (pt.x - start.x)
+      pane.scrollTop = start.top - (pt.y - start.y)
+      if compareSyncs { scheduleParseMatchFromCompare() }
+    }
+
     private func clearCompareSelection() {
       guard let pane = compareParsePane, let selection = window.getSelection(), !selection.isCollapsed else { return }
       if selection.containsNode(pane, allowPartialContainment: true) {
@@ -11119,6 +11424,8 @@
     }
 
     private func endComparePan() {
+      pendingCompareOverlayDrag = (0, 0)
+      pendingCompareScrollDrag = nil
       if comparePanMoveListener >= 0 { window.removeEventListener(.mousemove, comparePanMoveListener) }
       if comparePanUpListener >= 0 { window.removeEventListener(.mouseup, comparePanUpListener) }
       if comparePanBlurListener >= 0 { window.removeEventListener("blur", comparePanBlurListener) }
@@ -11270,9 +11577,12 @@
       _ layer: DOM.Element, in pane: DOM.Element,
       about anchor: (x: Double, y: Double)?, matching: Bool
     ) {
+      compareOverlayPanState = nil
       if let parent = layer.parentElement, stringEquals(parent.getAttribute(data("page-scale")) ?? "", "true") {
-        _ = parent.style.removeProperty("transform")
-        _ = parent.style.removeProperty("transform-origin")
+        if !stringIsEmpty(parent.style.getPropertyValue("transform")) {
+          _ = parent.style.removeProperty("transform")
+          _ = parent.style.removeProperty("transform-origin")
+        }
       }
       guard let oldBox = layer.getBoundingClientRect(), let paneBox = pane.getBoundingClientRect(),
         let parent = layer.parentElement else { return }
@@ -11309,21 +11619,31 @@
       let ratio = frameIndex < frameWidths.count && frameIndex < frameHeights.count
         && frameWidths[frameIndex] > 0 && frameHeights[frameIndex] > 0
         ? Double(frameWidths[frameIndex]) / Double(frameHeights[frameIndex]) : 0.75
-      layer.style.setProperty("zoom", "1")
-      layer.style.setProperty("position", "absolute")
-      layer.style.setProperty("inset", "0 auto auto 0")
-      layer.style.setProperty("margin-inline-start", "0")
-      if stringEquals(layer.getAttribute(data("type-area")) ?? "", "true") {
-        _ = layer.style.removeProperty("min-width")
-        _ = layer.style.removeProperty("min-height")
+      let natural: (width: Double, height: Double)
+      if existing && compareFittedLeaf.layerID == layer.id && compareFittedLeaf.width > 0 && compareFittedLeaf.height > 0
+        && abs(layer.offsetWidth - compareFittedLeaf.width) <= 1 && abs(layer.offsetHeight - compareFittedLeaf.height) <= 1
+        && stringEquals(layer.style.getPropertyValue("position"), "absolute")
+        && stringEquals(layer.style.getPropertyValue("zoom"), "1")
+      {
+        natural = (compareFittedLeaf.width, compareFittedLeaf.height)
       } else {
-        layer.style.setProperty("min-width", "640px")
-        layer.style.setProperty("min-height", stringJoin([doubleToString(640 / ratio), "px"], separator: ""))
+        layer.style.setProperty("zoom", "1")
+        layer.style.setProperty("position", "absolute")
+        layer.style.setProperty("inset", "0 auto auto 0")
+        layer.style.setProperty("margin-inline-start", "0")
+        if stringEquals(layer.getAttribute(data("type-area")) ?? "", "true") {
+          _ = layer.style.removeProperty("min-width")
+          _ = layer.style.removeProperty("min-height")
+        } else {
+          layer.style.setProperty("min-width", "640px")
+          layer.style.setProperty("min-height", stringJoin([doubleToString(640 / ratio), "px"], separator: ""))
+        }
+        layer.style.setProperty("transform-origin", "top left")
+        layer.style.setProperty("transform", "none")
+        guard let shown = layer.getBoundingClientRect(), shown.width > 0, shown.height > 0 else { return }
+        natural = (width: shown.width / screen.x, height: shown.height / screen.y)
+        compareFittedLeaf = (layer.id, natural.width, natural.height)
       }
-      layer.style.setProperty("transform-origin", "top left")
-      layer.style.setProperty("transform", "none")
-      guard let shown = layer.getBoundingClientRect(), shown.width > 0, shown.height > 0 else { return }
-      let natural = (width: shown.width / screen.x, height: shown.height / screen.y)
       let fit = containFit(width: natural.width, height: natural.height, paneWidth: paneWidth, paneHeight: paneHeight)
       let blank = anchor == nil && !hasParseContent(layer)
       var resting: Double
@@ -11429,15 +11749,21 @@
         let pane = compareParsePane, let layer = shownCompareLayer()
       else { return }
       if !hasParseContent(layer) { return }
-      if region.scale <= Self.wholeScale {
+      let targetAtFit = region.scale <= Self.wholeScale
+      let targetZoom = targetAtFit ? lastCompareFit : max(lastCompareFit, min(maxZoom(fit: lastCompareFit), lastCompareFit * region.scale))
+      let hasScaleBox = stringEquals(layer.parentElement?.getAttribute(data("page-scale")) ?? "", "true")
+      if targetAtFit {
         compareZoom = nil
         compareAtFit = true
       } else {
-        let zoom = max(lastCompareFit, min(maxZoom(fit: lastCompareFit), lastCompareFit * region.scale))
-        compareZoom = zoom
-        compareAtFit = zoom <= lastCompareFit
+        compareZoom = targetZoom
+        compareAtFit = targetZoom <= lastCompareFit
       }
-      applyCompareZoom(about: nil, matching: true)
+      if reflowOn || typedParse || !hasScaleBox || lastCompareFit <= 0 || !layer.hasAttribute(data("zoom"))
+        || abs(targetZoom - currentCompareZoom()) >= 1e-4
+      {
+        applyCompareZoom(about: nil, matching: true)
+      }
       guard let box = layer.getBoundingClientRect(), let paneBox = pane.getBoundingClientRect() else { return }
       let left = box.x - paneBox.x + pane.scrollLeft
       let top = box.y - paneBox.y + pane.scrollTop
@@ -11451,13 +11777,19 @@
         let pane = parsePane, let layer = shownLayer()
       else { return }
       if !hasParseContent(layer) { return }
-      if region.scale <= Self.wholeScale {
+      let targetAtFit = region.scale <= Self.wholeScale
+      let targetZoom = targetAtFit ? lastFit : max(lastFit, min(maxZoom(fit: lastFit), lastFit * region.scale))
+      let hasScaleBox = stringEquals(layer.parentElement?.getAttribute(data("page-scale")) ?? "", "true")
+      if targetAtFit {
         setZoom(nil, atFit: true)
       } else {
-        let zoom = max(lastFit, min(maxZoom(fit: lastFit), lastFit * region.scale))
-        setZoom(zoom, atFit: zoom <= lastFit)
+        setZoom(targetZoom, atFit: targetZoom <= lastFit)
       }
-      applyZoom(about: nil, matching: true)
+      if reflowOn || typedLayerShown || codeLayerShown || !hasScaleBox || lastFit <= 0 || !layer.hasAttribute(data("zoom"))
+        || abs(targetZoom - currentZoom()) >= 1e-4
+      {
+        applyZoom(about: nil, matching: true)
+      }
       guard let box = layer.getBoundingClientRect(), let paneBox = pane.getBoundingClientRect() else { return }
       let left = box.x - paneBox.x + pane.scrollLeft
       let top = box.y - paneBox.y + pane.scrollTop

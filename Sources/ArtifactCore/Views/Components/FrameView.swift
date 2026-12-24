@@ -445,11 +445,14 @@
     private var dragStartY: Double = 0
     private var dragPanX: Double = 0
     private var dragPanY: Double = 0
+    private var pendingDragPan: (x: Double, y: Double)? = nil
+    private var dragPanQueued = false
     /// The window's listeners while a drag is under way, and only then.
     private var mouseMoveListener: Int32 = -1
     private var mouseUpListener: Int32 = -1
     private var blurListener: Int32 = -1
     private var dragEditing = false
+    private var isClickable = false
     private var resizeHandle: Int32 = -1
     private var viewportListeners: [(type: StaticString, id: Int32)] = []
 
@@ -703,13 +706,13 @@
 
     private func updateTransform() {
       compositor?.update(panX: panX, panY: panY, zoom: zoom, viewportW: viewportW, viewportH: viewportH)
-      drawCrop()
-      drawRegion()
-      drawElement()
-      drawVertices()
-      drawWord()
-      drawQuote()
-      drawFind()
+      if cropW > 0 && cropH > 0 { drawCrop() }
+      if regionW > 0 && regionH > 0 { drawRegion() }
+      if elementW > 0 && elementH > 0 { drawElement() }
+      if editing { drawVertices() }
+      if !wordBoxes.isEmpty { drawWord() }
+      if !quoteBoxes.isEmpty || !lemmaBoxes.isEmpty || !selectedBoxes.isEmpty { drawQuote() }
+      if !findAllBoxes.isEmpty || !findCurrentBoxes.isEmpty { drawFind() }
     }
 
     // MARK: - A spot, a word
@@ -719,6 +722,12 @@
     /// pixel); nil before it has a size.
     /// Whether the image rests at its fit, following the viewport.
     var isAtFit: Bool { atFit }
+    /// Current pan offsets in viewport CSS pixels (read-only, zero DOM reads).
+    var panPosition: (x: Double, y: Double) { (panX, panY) }
+    /// Current zoom level in viewport CSS pixels per image pixel (zero DOM reads).
+    var currentZoom: Double { zoom }
+    /// Whether the reader is currently dragging this scan viewport.
+    var isDragging: Bool { mouseMoveListener >= 0 }
 
     var spot: (centerX: Double, centerY: Double, zoom: Double)? {
       guard frameW > 0, frameH > 0, zoom > 0, viewportW > 0 else { return nil }
@@ -849,6 +858,7 @@
     func showWord(_ boxes: [[Double]], scrollIntoView: Bool = true) {
       let boxes = boxes.filter { $0.count == 4 }
       guard !boxes.isEmpty, frameW > 0, frameH > 0 else {
+        guard !wordBoxes.isEmpty else { return }
         wordBoxes = []
         drawWord()
         return
@@ -1016,6 +1026,8 @@
     }
 
     func setClickable(_ clickable: Bool) {
+      guard clickable != isClickable else { return }
+      isClickable = clickable
       if clickable {
         viewport?.setAttribute(data("clickable"), "true")
       } else {
@@ -1580,7 +1592,18 @@
       return true
     }
 
+    private func flushDragPan() {
+      guard let pt = pendingDragPan else { return }
+      pendingDragPan = nil
+      panX = dragPanX + (pt.x - dragStartX)
+      panY = dragPanY + (pt.y - dragStartY)
+      clampPan()
+      updateTransform()
+      tellRegion()
+    }
+
     private func endDrag() {
+      pendingDragPan = nil
       if mouseMoveListener >= 0 { window.removeEventListener(.mousemove, mouseMoveListener) }
       if mouseUpListener >= 0 { window.removeEventListener(.mouseup, mouseUpListener) }
       if blurListener >= 0 { window.removeEventListener("blur", blurListener) }
@@ -1700,19 +1723,24 @@
           }
         }
         guard !locked else { return }
+        readout?.setAttribute(.hidden, "")
         dragStartX = e.clientX
         dragStartY = e.clientY
         dragPanX = panX
         dragPanY = panY
+        pendingDragPan = nil
         vp.setAttribute(data("dragging"), "true")
         mouseMoveListener = window.addEventListener(.mousemove) { [self] e in
-          panX = dragPanX + (e.clientX - dragStartX)
-          panY = dragPanY + (e.clientY - dragStartY)
-          clampPan()
-          updateTransform()
-          tellRegion()
+          self.pendingDragPan = (e.clientX, e.clientY)
+          if self.dragPanQueued { return }
+          self.dragPanQueued = true
+          _ = window.requestAnimationFrame { [self] in
+            self.dragPanQueued = false
+            self.flushDragPan()
+          }
         }
         mouseUpListener = window.addEventListener(.mouseup) { [self] _ in
+          self.flushDragPan()
           endDrag()
           if atFit {
             panX = (viewportW - Double(frameW) * zoom) / 2
@@ -1726,8 +1754,9 @@
 
       // The pointer over a box's corner or body says what a drag would do.
       viewportListeners.append(("mousemove", vp.addEventListener(.mousemove) { [self] e in
+        guard mouseMoveListener < 0 else { return }
         showReadout(clientX: e.clientX, clientY: e.clientY)
-        guard mouseMoveListener < 0, cropping || editing else { return }
+        guard cropping || editing else { return }
         let part = vertexAt(clientX: e.clientX, clientY: e.clientY) >= 0
           ? "vertex" : cropPart(clientX: e.clientX, clientY: e.clientY)
         if stringIsEmpty(part) {
