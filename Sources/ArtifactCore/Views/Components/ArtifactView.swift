@@ -2203,6 +2203,65 @@
   }
 #endif
 
+/// Pure, WASM-safe parser for the artifact reader's editable page-number box.
+///
+/// Trims ASCII whitespace (`0x20`, `0x09`, `0x0A`, `0x0D`) and requires every
+/// remaining byte to be an ASCII decimal digit (`0`–`9`), rejecting values like
+/// `-2`, `1.5`, `1e2`, `+3`, or `12a`. Overflowing positive integers clamp to
+/// `total`; values below `1` or non-positive `total` return `nil`.
+public enum ArtifactPageInput {
+  public static func parse(_ raw: String, total: Int) -> Int? {
+    guard total > 0 else { return nil }
+    let bytes = Array(raw.utf8)
+    var start = 0
+    var end = bytes.count
+    while start < end && isASCIIWhitespace(bytes[start]) { start += 1 }
+    while end > start && isASCIIWhitespace(bytes[end - 1]) { end -= 1 }
+    guard start < end else { return nil }
+
+    var page = 0
+    var overflowed = false
+    var index = start
+    while index < end {
+      let byte = bytes[index]
+      guard byte >= 48 && byte <= 57 else { return nil }
+      if !overflowed {
+        let (timesTen, mulOverflow) = page.multipliedReportingOverflow(by: 10)
+        let (next, addOverflow) = timesTen.addingReportingOverflow(Int(byte - 48))
+        if mulOverflow || addOverflow || next > total {
+          page = total
+          overflowed = true
+        } else {
+          page = next
+        }
+      }
+      index += 1
+    }
+    guard page >= 1 else { return nil }
+    return page > total ? total : page
+  }
+
+  private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+    byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
+  }
+}
+
+/// Logical CSS properties and fingerprint formatting used when comparing
+/// `.tei-rule` elements across horizontal and vertical writing modes.
+public enum ArtifactRuleComparison {
+  public static let styleProperty = "border-block-start-style"
+  public static let widthProperty = "border-block-start-width"
+
+  public static func fingerprint(style: String, width: String) -> String {
+    var bytes: [UInt8] = []
+    bytes.reserveCapacity(style.utf8.count + 1 + width.utf8.count)
+    bytes.append(contentsOf: style.utf8)
+    bytes.append(0x7C)  // '|'
+    bytes.append(contentsOf: width.utf8)
+    return String(decoding: bytes, as: UTF8.self)
+  }
+}
+
 #if CLIENT
   import CSSBuilder
   import CSSOMBuilder
@@ -7949,10 +8008,10 @@
       pageInput?.setAttribute(.max, "\(total)")
       pageTotal?.textContent = "\(total)"
       root.setAttribute(data("pages-known"), total > 0 ? "true" : "false")
-      var digits = 1
-      var n = total
-      while n >= 10 { n /= 10; digits += 1 }
-      pageInput?.setAttribute("size", intToString(digits))
+      let digits = PaginationView.decimalDigits(of: max(total, page))
+      if let input = pageInput {
+        PaginationView.updateBoxWidth(of: input, digitCount: digits, size: .medium)
+      }
       let frameLabel = label(of: frameIndex)
       frameLabelEl?.textContent = frameLabel
       if let shown = shownFrame, frameIndex < serviceIDs.count,
@@ -8038,35 +8097,15 @@
         (input as? HTML.HTMLInputElement)?.value = "1"
         return
       }
-      let valStr = input.inputValue
-      var page = 0
-      var hasDigit = false
-      var overflowed = false
-      for ch in valStr.utf8 {
-        guard ch >= 48 && ch <= 57 else { continue }
-        hasDigit = true
-        if !overflowed {
-          let (timesTen, mulOverflow) = page.multipliedReportingOverflow(by: 10)
-          let (next, addOverflow) = timesTen.addingReportingOverflow(Int(ch - 48))
-          if mulOverflow || addOverflow || next > total {
-            page = total
-            overflowed = true
-          } else {
-            page = next
-          }
-        }
-      }
-      // Invalid (empty, 0, non-numeric): snap input back to the current page (1-based)
-      if !hasDigit || page < 1 {
-        (input as? HTML.HTMLInputElement)?.value = "\(frameIndex + 1)"
+      guard let page = ArtifactPageInput.parse(input.inputValue, total: total) else {
+        // Invalid (empty, 0, non-numeric, decimal, signed, scientific): snap back to current page (1-based)
+        (input as? HTML.HTMLInputElement)?.value = intToString(frameIndex + 1)
         return
       }
-      // Clamp to [1, total]
-      if page > total { page = total }
       let idx = page - 1
       if idx == frameIndex {
         // Already on this page—still normalize display (e.g. leading zeros, overshoot clamp)
-        (input as? HTML.HTMLInputElement)?.value = "\(page)"
+        (input as? HTML.HTMLInputElement)?.value = intToString(page)
         return
       }
       loadFrame(idx)
@@ -9653,7 +9692,9 @@
             left: (rect.left - box.x) / scale, top: (rect.top - box.y) / scale,
             right: (rect.right - box.x) / scale, bottom: (rect.bottom - box.y) / scale)
           let s = window.getComputedStyle(rule)
-          let sig = stringJoin([s.getPropertyValue("border-top-style"), s.getPropertyValue("border-top-width")], separator: "|")
+          let sig = ArtifactRuleComparison.fingerprint(
+            style: s.getPropertyValue(ArtifactRuleComparison.styleProperty),
+            width: s.getPropertyValue(ArtifactRuleComparison.widthProperty))
           out.append(VisualBox(kind: "rule", box: r, sig: sig))
         }
         return out
