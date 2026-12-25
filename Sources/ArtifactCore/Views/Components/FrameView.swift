@@ -175,7 +175,7 @@
         // wears the same blue at the same opacity.
         descendant(".frame-word") {
           position(.absolute)
-          zIndex(1)
+          zIndex(zIndexStacking1)
           backgroundColor(colorBlue)
           opacity(opacityLow)
           pointerEvents(.none)
@@ -188,7 +188,7 @@
         // Find's).
         selector("& .frame-quote", "& .frame-lemma", "& .frame-find-all", "& .frame-find-current") {
           position(.absolute)
-          zIndex(1)
+          zIndex(zIndexStacking1)
           mixBlendMode(CSS.BlendMode.multiply)
           pointerEvents(.none)
         }
@@ -196,24 +196,24 @@
           backgroundColor(backgroundColorVioletSubtleFixed)
         }
         descendant(".frame-lemma") {
-          zIndex(2)
+          zIndex(zIndexStacking2)
           backgroundColor(backgroundColorMagentaSubtleFixed)
         }
         // Find-in-page matches projected onto the scan: subtle yellow for all
         // matches on the page, solid yellow for the active match.
         descendant(".frame-find-all") {
-          zIndex(2)
+          zIndex(zIndexStacking2)
           backgroundColor(backgroundColorYellowSubtleFixed)
         }
         descendant(".frame-find-current") {
-          zIndex(3)
+          zIndex(zIndexStacking3)
           backgroundColor(backgroundColorYellowFixed)
         }
         // A selected form's bands ringed (user, 2026-11-03): a 2px line
         // round each, drawn on it, no tint of its own.
         descendant(".frame-lemma-selected") {
           position(.absolute)
-          zIndex(3)
+          zIndex(zIndexStacking3)
           pointerEvents(.none)
           border(borderWidthThick, .solid, borderColorMagenta)
           borderRadius(borderRadiusMinimal)
@@ -228,7 +228,7 @@
         // edges. Above the dim, under the region's ring.
         selector("& .frame-grid", "& .frame-grid-lines") {
           position(.absolute)
-          zIndex(3)
+          zIndex(zIndexStacking3)
           pointerEvents(.none)
         }
         // The pointer's place in the 0–1000 space, beside it.
@@ -256,7 +256,7 @@
         descendant(".frame-region-dim") {
           position(.absolute)
           inset(0)
-          zIndex(2)
+          zIndex(zIndexStacking2)
           backgroundColor(backgroundColorBackdropDarkFixed)
           opacity(opacityMedium)
           pointerEvents(.none)

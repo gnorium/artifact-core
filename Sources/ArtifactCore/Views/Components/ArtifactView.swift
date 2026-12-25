@@ -1613,7 +1613,7 @@
         height(perc(100)).important()
       }
       selector("&[data-overlay-active='true'] .artifact-markup-viewport") {
-        zIndex(1)
+        zIndex(zIndexStacking1)
       }
       // The overlay draws structure over a faint scan (user, 2026-10-28:
       // the scan at a quarter, `overlayScanFade`): from overlay on
@@ -1639,7 +1639,7 @@
       selector("&[data-overlay-put-away='true'][data-overlay-fading='true'] .artifact-markup-box") {
         position(.absolute).important()
         CSS.Property("inset", "0").important()
-        zIndex(1)
+        zIndex(zIndexStacking1)
         CSS.Property("opacity", "var(--artifact-overlay-progress, 0)")
       }
       selector(
@@ -1721,14 +1721,14 @@
         height(perc(100)).important()
       }
       selector("&[data-compare-shown='true'][data-overlay-fading='true']:not([data-raw='true']):not([data-header='true']):not([data-frame-compare-overlay='true']) .artifact-compare-viewport") {
-        zIndex(0)
+        zIndex(zIndexStacking0)
         borderInlineEnd(.none).important()
         borderBlockEnd(.none).important()
         pointerEvents(.none)
         CSS.Property("opacity", Self.overlayScanFade)
       }
       selector("&[data-compare-shown='true'][data-overlay-fading='true']:not([data-raw='true']):not([data-header='true']) .artifact-markup-viewport") {
-        zIndex(1)
+        zIndex(zIndexStacking1)
       }
       selector(
         "&[data-compare-shown='true'][data-overlay-fading='true']:not([data-raw='true']):not([data-header='true']) .artifact-compare",
@@ -1769,7 +1769,7 @@
         CSS.Property("inset-inline-start", "0")
         width(perc(50))
         height(perc(100))
-        zIndex(1)
+        zIndex(zIndexStacking1)
         boxSizing(.borderBox)
         borderInlineStart(.none).important()
         borderInlineEnd(borderWidthBase, .solid, borderColorSubtle)
@@ -1790,7 +1790,7 @@
         minWidth(0)
         minHeight(0)
         overflow(.clip)
-        zIndex(0)
+        zIndex(zIndexStacking0)
         pointerEvents(.none)
         CSS.Property("opacity", Self.overlayScanFade)
       }
@@ -1798,7 +1798,7 @@
         display(.none)
       }
       selector("&[data-frame-compare-overlay='true'] .artifact-compare-box") {
-        zIndex(1)
+        zIndex(zIndexStacking1)
       }
       selector(
         "&[data-frame-compare-overlay='true'] .artifact-compare",
@@ -1841,10 +1841,10 @@
         CSS.Property("transition", "none").important()
       }
       selector("&[data-frame-compare-overlay='true'] .artifact-object") {
-        zIndex(0)
+        zIndex(zIndexStacking0)
       }
       selector("&[data-frame-compare-overlay='true'] .artifact-markup-viewport") {
-        zIndex(1)
+        zIndex(zIndexStacking1)
       }
       selector("&[data-frame-compare-overlay='true'] .artifact-markup") {
         overflow(.hidden).important()
@@ -1880,7 +1880,7 @@
       // overlay's own), the scan's structure drawn behind the edition's
       // glyphs and above the faded scan (`.artifact-structure`).
       selector("&[data-overlay-registered='true'] .artifact-markup-viewport") {
-        zIndex(1)
+        zIndex(zIndexStacking1)
       }
       selector("&[data-overlay-registered='true'] .artifact-markup") {
         overflow(.hidden).important()
@@ -2627,6 +2627,9 @@
         placeholder.forgetIfDetached()
       }
       fillsWindowPlaceholder = nil
+      fillsWindowPreviousFocus = nil
+      fillsWindowExitFromKeyboard = false
+      clearFillsWindowAccessibility()
       xmlHandoff(false)
       measureContext2D = nil
       measureCanvas?.forgetIfDetached()
@@ -3106,7 +3109,8 @@
       }
       guard on, let viewport = root.querySelector(".artifact-markup-viewport"),
         let page = root.querySelector(".artifact-markup .tei-page[data-active='true']"),
-        let code = page.querySelector("[data-layer='" + (translatable && translationVisible ? "translated-markup" : "markup") + "']")
+        let code = page.querySelector(
+          stringJoin(["[data-layer='", translatable && translationVisible ? "translated-markup" : "markup", "']"], separator: ""))
       else { return }
       let box = document.createElement("div")
       box.setAttribute("class", "artifact-xml-handoff")
@@ -3644,7 +3648,8 @@
     }
 
     private func hasFrameSize(_ idx: Int) -> Bool {
-      idx >= 0 && idx < frameWidths.count && idx < frameHeights.count
+      idx >= 0 && idx < serviceIDs.count && !stringIsEmpty(serviceIDs[idx])
+        && idx < frameWidths.count && idx < frameHeights.count
         && frameWidths[idx] > 0 && frameHeights[idx] > 0
     }
 
@@ -4680,9 +4685,13 @@
           ink.right = min(ink.right, edges.right)
           if let context = measurementContext() {
             let style = window.getComputedStyle(textBlockElement)
-            context.font =
-              style.getPropertyValue("font-style") + " " + style.getPropertyValue("font-weight") + " "
-              + style.getPropertyValue("font-size") + " " + style.getPropertyValue("font-family")
+            context.font = stringJoin(
+              [
+                style.getPropertyValue("font-style"),
+                style.getPropertyValue("font-weight"),
+                style.getPropertyValue("font-size"),
+                style.getPropertyValue("font-family"),
+              ], separator: " ")
             context.fontStretch = style.getPropertyValue("font-stretch")
             let space = context.measureText(" ").width * zoom
             spans = ink.left - edges.left <= space && edges.right - ink.right <= space
@@ -4721,8 +4730,11 @@
     private func drawsBorder(_ element: DOM.Element) -> Bool {
       let style = window.getComputedStyle(element)
       for side in ["top", "right", "bottom", "left"] {
-        let drawn = !stringEquals(style.getPropertyValue("border-" + side + "-style"), "none")
-        if drawn, let width = parseDouble(stringReplace(style.getPropertyValue("border-" + side + "-width"), "px", "")),
+        let drawn = !stringEquals(
+          style.getPropertyValue(stringJoin(["border-", side, "-style"], separator: "")), "none")
+        if drawn,
+          let width = parseDouble(
+            stringReplace(style.getPropertyValue(stringJoin(["border-", side, "-width"], separator: "")), "px", "")),
           width > 0
         {
           return true
@@ -4783,9 +4795,13 @@
         String(decoding: bytes[from..<to], as: UTF8.self)
       }
       let style = window.getComputedStyle(parent)
-      context.font =
-        style.getPropertyValue("font-style") + " " + style.getPropertyValue("font-weight") + " "
-        + style.getPropertyValue("font-size") + " " + style.getPropertyValue("font-family")
+      context.font = stringJoin(
+        [
+          style.getPropertyValue("font-style"),
+          style.getPropertyValue("font-weight"),
+          style.getPropertyValue("font-size"),
+          style.getPropertyValue("font-family"),
+        ], separator: " ")
       context.fontStretch = style.getPropertyValue("font-stretch")
       context.fontVariantCaps = style.getPropertyValue("font-variant-caps")
       context.fontKerning = style.getPropertyValue("font-kerning")
@@ -4991,11 +5007,11 @@
           ?? fittedBack
         view = (between(from.zoom, back.zoom), between(from.x, back.x), between(from.y, back.y))
       }
-      scaleBox.style.setProperty("width", doubleToString(natural.width * view.zoom) + "px")
-      scaleBox.style.setProperty("height", doubleToString(natural.height * view.zoom) + "px")
+      scaleBox.style.setProperty("width", stringJoin([doubleToString(natural.width * view.zoom), "px"], separator: ""))
+      scaleBox.style.setProperty("height", stringJoin([doubleToString(natural.height * view.zoom), "px"], separator: ""))
       scaleBox.style.setProperty("margin-inline-start", "0")
       scaleBox.style.setProperty("margin-block-start", "0")
-      layer.style.setProperty("transform", "scale(" + doubleToString(view.zoom) + ")")
+      layer.style.setProperty("transform", stringJoin(["scale(", doubleToString(view.zoom), ")"], separator: ""))
       layer.setAttribute(data("zoom"), doubleToString(view.zoom))
       pane.scrollLeft = 0
       pane.scrollTop = 0
@@ -5441,6 +5457,7 @@
 
     /// Which zoom the shown layer keeps: the code's (Raw) or the page's.
     private var zoomKind: String { rawVisible ? "markup" : "rendering" }
+    private var zoomStorageKey: String { stringJoin([Self.zoomKey, zoomKind], separator: "") }
 
     /// The shown layer's zoom: as set, else as the session left it, else
     /// its actual size; and whether it is at its fit.
@@ -5448,7 +5465,7 @@
       let zoom = rawVisible ? parseZoom : renderingZoom
       let atFit = rawVisible ? parseAtFit : renderingAtFit
       if let atFit { return (zoom, atFit) }
-      let kept = sessionStorage.getItem(Self.zoomKey + zoomKind) ?? ""
+      let kept = sessionStorage.getItem(zoomStorageKey) ?? ""
       if stringEquals(kept, "fit") { return (nil, true) }
       return (parseDouble(kept), false)
     }
@@ -5457,7 +5474,7 @@
     /// session (`storedZoom` then its actual size).
     private func zoomUnset() -> Bool {
       if case .some = rawVisible ? parseAtFit : renderingAtFit { return false }
-      return stringIsEmpty(sessionStorage.getItem(Self.zoomKey + zoomKind) ?? "")
+      return stringIsEmpty(sessionStorage.getItem(zoomStorageKey) ?? "")
     }
 
     /// The shown layer's zoom as drawn now.
@@ -5482,7 +5499,7 @@
     /// The page on screen's shown layer.
     private func shownLayer() -> DOM.Element? {
       root.querySelector(
-        ".artifact-markup .tei-page[data-active='true'] [data-layer='" + shownLayerName + "']")
+        stringJoin([".artifact-markup .tei-page[data-active='true'] [data-layer='", shownLayerName, "']"], separator: ""))
     }
 
     private var lastPaneSize = (width: 0.0, height: 0.0)
@@ -5936,7 +5953,7 @@
         parseGestureGeneration += 1
         typedZoom = nil
         setZoom(nil, atFit: false)
-        sessionStorage.removeItem(Self.zoomKey + zoomKind)
+        sessionStorage.removeItem(zoomStorageKey)
         applyZoom(about: nil)
         matchFrame()
       } else if stringEquals(key, "ArrowLeft") {
@@ -6351,7 +6368,7 @@
       let name = stringEquals(codeLayer.getAttribute(data("layer")) ?? "", "translated-markup")
         ? "translated-rendering" : "rendering"
       guard let page = codeLayer.closest(".tei-page"),
-        let rendered = page.querySelector("[data-layer='" + name + "']")
+        let rendered = page.querySelector(stringJoin(["[data-layer='", name, "']"], separator: ""))
       else { return nil }
       restoreFlow(of: rendered)
       let zoom = rendered.style.getPropertyValue("zoom")
@@ -6365,8 +6382,8 @@
       // width at every zoom (`--tei-reflow-width`, `setReflowedZoom`).
       let reflowWidth = rendered.style.getPropertyValue("--tei-reflow-width")
       if reflowOn {
-        rendered.style.setProperty("width", doubleToString(paneWidth) + "px")
-        rendered.style.setProperty("--tei-reflow-width", doubleToString(paneWidth) + "px")
+        rendered.style.setProperty("width", stringJoin([doubleToString(paneWidth), "px"], separator: ""))
+        rendered.style.setProperty("--tei-reflow-width", stringJoin([doubleToString(paneWidth), "px"], separator: ""))
       }
       var fit: Double?
       if reflowOn {
@@ -6416,7 +6433,7 @@
     /// pane's middle).
     private func setReflowedZoom(_ layer: DOM.Element, _ zoom: Double, width: Double) {
       layer.style.setProperty("zoom", doubleToString(zoom))
-      layer.style.setProperty("--tei-reflow-width", doubleToString(width / zoom) + "px")
+      layer.style.setProperty("--tei-reflow-width", stringJoin([doubleToString(width / zoom), "px"], separator: ""))
     }
 
     /// The zoom at which reflowed text's whole height fits `paneHeight`,
@@ -6645,9 +6662,9 @@
       // scrollbar for it (user, 2026-10-31).
       let scaleBoxWidth = ViewerZoom.layoutFloor(natural.width * zoom)
       let scaleBoxHeight = ViewerZoom.layoutFloor(natural.height * zoom)
-      scaleBox.style.setProperty("width", doubleToString(scaleBoxWidth) + "px")
-      scaleBox.style.setProperty("height", doubleToString(scaleBoxHeight) + "px")
-      layer.style.setProperty("transform", "scale(" + doubleToString(zoom) + ")")
+      scaleBox.style.setProperty("width", stringJoin([doubleToString(scaleBoxWidth), "px"], separator: ""))
+      scaleBox.style.setProperty("height", stringJoin([doubleToString(scaleBoxHeight), "px"], separator: ""))
+      layer.style.setProperty("transform", stringJoin(["scale(", doubleToString(zoom), ")"], separator: ""))
       // At or below fit, no scrollbars remain, so center within the scrollbar-free
       // pane room directly. Only when one axis still overflows after resizing
       // `scaleBox` read the live post-resize client box so a persistent classic
@@ -6664,17 +6681,19 @@
           ? min(paneHeight, pane.clientHeight - paddingTop - paddingBottom) : paneHeight
       }
       scaleBox.style.setProperty(
-        "margin-inline-start", doubleToString(ViewerZoom.layoutFloor(max(0, (centerWidth - scaleBoxWidth) / 2))) + "px")
+        "margin-inline-start",
+        stringJoin([doubleToString(ViewerZoom.layoutFloor(max(0, (centerWidth - scaleBoxWidth) / 2))), "px"], separator: ""))
       // Down too, as the image is in its pane (user, 2026-10-28): a page
       // shorter than its pane stands in its middle.
       scaleBox.style.setProperty(
-        "margin-block-start", doubleToString(ViewerZoom.layoutFloor(max(0, (centerHeight - scaleBoxHeight) / 2))) + "px")
+        "margin-block-start",
+        stringJoin([doubleToString(ViewerZoom.layoutFloor(max(0, (centerHeight - scaleBoxHeight) / 2))), "px"], separator: ""))
       layer.setAttribute(data("zoom"), doubleToString(zoom))
       lastFit = fit
       if chosen {
         setZoom(zoom, atFit: atFit)
         if !overlayOn && !overlayPutAway {
-          sessionStorage.setItem(Self.zoomKey + zoomKind, atFit ? "fit" : doubleToString(zoom))
+          sessionStorage.setItem(zoomStorageKey, atFit ? "fit" : doubleToString(zoom))
         }
       }
       if overlayOn && !parseOverlayResting {
@@ -6737,8 +6756,8 @@
         layer.style.setProperty("zoom", "1")
         layer.setAttribute(data("zoom"), "1")
         if let code = layer.querySelector(".code-view") {
-          code.style.setProperty("min-width", doubleToString(pane.clientWidth) + "px")
-          code.style.setProperty("min-height", doubleToString(pane.clientHeight) + "px")
+          code.style.setProperty("min-width", stringJoin([doubleToString(pane.clientWidth), "px"], separator: ""))
+          code.style.setProperty("min-height", stringJoin([doubleToString(pane.clientHeight), "px"], separator: ""))
         }
         pane.scrollLeft = left
         pane.scrollTop = top
@@ -6818,7 +6837,7 @@
           lastFit = fit
           if chosen {
             setZoom(previous, atFit: atFit)
-            sessionStorage.setItem(Self.zoomKey + zoomKind, atFit ? "fit" : doubleToString(previous))
+            sessionStorage.setItem(zoomStorageKey, atFit ? "fit" : doubleToString(previous))
           }
           matchedScroll = (pane.scrollLeft, pane.scrollTop)
           return
@@ -6837,8 +6856,8 @@
           && frameWidths[frameIndex] > 0 && frameHeights[frameIndex] > 0
           ? Double(frameWidths[frameIndex]) / Double(frameHeights[frameIndex]) : 0.75
         let pageWidth = 640.0
-        layer.style.setProperty("min-width", doubleToString(pageWidth) + "px")
-        layer.style.setProperty("min-height", doubleToString(pageWidth / ratio) + "px")
+        layer.style.setProperty("min-width", stringJoin([doubleToString(pageWidth), "px"], separator: ""))
+        layer.style.setProperty("min-height", stringJoin([doubleToString(pageWidth / ratio), "px"], separator: ""))
       } else if codeView == nil {
         _ = layer.style.removeProperty("min-width")
         _ = layer.style.removeProperty("min-height")
@@ -6947,8 +6966,8 @@
       let roomWidth = pane.clientWidth > 0 ? min(pane.clientWidth - paddingX, paneWidth) : paneWidth
       let roomHeight = pane.clientHeight > 0 ? min(pane.clientHeight - paddingY, paneHeight) : paneHeight
       if let page = layer.closest(".tei-page") {
-        page.style.setProperty("min-width", doubleToString(roomWidth) + "px")
-        page.style.setProperty("min-height", doubleToString(roomHeight) + "px")
+        page.style.setProperty("min-width", stringJoin([doubleToString(roomWidth), "px"], separator: ""))
+        page.style.setProperty("min-height", stringJoin([doubleToString(roomHeight), "px"], separator: ""))
       }
       // Reflowed, its own width read again as it now stands, the pane's
       // scrollbars back: one the page's height brought cost it that much
@@ -6965,8 +6984,8 @@
         // The code fills the pane at every zoom, its gutter and ground with
         // it, as an editor's do, its text at its start (user, 2026-10-12):
         // the pane's size in the code's own, zoomed, units.
-        codeView.style.setProperty("min-width", doubleToString(roomWidth / zoom) + "px")
-        codeView.style.setProperty("min-height", doubleToString(roomHeight / zoom) + "px")
+        codeView.style.setProperty("min-width", stringJoin([doubleToString(roomWidth / zoom), "px"], separator: ""))
+        codeView.style.setProperty("min-height", stringJoin([doubleToString(roomHeight / zoom), "px"], separator: ""))
       } else if !reflowOn {
         // The rendered page centered across the pane where narrower, as the
         // image is, for the two to be laid side by side; its lines keep
@@ -6974,12 +6993,12 @@
         // element's margin is zoomed too: set unzoomed.
         let width = box.width / previous * zoom
         layer.style.setProperty(
-          "margin-inline-start", doubleToString(max(0, (roomWidth - width) / 2) / zoom) + "px")
+          "margin-inline-start", stringJoin([doubleToString(max(0, (roomWidth - width) / 2) / zoom), "px"], separator: ""))
       }
       lastFit = fit
       if chosen {
         setZoom(zoom, atFit: atFit)
-        sessionStorage.setItem(Self.zoomKey + zoomKind, atFit ? "fit" : doubleToString(zoom))
+        sessionStorage.setItem(zoomStorageKey, atFit ? "fit" : doubleToString(zoom))
       }
       if let anchor = held, let point {
         if let newBox = layer.getBoundingClientRect() {
@@ -7532,8 +7551,7 @@
 
     private func showCompareFrame(_ idx: Int) {
       guard frameDiffOverlayActive, let slot = compareFrameSlot,
-        idx >= 0, idx < serviceIDs.count, idx < frameWidths.count, idx < frameHeights.count,
-        frameWidths[idx] > 0, frameHeights[idx] > 0, !isBlank(idx)
+        idx >= 0, idx < serviceIDs.count, hasFrameSize(idx), !isBlank(idx)
       else {
         hideCompareFrame()
         return
@@ -7894,6 +7912,7 @@
       let frameLabel = label(of: frameIndex)
       frameLabelEl?.textContent = frameLabel
       if let shown = shownFrame, frameIndex < serviceIDs.count,
+        !stringIsEmpty(serviceIDs[frameIndex]),
         stringEquals(shown.serviceID, serviceIDs[frameIndex])
       {
         shown.setAccessibleLabel(frameLabel)
@@ -8053,13 +8072,13 @@
       prevBtn?.addEventListener(.click) { [self] _ in navigate(-1) }
       nextBtn?.addEventListener(.click) { [self] _ in navigate(1) }
 
-      fullscreenButton?.addEventListener(.click) { [self] _ in toggleFullscreen() }
+      fullscreenButton?.addEventListener(.click) { [self] e in toggleFullscreen(fromKeyboard: e.clickCount == 0) }
 
       fullscreenListener = document.addEventListener(.fullscreenchange) { [self] _ in
         // A request taken as refused and granted after all: full screen
         // replaces the window-filling mode.
         let entered = isRootFullscreen
-        if entered && (fillsWindow || leavesWindow) { clearFillsWindow() }
+        if entered && (fillsWindow || leavesWindow) { clearFillsWindow(restoreFocus: false) }
         if entered != wasFullscreen {
           wasFullscreen = entered
           labelFullscreenButton(entered: entered)
@@ -8090,9 +8109,16 @@
       pageInput?.addEventListener(.keydown) { [self] e in
         if e.metaKey || e.ctrlKey { return }
         let key = e.key
+        if stringEquals(key, "Escape") {
+          if let input = pageInput as? HTML.HTMLInputElement {
+            input.value = "\(frameIndex + 1)"
+          }
+          return
+        }
         let isDigit = key.utf8.count == 1 && (key.utf8.first.map { $0 >= 48 && $0 <= 57 } ?? false)
         let allowed = isDigit || stringEquals(key, "Enter") || stringEquals(key, "Backspace")
           || stringEquals(key, "Delete") || stringEquals(key, "Tab")
+          || stringEquals(key, "Home") || stringEquals(key, "End")
           || stringEquals(key, "ArrowLeft") || stringEquals(key, "ArrowRight")
           || stringEquals(key, "ArrowUp") || stringEquals(key, "ArrowDown")
         if !allowed { e.preventDefault(); return }
@@ -8116,14 +8142,31 @@
           return
         }
         if e.defaultPrevented { return }
+        let externalModal = hasExternalOpenModal()
         // Escape leaves the window-filling mode, as it leaves full screen.
         if fillsWindow && stringEquals(e.key, "Escape") {
+          guard !externalModal else { return }
           e.preventDefault()
-          setFillsWindow(false)
+          e.stopPropagation()
+          setFillsWindow(false, fromKeyboard: true)
+          return
+        }
+        // Keep Tab contained inside the viewer while it fills the window.
+        if fillsWindow && stringEquals(e.key, "Tab") && !e.metaKey && !e.ctrlKey && !e.altKey {
+          guard !externalModal else { return }
+          trapFillsWindowTab(e)
           return
         }
         // Ignore modified shortcuts (Cmd/Ctrl/Alt + Arrow for browser history or word jump).
         if e.metaKey || e.ctrlKey || e.altKey { return }
+        if !fillsWindow && !isRootFullscreen {
+          if externalModal || document.fullscreenElement != nil { return }
+          if let activeFills = document.querySelector(".artifact-view[data-fills-window='true']"),
+            activeFills.id != root.id
+          {
+            return
+          }
+        }
         // An arrow typed in a field moves its caret, never the pages: a
         // form may hold a viewer among its fields.
         // (Text typed in is `plaintext-only`: a quote's pane, a page's code.)
@@ -8134,15 +8177,66 @@
         if let target = e.target, let pane = target.closest(".artifact-markup, .artifact-compare-parse, .frame-viewport"), pane.id == target.id {
           return
         }
-        // When multiple viewers share a page, scope page-turn arrows to the
-        // focused, fullscreen, or window-filling viewer.
-        if ArtifactHydration.activeCount > 1 && !fillsWindow && !isRootFullscreen {
+        // Scope page-turn arrows to the active viewer: never react to arrow
+        // keys originating from unrelated controls elsewhere on the page, even
+        // when only one viewer exists.
+        if !fillsWindow && !isRootFullscreen {
           let targetInside = e.target.map { root.contains($0) } ?? false
           let focusInside = document.activeElement.map { root.contains($0) } ?? false
-          if !targetInside && !focusInside { return }
+          if !targetInside && !focusInside {
+            guard ArtifactHydration.activeCount == 1 else { return }
+            let bodyID = document.body.id
+            let docElID = document.documentElement.id
+            let targetIsNeutral = e.target.map { $0.id == bodyID || $0.id == docElID } ?? true
+            let focusIsNeutral = document.activeElement.map { $0.id == bodyID || $0.id == docElID } ?? true
+            if !targetIsNeutral || !focusIsNeutral { return }
+          }
         }
         if stringEquals(e.key, "ArrowLeft") { navigate(-1) }
         if stringEquals(e.key, "ArrowRight") { navigate(1) }
+      }
+    }
+
+    private func hasExternalOpenModal() -> Bool {
+      for dialog in document.querySelectorAll("dialog[open]")
+      where !root.contains(dialog) && !dialog.contains(root) {
+        return true
+      }
+      for sheet in document.querySelectorAll(".dialog-sheet[data-open='true']")
+      where !root.contains(sheet) && !sheet.contains(root) {
+        return true
+      }
+      return false
+    }
+
+    private func focusableControlsInRoot() -> [DOM.Element] {
+      root.querySelectorAll(
+        "button:not([disabled]), a[href], area[href], summary, input:not([disabled]):not([type=\"hidden\"]), select:not([disabled]), textarea:not([disabled]), [contenteditable]:not([contenteditable=\"false\"]), [tabindex]:not([tabindex=\"-1\"])"
+      ).filter { el in
+        if el.closest("[hidden], [inert]") != nil { return false }
+        if let rect = el.getBoundingClientRect(), rect.width == 0 && rect.height == 0 { return false }
+        return true
+      }
+    }
+
+    private func trapFillsWindowTab(_ e: Event) {
+      let focusable = focusableControlsInRoot()
+      guard !focusable.isEmpty else { return }
+      let first = focusable[0]
+      let last = focusable[focusable.count - 1]
+      guard let active = document.activeElement, root.contains(active) else {
+        e.preventDefault()
+        (e.shiftKey ? last : first).focus(DOM.FocusOptions(preventScroll: true, focusVisible: true))
+        return
+      }
+      if e.shiftKey {
+        if active.id == first.id {
+          e.preventDefault()
+          last.focus(DOM.FocusOptions(preventScroll: true, focusVisible: true))
+        }
+      } else if active.id == last.id {
+        e.preventDefault()
+        first.focus(DOM.FocusOptions(preventScroll: true, focusVisible: true))
       }
     }
 
@@ -8174,25 +8268,71 @@
     /// its measured size, in its slot, so that the page behind it keeps
     /// its layout and the viewer has a place to shrink back to.
     private var fillsWindowPlaceholder: DOM.Element?
+    private var fillsWindowPreviousFocus: DOM.Element?
+    private var fillsWindowExitFromKeyboard = false
+    private var fillsWindowAddedRole = false
+    private var fillsWindowAddedModal = false
+    private var fillsWindowAddedLabel = false
+
+    private func applyFillsWindowAccessibility() {
+      if !root.hasAttribute("role") {
+        root.setAttribute("role", "dialog")
+        fillsWindowAddedRole = true
+      }
+      if !root.hasAttribute("aria-modal") {
+        root.setAttribute("aria-modal", "true")
+        fillsWindowAddedModal = true
+      }
+      if !root.hasAttribute("aria-label") && !root.hasAttribute("aria-labelledby") {
+        root.setAttribute("aria-label", "Full screen viewer")
+        fillsWindowAddedLabel = true
+      }
+    }
+
+    private func clearFillsWindowAccessibility() {
+      if fillsWindowAddedRole {
+        root.removeAttribute("role")
+        fillsWindowAddedRole = false
+      }
+      if fillsWindowAddedModal {
+        root.removeAttribute("aria-modal")
+        fillsWindowAddedModal = false
+      }
+      if fillsWindowAddedLabel {
+        root.removeAttribute("aria-label")
+        fillsWindowAddedLabel = false
+      }
+    }
+
+    private func ensureFocusInFillsWindow(fromKeyboard: Bool) {
+      if let active = document.activeElement, root.contains(active) { return }
+      if let button = fullscreenButton, button.isConnected, !button.hasAttribute("disabled") {
+        button.focus(DOM.FocusOptions(preventScroll: true, focusVisible: fromKeyboard))
+        return
+      }
+      if let first = focusableControlsInRoot().first {
+        first.focus(DOM.FocusOptions(preventScroll: true, focusVisible: fromKeyboard))
+      }
+    }
 
     /// Full screen, or out of it. Where the browser has no full screen to
     /// give or refuses it (a webview, an iPhone, a permission check), the
     /// viewer fills the window instead: fixed over the page, left by
     /// Escape or the same button; pressed on its way out, the button
     /// turns it back.
-    private func toggleFullscreen() {
+    private func toggleFullscreen(fromKeyboard: Bool = false) {
       if fillsWindow {
-        setFillsWindow(false)
+        setFillsWindow(false, fromKeyboard: fromKeyboard)
       } else if leavesWindow {
-        setFillsWindow(true)
+        setFillsWindow(true, fromKeyboard: fromKeyboard)
       } else if isRootFullscreen {
         document.exitFullscreen()
       } else if !document.fullscreenEnabled {
-        setFillsWindow(true)
+        setFillsWindow(true, fromKeyboard: fromKeyboard)
       } else {
         root.requestFullscreen { [self] granted in
           guard self.isInDocument else { return }
-          if !granted { setFillsWindow(true) }
+          if !granted { setFillsWindow(true, fromKeyboard: fromKeyboard) }
         }
       }
     }
@@ -8204,20 +8344,28 @@
     /// (`data-fills-window-moving`), which `settleFillsWindow` ends. A
     /// move called back mid-way is the same transition, retargeted. With
     /// reduced motion asked for, the mode just switches.
-    private func setFillsWindow(_ fills: Bool) {
+    private func setFillsWindow(_ fills: Bool, fromKeyboard: Bool = false) {
       labelFullscreenButton(entered: fills)
       let still = window.matchMedia("(prefers-reduced-motion: reduce)")
       if fills {
+        fillsWindowExitFromKeyboard = false
+        if !fillsWindow && !leavesWindow {
+          fillsWindowPreviousFocus = document.activeElement
+        }
         if leavesWindow {
           // Back in from part-way out: to the window from wherever it is.
           root.setAttribute(data("fills-window"), "true")
           _ = root.style.removeProperty("transform")
+          applyFillsWindowAccessibility()
+          ensureFocusInFillsWindow(fromKeyboard: fromKeyboard)
           if still || !isMovingInWindow { settleFillsWindow() }
           return
         }
         guard let first = root.getBoundingClientRect(), let parent = root.parentElement else {
           raiseToTopLayer()
           root.setAttribute(data("fills-window"), "true")
+          applyFillsWindowAccessibility()
+          ensureFocusInFillsWindow(fromKeyboard: fromKeyboard)
           shownFrame?.refit()
           return
         }
@@ -8233,6 +8381,8 @@
         raiseToTopLayer()
         _ = root.getBoundingClientRect()
         root.setAttribute(data("fills-window"), "true")
+        applyFillsWindowAccessibility()
+        ensureFocusInFillsWindow(fromKeyboard: fromKeyboard)
         guard !still, let last = root.getBoundingClientRect(), last.width > 0, last.height > 0 else {
           shownFrame?.refit()
           return
@@ -8244,10 +8394,11 @@
         _ = root.style.removeProperty("transform")
         if !isMovingInWindow { settleFillsWindow() }
       } else {
+        fillsWindowExitFromKeyboard = fromKeyboard
         guard !still, let placeholder = fillsWindowPlaceholder, let place = placeholder.getBoundingClientRect(),
           place.width > 0, place.height > 0
         else {
-          clearFillsWindow()
+          clearFillsWindow(restoreFocus: true)
           return
         }
         // Still fixed over the page while it shrinks: the whole window is
@@ -8257,7 +8408,7 @@
           x: 0, y: 0, width: viewport.clientWidth, height: viewport.clientHeight,
           top: 0, right: viewport.clientWidth, bottom: viewport.clientHeight, left: 0)
         guard whole.width > 0, whole.height > 0 else {
-          clearFillsWindow()
+          clearFillsWindow(restoreFocus: true)
           return
         }
         root.setAttribute(data("fills-window"), "leaving")
@@ -8283,7 +8434,7 @@
     private func settleFillsWindow() {
       root.removeAttribute(data("fills-window-moving"))
       if leavesWindow {
-        clearFillsWindow()
+        clearFillsWindow(restoreFocus: true)
       } else {
         shownFrame?.refit()
         if frameDiffOverlayActive {
@@ -8319,7 +8470,12 @@
     /// The viewer back in its place on the page, nothing of the
     /// window-filling mode left: attributes, transform, placeholder and
     /// the top layer.
-    private func clearFillsWindow() {
+    private func clearFillsWindow(restoreFocus: Bool = true) {
+      let fromKeyboard = fillsWindowExitFromKeyboard
+      let previousFocus = fillsWindowPreviousFocus
+      fillsWindowExitFromKeyboard = false
+      fillsWindowPreviousFocus = nil
+      clearFillsWindowAccessibility()
       root.removeAttribute(data("fills-window"))
       root.removeAttribute(data("fills-window-moving"))
       _ = root.style.removeProperty("transform")
@@ -8337,6 +8493,13 @@
         }
         scheduleZoom()
         scheduleCompareOverlay()
+      }
+      if restoreFocus {
+        if let button = fullscreenButton, button.isConnected, !button.hasAttribute("disabled") {
+          button.focus(DOM.FocusOptions(preventScroll: true, focusVisible: fromKeyboard))
+        } else if let previousFocus, previousFocus.isConnected {
+          previousFocus.focus(DOM.FocusOptions(preventScroll: true, focusVisible: fromKeyboard))
+        }
       }
     }
 
@@ -10625,7 +10788,7 @@
       showCompareLayers()
       if frameIndex < serviceIDs.count {
         let wantedService = serviceIDs[frameIndex]
-        if shownFrame == nil || !stringEquals(shownFrame?.serviceID ?? "", wantedService) {
+        if shownFrame == nil || stringIsEmpty(wantedService) || !stringEquals(shownFrame?.serviceID ?? "", wantedService) {
           showFrame(frameIndex)
         }
       }
@@ -11629,8 +11792,8 @@
       let roomWidth = pane.clientWidth > 0 ? min(pane.clientWidth - paddingX, paneWidth) : paneWidth
       let roomHeight = pane.clientHeight > 0 ? min(pane.clientHeight - paddingY, paneHeight) : paneHeight
       if let page = layer.closest(".tei-page") {
-        page.style.setProperty("min-width", doubleToString(roomWidth) + "px")
-        page.style.setProperty("min-height", doubleToString(roomHeight) + "px")
+        page.style.setProperty("min-width", stringJoin([doubleToString(roomWidth), "px"], separator: ""))
+        page.style.setProperty("min-height", stringJoin([doubleToString(roomHeight), "px"], separator: ""))
       }
       lastCompareFit = finalFit
       matchedCompareScroll = (pane.scrollLeft, pane.scrollTop)

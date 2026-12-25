@@ -87,6 +87,87 @@ final class ArtifactManifestTests: XCTestCase {
     XCTAssertEqual(manifest.pages[1].images, [])
   }
 
+  func testMalformedMiddleCanvasPreservesLengthAndKeepsSubsequentPageIndices() {
+    let cases: [(name: String, middle: String, expectedServiceID: String, expectedLabel: String)] = [
+      (
+        "missing width",
+        #"{"h":600,"id":"https://h/i2","imgs":["https://web.archive.org/web/20261016154929id_/https://h/i2/full/max/0/default.jpg"],"l":"p. 2","live":true}"#,
+        "https://h/i2",
+        "p. 2"
+      ),
+      (
+        "missing height",
+        #"{"id":"https://h/i2","l":"p. 2","w":400}"#,
+        "https://h/i2",
+        "p. 2"
+      ),
+      (
+        "missing id",
+        #"{"h":600,"l":"p. 2","w":400}"#,
+        "",
+        "p. 2"
+      ),
+      (
+        "unsafe javascript id",
+        #"{"h":600,"id":"javascript:alert(1)","l":"p. 2","w":400}"#,
+        "",
+        "p. 2"
+      ),
+      (
+        "protocol-relative id",
+        #"{"h":600,"id":"//evil.example/scan","l":"p. 2","w":400}"#,
+        "",
+        "p. 2"
+      ),
+      (
+        "non-object entry",
+        "null",
+        "",
+        ""
+      ),
+    ]
+
+    for testCase in cases {
+      let json =
+        #"{"canvases":[{"h":600,"id":"https://h/i1","l":"p. 1","w":400},"#
+        + testCase.middle
+        + #",{"h":800,"id":"https://h/i3","l":"p. 3","w":500}]}"#
+      let manifest = ArtifactManifest.parse(json)
+      XCTAssertEqual(manifest.pages.count, 3, testCase.name)
+      XCTAssertEqual(manifest.canvasSwitch, .confirmed, testCase.name)
+
+      XCTAssertEqual(manifest.pages[0].serviceID, "https://h/i1", testCase.name)
+      XCTAssertEqual(manifest.pages[0].width, 400, testCase.name)
+      XCTAssertEqual(manifest.pages[0].height, 600, testCase.name)
+      XCTAssertFalse(manifest.pages[0].blank, testCase.name)
+
+      XCTAssertEqual(manifest.pages[1].serviceID, testCase.expectedServiceID, testCase.name)
+      XCTAssertEqual(manifest.pages[1].label, testCase.expectedLabel, testCase.name)
+      XCTAssertEqual(manifest.pages[1].width, 0, testCase.name)
+      XCTAssertEqual(manifest.pages[1].height, 0, testCase.name)
+      XCTAssertEqual(manifest.pages[1].images, [], testCase.name)
+      XCTAssertFalse(manifest.pages[1].live, testCase.name)
+      XCTAssertTrue(manifest.pages[1].blank, testCase.name)
+
+      XCTAssertEqual(manifest.pages[2].serviceID, "https://h/i3", testCase.name)
+      XCTAssertEqual(manifest.pages[2].label, "p. 3", testCase.name)
+      XCTAssertEqual(manifest.pages[2].width, 500, testCase.name)
+      XCTAssertEqual(manifest.pages[2].height, 800, testCase.name)
+      XCTAssertFalse(manifest.pages[2].blank, testCase.name)
+    }
+  }
+
+  func testManifestWithOnlyMalformedCanvasesDropsSwitchWhileKeepingPlaceholders() {
+    let manifest = ArtifactManifest.parse(
+      #"{"canvases":[{"h":600,"id":"javascript:alert(1)","l":"p. 1","w":400},{"id":"https://h/i2","l":"p. 2","w":400}]}"#)
+    XCTAssertEqual(manifest.pages.count, 2)
+    XCTAssertEqual(manifest.pages.map(\.serviceID), ["", "https://h/i2"])
+    XCTAssertEqual(manifest.pages.map(\.blank), [true, true])
+    XCTAssertEqual(manifest.pages.map(\.width), [0, 0])
+    XCTAssertEqual(manifest.pages.map(\.height), [0, 0])
+    XCTAssertEqual(manifest.canvasSwitch, .none)
+  }
+
   private func elements(in node: DOM.Node) -> [DOM.Element] {
     guard let element = node as? DOM.Element else { return [] }
     return [element] + element.children.flatMap { elements(in: $0) }

@@ -105,9 +105,12 @@ struct ArtifactManifest {
       return manifest
     }
     for entry in jsonArrayElements(canvasesRaw) {
-      guard let id = extractJSONString(entry, key: "id"), Self.isSafeImageURL(id) else { continue }
-      guard let width = extractJSONInt(entry, key: "w") else { continue }
-      guard let height = extractJSONInt(entry, key: "h") else { continue }
+      var safeID = ""
+      if let id = extractJSONString(entry, key: "id"), Self.isSafeImageURL(id) {
+        safeID = id
+      }
+      let width = extractJSONInt(entry, key: "w") ?? 0
+      let height = extractJSONInt(entry, key: "h") ?? 0
       var label = ""
       var pageImages: [String] = []
       var live = true
@@ -127,18 +130,19 @@ struct ArtifactManifest {
           blank = stringEquals(raw, "true")
         }
       }
-      // Zero or negative canvas dimensions cannot be rendered; normalize them
-      // as an unavailable (blank) image while preserving page order and label.
-      let validDimensions = width > 0 && height > 0
+      // Malformed canvases (missing or unsafe service id, or missing, zero, or
+      // negative dimensions) cannot be rendered; normalize them as unavailable
+      // (blank) placeholders at the same index so subsequent pages never shift.
+      let validCanvas = !stringIsEmpty(safeID) && width > 0 && height > 0
       manifest.pages.append(
         Page(
-          serviceID: id,
-          width: validDimensions ? width : 0,
-          height: validDimensions ? height : 0,
+          serviceID: safeID,
+          width: validCanvas ? width : 0,
+          height: validCanvas ? height : 0,
           label: label,
-          images: validDimensions ? pageImages : [],
-          live: validDimensions ? live : false,
-          blank: blank || !validDimensions))
+          images: validCanvas ? pageImages : [],
+          live: validCanvas ? live : false,
+          blank: blank || !validCanvas))
     }
     if manifest.pages.isEmpty {
       manifest.error = errorText
@@ -148,7 +152,9 @@ struct ArtifactManifest {
   }
 
   var canvasSwitch: CanvasSwitch {
-    for page in pages where page.width > 0 && page.height > 0 { return .confirmed }
+    for page in pages where !stringIsEmpty(page.serviceID) && page.width > 0 && page.height > 0 {
+      return .confirmed
+    }
     return unread ? .pending : .none
   }
 
