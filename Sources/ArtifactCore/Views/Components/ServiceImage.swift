@@ -1,6 +1,131 @@
+import EmbeddedSwiftUtilities
+
+/// Bounded LRU cache of parsed IIIF `ServiceInfo` documents, keyed by
+/// normalized service base URL via `stringEquals` (Embedded-Swift / WASM-safe:
+/// avoids `Dictionary<String, ...>` and `String.hashValue`).
+///
+/// Entries are ordered from least-recently-used (`index 0`) to
+/// most-recently-used (last index). Both entry count (`maxEntries`) and total
+/// entry weight (`maxWeight`) are capped so neither many distinct services nor
+/// large `sizes`/`scaleFactors` payloads grow memory without bound.
+struct ServiceInfoCache: Sendable {
+  static let maxEntries = 128
+  static let maxWeight = 8_192
+
+  let maxEntries: Int
+  let maxWeight: Int
+
+  private struct Entry: Sendable {
+    let service: String
+    let info: ServiceInfo
+    let weight: Int
+  }
+
+  private var entries: [Entry] = []
+  private(set) var totalWeight = 0
+
+  init(maxEntries: Int = ServiceInfoCache.maxEntries, maxWeight: Int = ServiceInfoCache.maxWeight) {
+    self.maxEntries = max(1, maxEntries)
+    self.maxWeight = max(1, maxWeight)
+  }
+
+  var count: Int { entries.count }
+
+  static func weight(of info: ServiceInfo) -> Int {
+    let (sum1, ov1) = 1.addingReportingOverflow(info.sizes.count)
+    if ov1 { return Int.max }
+    let (sum2, ov2) = sum1.addingReportingOverflow(info.scaleFactors.count)
+    return ov2 ? Int.max : sum2
+  }
+
+  mutating func get(_ base: String) -> ServiceInfo? {
+    for index in entries.indices where stringEquals(entries[index].service, base) {
+      let entry = entries[index]
+      if index + 1 < entries.count {
+        entries.remove(at: index)
+        entries.append(entry)
+      }
+      return entry.info
+    }
+    return nil
+  }
+
+  mutating func set(_ base: String, info: ServiceInfo) {
+    for index in entries.indices where stringEquals(entries[index].service, base) {
+      totalWeight -= entries[index].weight
+      entries.remove(at: index)
+      break
+    }
+    let entryWeight = Self.weight(of: info)
+    guard entryWeight <= maxWeight else { return }
+    while !entries.isEmpty && (entries.count >= maxEntries || totalWeight > maxWeight - entryWeight) {
+      let evicted = entries.removeFirst()
+      totalWeight -= evicted.weight
+    }
+    entries.append(Entry(service: base, info: info, weight: entryWeight))
+    totalWeight += entryWeight
+  }
+}
+
+/// Bounded LRU cache of `HostHealth` records, keyed by host name via
+/// `stringEquals` (Embedded-Swift / WASM-safe).
+///
+/// Entries are ordered from least-recently-used (`index 0`) to
+/// most-recently-used (last index). When over `maxEntries`, the oldest idle
+/// host (`inflight == 0 && !isActive(host)`) is evicted; active hosts are
+/// never evicted while requests or reads are in flight.
+struct HostHealthCache: Sendable {
+  static let maxEntries = 64
+
+  let maxEntries: Int
+  private var entries: [HostHealth] = []
+
+  init(maxEntries: Int = HostHealthCache.maxEntries) {
+    self.maxEntries = max(1, maxEntries)
+  }
+
+  var count: Int { entries.count }
+
+  mutating func getOrCreate(
+    _ host: String,
+    isActive: (HostHealth) -> Bool = { _ in false }
+  ) -> HostHealth {
+    for index in entries.indices where stringEquals(entries[index].name, host) {
+      let existing = entries[index]
+      if index + 1 < entries.count {
+        entries.remove(at: index)
+        entries.append(existing)
+      }
+      if entries.count > maxEntries {
+        evictIdleEntries(excludingLast: true, isActive: isActive)
+      }
+      return existing
+    }
+    let created = HostHealth(name: host)
+    entries.append(created)
+    evictIdleEntries(excludingLast: true, isActive: isActive)
+    return created
+  }
+
+  private mutating func evictIdleEntries(excludingLast: Bool, isActive: (HostHealth) -> Bool) {
+    while entries.count > maxEntries {
+      let limit = excludingLast ? entries.count - 1 : entries.count
+      var victimIndex: Int?
+      for index in 0..<limit {
+        let candidate = entries[index]
+        if candidate.inflight == 0 && !isActive(candidate) {
+          victimIndex = index
+          break
+        }
+      }
+      guard let victimIndex else { break }
+      entries.remove(at: victimIndex)
+    }
+  }
+}
+
 #if CLIENT
   import DOMBuilder
-  import EmbeddedSwiftUtilities
   import WebAPIs
   import WebTypes
 
@@ -9,8 +134,8 @@
   /// `info.json`, read once and shared by every canvas, thumbnail and
   /// lightbox that shows it.
   enum ImageServices {
-    private nonisolated(unsafe) static var healths: [HostHealth] = []
-    private nonisolated(unsafe) static var infos: [(service: String, info: ServiceInfo)] = []
+    private nonisolated(unsafe) static var healthCache = HostHealthCache()
+    private nonisolated(unsafe) static var infoCache = ServiceInfoCache()
     /// Services whose `info.json` is being read, and who waits for it.
     private nonisolated(unsafe) static var reading: [(service: String, waiting: [@Sendable (ServiceInfo?) -> Void])] =
       []
@@ -27,20 +152,25 @@
       return stringSubstring(remaining, from: 0, to: nextSlash)
     }
 
+    private static func hasActiveReading(forHost hostName: String) -> Bool {
+      for entry in reading where stringEquals(host(of: entry.service), hostName) {
+        return true
+      }
+      return false
+    }
+
     /// What this page knows of the host of `url`.
     static func health(forURL url: String) -> HostHealth {
       let name = host(of: url)
-      for health in healths where stringEquals(health.name, name) { return health }
-      let health = HostHealth(name: name)
-      healths.append(health)
-      return health
+      return healthCache.getOrCreate(name) { candidate in
+        hasActiveReading(forHost: candidate.name)
+      }
     }
 
     /// What a service advertises, if its `info.json` has been read.
     static func info(of service: String) -> ServiceInfo? {
       let base = TilePyramid.base(service)
-      for entry in infos where stringEquals(entry.service, base) { return entry.info }
-      return nil
+      return infoCache.get(base)
     }
 
     /// Reads a service's `info.json` once, as its host's breaker for that
@@ -80,7 +210,7 @@
         }
         let elapsed = now - started
         if let parsed {
-          infos.append((base, parsed))
+          infoCache.set(base, info: parsed)
           health.finished(.info, outcome: .answered(latency: elapsed), probe: probe, now: now)
         } else {
           health.finished(.info, outcome: .failed(after: elapsed), probe: probe, now: now)

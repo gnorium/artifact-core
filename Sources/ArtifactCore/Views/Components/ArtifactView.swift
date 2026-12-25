@@ -3513,8 +3513,16 @@ public enum ArtifactRuleComparison {
       for byte in dragOriginal.utf8 where byte & 0xC0 != 0x80 { originalLength += byte >= 0xF0 ? 2 : 1 }
       node.replaceData(dragStart, dragLength, dragOriginal)
       let start = dragStart
+      let original = dragOriginal
       dragNode = nil
       dragRegion = nil
+      dragOriginal = ""
+      dragStart = 0
+      dragLength = 0
+      if stringEquals(value, original) {
+        drawRegion()
+        return
+      }
       write(value, node: node, start: start, length: originalLength)
     }
 
@@ -3549,9 +3557,14 @@ public enum ArtifactRuleComparison {
           x: max(0, min(1000 - box.width, box.x + dx)), y: max(0, min(1000 - box.height, box.y + dy)),
           width: box.width, height: box.height)
       }
-      write(
-        edited.region.writing(x: box.x, y: box.y, width: box.width, height: box.height), node: edited.node,
-        start: edited.start, length: edited.length)
+      if box.x == edited.region.x && box.y == edited.region.y
+        && box.width == edited.region.width && box.height == edited.region.height
+      {
+        return true
+      }
+      let updated = edited.region.writing(x: box.x, y: box.y, width: box.width, height: box.height)
+      guard !stringEquals(updated, edited.value) else { return true }
+      write(updated, node: edited.node, start: edited.start, length: edited.length)
       return true
     }
 
@@ -4574,16 +4587,43 @@ public enum ArtifactRuleComparison {
     private var structureGeneration = 0
     private var compareRegistrationShift: (key: String, dx: Double, dy: Double) = ("", 0, 0)
     private var compareStructureGeneration = 0
+    private var comparisonUnavailable = false
+    private var compareComparisonUnavailable = false
+    private var unavailableStructureKey = ""
+    private var compareUnavailableStructureKey = ""
+    private var comparisonUnavailableReflected = false
+
+    private func setComparisonUnavailable(_ unavailable: Bool, compare: Bool, key: String = "") {
+      if compare {
+        compareComparisonUnavailable = unavailable
+        compareUnavailableStructureKey = unavailable ? key : ""
+      } else {
+        comparisonUnavailable = unavailable
+        unavailableStructureKey = unavailable ? key : ""
+      }
+      let active = comparisonUnavailable || compareComparisonUnavailable
+      guard active != comparisonUnavailableReflected else { return }
+      comparisonUnavailableReflected = active
+      if active {
+        root.setAttribute(data("comparison-unavailable"), "true")
+        root.querySelector(".artifact-overlay-toggle")?.setAttribute(data("comparison-unavailable"), "true")
+      } else {
+        root.removeAttribute(data("comparison-unavailable"))
+        root.querySelector(".artifact-overlay-toggle")?.removeAttribute(data("comparison-unavailable"))
+      }
+    }
 
     private func invalidateStructure() {
       structure = nil
       registrationShift = ("", 0, 0)
+      setComparisonUnavailable(false, compare: false)
       structureGeneration += 1
     }
 
     private func invalidateCompareStructure() {
       compareStructure = nil
       compareRegistrationShift = ("", 0, 0)
+      setComparisonUnavailable(false, compare: true)
       compareStructureGeneration += 1
     }
 
@@ -8781,6 +8821,8 @@ public enum ArtifactRuleComparison {
       let key = stringJoin([page.getAttribute(data("service-id")) ?? "", layer.getAttribute(data("layer")) ?? ""], separator: " ")
       let cached = compare ? compareStructure : structure
       if let cached, stringEquals(cached.key, key) { return cached }
+      let unavailableKey = compare ? compareUnavailableStructureKey : unavailableStructureKey
+      if stringEquals(unavailableKey, key) { return nil }
       // Measured unturned (`overlayWarp` / `compareOverlayWarp`): the layout's own rows.
       if let warp = compare ? compareOverlayWarp : overlayWarp {
         let turned = warp.scaleBox.style.getPropertyValue("transform")
@@ -8792,6 +8834,7 @@ public enum ArtifactRuleComparison {
     }
 
     private func measuredStructure(_ layer: DOM.Element, page: DOM.Element, key: String, compare: Bool = false) -> Structure? {
+      setComparisonUnavailable(false, compare: compare)
       let zones = scanLayout(of: page)
       guard !zones.isEmpty, let leadingRem = parseDouble(page.getAttribute(data("body-leading")) ?? ""),
         let scale = drawnScale(of: layer), let size = shownFrameSize,
@@ -9062,13 +9105,16 @@ public enum ArtifactRuleComparison {
       // Laid down the page by the main text's lines (`registrationShift` /
       // `compareRegistrationShift`): read on the text block's registration once,
       // then the structure measured again with it.
+      let scannedMain = scanMain.map { $0.box }
       let currentShiftKey = compare ? compareRegistrationShift.key : registrationShift.key
       if !stringEquals(currentShiftKey, key) {
-        let scanned = scanMain.map { $0.box }
         // Down where the rows pair at least cost, never a row off (`OverlayRegistration.registrationDown`).
-        let laid = OverlayRegistration.registrationDown(edition: editionMain, scan: scanned, leading: leading)
+        guard let laid = OverlayRegistration.registrationDown(edition: editionMain, scan: scannedMain, leading: leading) else {
+          setComparisonUnavailable(true, compare: compare, key: key)
+          return nil
+        }
         let computed = (
-          key, OverlayRegistration.edgeShift(laid.matches, edition: editionMain, scan: scanned), laid.down
+          key, OverlayRegistration.edgeShift(laid.matches, edition: editionMain, scan: scannedMain), laid.down
         )
         if compare {
           compareRegistrationShift = computed
@@ -9081,17 +9127,29 @@ public enum ArtifactRuleComparison {
       }
       // The page's ratio of the edition's line widths to the print's, by
       // its main text: what each line's size is judged by (`sized`).
-      let ratio = StructurePairing.widthRatio(
-        StructurePairing.pair(edition: editionMain, scan: scanMain.map { $0.box }, leading: leading),
-        edition: editionMain, scan: scanMain.map { $0.box })
-      for (edition, scan, from, to, leading) in groups {
+      guard let mainMatches = StructurePairing.pair(edition: editionMain, scan: scannedMain, leading: leading) else {
+        setComparisonUnavailable(true, compare: compare, key: key)
+        return nil
+      }
+      let ratio = StructurePairing.widthRatio(mainMatches, edition: editionMain, scan: scannedMain)
+      for (groupIndex, (edition, scan, from, to, leading)) in groups.enumerated() {
         editionRowsAll += edition
         scanRowsAll += scan
         var editionState = [String](repeating: "within", count: edition.count)
         var scanState = [String](repeating: "within", count: scan.count)
-        for match in StructurePairing.pair(
-          edition: edition.map { moved($0, by: from) }, scan: scan.map { moved($0.box, by: to) }, leading: leading)
-        {
+        let groupMatches: [StructurePairing.Match]
+        if groupIndex == 0 {
+          groupMatches = mainMatches
+        } else {
+          guard let paired = StructurePairing.pair(
+            edition: edition.map { moved($0, by: from) }, scan: scan.map { moved($0.box, by: to) }, leading: leading)
+          else {
+            setComparisonUnavailable(true, compare: compare, key: key)
+            return nil
+          }
+          groupMatches = paired
+        }
+        for match in groupMatches {
           switch match {
           case .pair(let e, let s, _):
             // Paired from their own boxes, judged where each stands: a
@@ -9119,7 +9177,7 @@ public enum ArtifactRuleComparison {
       let drops = (textBlockElement ?? layer).querySelectorAll(".tei-drop-initial")
       if !drops.isEmpty, !editionMain.isEmpty, !scanMain.isEmpty {
         var mainPaired = [Int](repeating: -1, count: editionMain.count)
-        for match in StructurePairing.pair(edition: editionMain, scan: scanMain.map { $0.box }, leading: leading) {
+        for match in mainMatches {
           if case .pair(let e, let s, _) = match { mainPaired[e] = s }
         }
         var surfaceZones: [StructureRow] = []
@@ -9205,6 +9263,7 @@ public enum ArtifactRuleComparison {
       let showFrame = overlayRegistered && (overlayOn || overlayLeaving) && !reflowOn && !showParseDiff
       let shown = showFrame || showParseDiff
       if !shown {
+        setComparisonUnavailable(false, compare: false)
         guard structureDrawn else { return }
         structureDrawn = false
         for drawn in root.querySelectorAll(".artifact-markup .artifact-structure") {
@@ -9225,6 +9284,7 @@ public enum ArtifactRuleComparison {
     private func drawCompareStructure() {
       let shown = frameDiffOverlayActive && !reflowOn && compareHasParse && shownCompareFrame != nil
       if !shown {
+        setComparisonUnavailable(false, compare: true)
         guard compareStructureDrawn else { return }
         compareStructureDrawn = false
         for drawn in root.querySelectorAll(".artifact-compare-parse .artifact-structure") {
@@ -9236,6 +9296,7 @@ public enum ArtifactRuleComparison {
       guard let layer = shownCompareLayer(), hasParseContent(layer),
         let page = layer.closest(".tei-page"), overlayZone(in: page) != nil
       else {
+        setComparisonUnavailable(false, compare: true)
         guard compareStructureDrawn else { return }
         compareStructureDrawn = false
         for drawn in root.querySelectorAll(".artifact-compare-parse .artifact-structure") {
@@ -9251,6 +9312,14 @@ public enum ArtifactRuleComparison {
     private func drawFrameStructure(in layer: DOM.Element, page: DOM.Element, compare: Bool) {
       // The lines first: their registration (`registrationShift`) lays the figures too.
       let structure = currentStructure(compare: compare)
+      let unavailable = compare ? compareComparisonUnavailable : comparisonUnavailable
+      if unavailable {
+        if let stale = layer.querySelector(":scope > .artifact-structure") {
+          stale.remove()
+          stale.forgetIfDetached()
+        }
+        return
+      }
       let figures = figurePairs(layer, page: page, compare: compare)
       guard structure != nil || !figures.isEmpty else {
         if let stale = layer.querySelector(":scope > .artifact-structure") {
@@ -9396,6 +9465,7 @@ public enum ArtifactRuleComparison {
       let propHas = hasParseContent(layer)
       let prevHas = compareLayer.map { hasParseContent($0) } ?? false
       guard propHas || prevHas else {
+        setComparisonUnavailable(false, compare: false)
         if let stale = layer.querySelector(":scope > .artifact-structure") {
           stale.remove()
           stale.forgetIfDetached()
@@ -9712,8 +9782,10 @@ public enum ArtifactRuleComparison {
 
       var drawnBoxes: [(row: StructureRow, side: String, kind: String, state: String, index: Int)] = []
       var rowIdx = 0
+      var parseDiffUnavailable = false
 
       func compareGroup(propRoot: DOM.Element?, prevRoot: DOM.Element?) {
+        guard !parseDiffUnavailable else { return }
         let prop: (rows: [StructureRow], sigs: [String]) = propRoot.map {
           extractGroup(in: $0, box: propBox, scale: propScale)
         } ?? ([], [])
@@ -9722,7 +9794,11 @@ public enum ArtifactRuleComparison {
           return extractGroup(in: prevRoot, box: pb, scale: prevScale)
         }()
         let prevMapped = prevRaw.rows.map { mapPrev($0) }
-        for match in StructurePairing.pair(edition: prop.rows, scan: prevMapped, leading: leading) {
+        guard let matches = StructurePairing.pair(edition: prop.rows, scan: prevMapped, leading: leading) else {
+          parseDiffUnavailable = true
+          return
+        }
+        for match in matches {
           switch match {
           case .pair(let e, let s, _):
             let same = geoClose(prop.rows[e], prevMapped[s]) && stringEquals(prop.sigs[e], prevRaw.sigs[s])
@@ -9763,6 +9839,16 @@ public enum ArtifactRuleComparison {
           propRoot: propHas ? layer.querySelector(sel) : nil,
           prevRoot: prevHas ? compareLayer?.querySelector(sel) : nil)
       }
+
+      if parseDiffUnavailable {
+        setComparisonUnavailable(true, compare: false)
+        if let stale = layer.querySelector(":scope > .artifact-structure") {
+          stale.remove()
+          stale.forgetIfDetached()
+        }
+        return
+      }
+      setComparisonUnavailable(false, compare: false)
 
       // Visual boxes: figures, drop initials, rules (strictly matched within their own kind).
       let propVis = propHas ? extractVisualBoxes(in: layer, box: propBox, scale: propScale) : []

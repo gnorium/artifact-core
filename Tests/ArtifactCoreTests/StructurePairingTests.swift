@@ -78,33 +78,34 @@ final class StructurePairingTests: XCTestCase {
     XCTAssertTrue(StructurePairing.beside(noBaseline, moreOverlap))
   }
 
-  func testRowsInPlaceArePairedWithinTheTolerance() {
+  func testRowsInPlaceArePairedWithinTheTolerance() throws {
     let edition = [Self.row(0, 12), Self.row(20, 32), Self.row(40, 52)]
     let scan = [Self.row(1, 13), Self.row(21, 31), Self.row(39, 52)]
     XCTAssertEqual(
-      StructurePairing.pair(edition: edition, scan: scan, leading: Self.leading),
+      try XCTUnwrap(StructurePairing.pair(edition: edition, scan: scan, leading: Self.leading)),
       [.pair(edition: 0, scan: 0, within: true), .pair(edition: 1, scan: 1, within: true), .pair(edition: 2, scan: 2, within: true)])
   }
 
-  func testAPairPastAQuarterOfTheLeadingIsOff() {
+  func testAPairPastAQuarterOfTheLeadingIsOff() throws {
     // 6 > 20 / 4: a gap on another half-line step.
-    let matches = StructurePairing.pair(edition: [Self.row(0, 12), Self.row(26, 38)], scan: [Self.row(0, 12), Self.row(20, 32)], leading: Self.leading)
+    let matches = try XCTUnwrap(
+      StructurePairing.pair(edition: [Self.row(0, 12), Self.row(26, 38)], scan: [Self.row(0, 12), Self.row(20, 32)], leading: Self.leading))
     XCTAssertEqual(matches, [.pair(edition: 0, scan: 0, within: true), .pair(edition: 1, scan: 1, within: false)])
   }
 
-  func testALineThePrintHasAndTheEditionLacksIsMissing() {
+  func testALineThePrintHasAndTheEditionLacksIsMissing() throws {
     let edition = [Self.row(0, 12), Self.row(40, 52)]
     let scan = [Self.row(0, 12), Self.row(20, 32), Self.row(40, 52)]
     XCTAssertEqual(
-      StructurePairing.pair(edition: edition, scan: scan, leading: Self.leading),
+      try XCTUnwrap(StructurePairing.pair(edition: edition, scan: scan, leading: Self.leading)),
       [.pair(edition: 0, scan: 0, within: true), .missing(scan: 1), .pair(edition: 1, scan: 2, within: true)])
   }
 
-  func testALineTheEditionAddsIsExtra() {
+  func testALineTheEditionAddsIsExtra() throws {
     let edition = [Self.row(0, 12), Self.row(20, 32), Self.row(40, 52)]
     let scan = [Self.row(0, 12), Self.row(40, 52)]
     XCTAssertEqual(
-      StructurePairing.pair(edition: edition, scan: scan, leading: Self.leading),
+      try XCTUnwrap(StructurePairing.pair(edition: edition, scan: scan, leading: Self.leading)),
       [.pair(edition: 0, scan: 0, within: true), .extra(edition: 1), .pair(edition: 2, scan: 1, within: true)])
   }
 
@@ -186,11 +187,11 @@ final class StructureAlignmentTests: XCTestCase {
 /// A line's size, by the page's ratio of the edition's widths to the
 /// print's (user, 2026-10-28).
 final class StructureSizeTests: XCTestCase {
-  func testALineSetSmallerThanItsPrintIsOffItsStartWhereThePrintsIs() {
+  func testALineSetSmallerThanItsPrintIsOffItsStartWhereThePrintsIs() throws {
     let lines = (0..<5).map { StructureRow(left: 0, top: Double($0) * 20, right: 400, bottom: Double($0) * 20 + 12, em: 16) }
     let scans = lines.map { StructureRow(left: 0, top: $0.top, right: 380, bottom: $0.bottom) }
-    let ratio = StructurePairing.widthRatio(
-      StructurePairing.pair(edition: lines, scan: scans, leading: 20), edition: lines, scan: scans)
+    let matches = try XCTUnwrap(StructurePairing.pair(edition: lines, scan: scans, leading: 20))
+    let ratio = StructurePairing.widthRatio(matches, edition: lines, scan: scans)
     XCTAssertEqual(ratio, 400.0 / 380, accuracy: 1e-9)
     // "you this.": 285 wide in print, 215 in the edition, set at 0.74.
     let small = StructureRow(left: 0, top: 0, right: 215, bottom: 10, alignment: .left, em: 12)

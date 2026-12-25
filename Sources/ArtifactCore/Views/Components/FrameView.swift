@@ -125,6 +125,28 @@ internal struct CropInteractionState: Sendable {
     }
   }
 
+  /// Resizes the crop box along whichever axis has a non-zero keyboard delta,
+  /// leaving the untouched axis verbatim and never overflowing `frameWidth` or
+  /// `frameHeight` even near the bottom/right edge.
+  mutating func resizeByKey(
+    dx: Double, dy: Double, minStepX: Double, minStepY: Double, frameWidth: Double, frameHeight: Double
+  ) {
+    guard dx.isFinite, dy.isFinite, minStepX.isFinite, minStepY.isFinite,
+      frameWidth.isFinite, frameHeight.isFinite, frameWidth > 0, frameHeight > 0,
+      box.isValid
+    else { return }
+    if dx != 0 {
+      let maxW = max(0, frameWidth - box.x)
+      let minW = min(max(0, minStepX), maxW)
+      box.width = max(minW, min(maxW, box.width + dx))
+    }
+    if dy != 0 {
+      let maxH = max(0, frameHeight - box.y)
+      let minH = min(max(0, minStepY), maxH)
+      box.height = max(minH, min(maxH, box.height + dy))
+    }
+  }
+
   @discardableResult
   mutating func clear() -> Bool {
     let had = hasCommittedCrop || box.width > 0
@@ -1572,18 +1594,26 @@ internal struct CropInteractionState: Sendable {
       guard index >= 0, index * 2 + 1 < vertices.count else { return }
       endDrag()
       dragEditing = true
+      var moved = false
       viewport?.setAttribute(data("dragging"), "true")
       mouseMoveListener = window.addEventListener(.mousemove) { [self] e in
         guard index >= 0, index * 2 + 1 < vertices.count else { return }
         let point = framePoint(clientX: e.clientX, clientY: e.clientY)
+        let prevX = vertices[index * 2]
+        let prevY = vertices[index * 2 + 1]
         moveVertex(index, toX: point.x, y: point.y)
         guard index * 2 + 1 < vertices.count else { return }
-        onVertexEdit?(index, vertices[index * 2], vertices[index * 2 + 1], false)
+        if vertices[index * 2] != prevX || vertices[index * 2 + 1] != prevY {
+          moved = true
+        }
+        if moved {
+          onVertexEdit?(index, vertices[index * 2], vertices[index * 2 + 1], false)
+        }
       }
       mouseUpListener = window.addEventListener(.mouseup) { [self] _ in
         dragEditing = false
         endDrag()
-        guard index >= 0, index * 2 + 1 < vertices.count else { return }
+        guard moved, index >= 0, index * 2 + 1 < vertices.count else { return }
         onVertexEdit?(index, vertices[index * 2], vertices[index * 2 + 1], true)
       }
       blurListener = window.addEventListener("blur") { [self] _ in
@@ -1685,6 +1715,8 @@ internal struct CropInteractionState: Sendable {
         cropState.beginDrag(kind: dragKind, startX: start.x, startY: start.y, anchorX: ax, anchorY: ay)
       }
       dragEditing = editing
+      var moved = false
+      let startBox = cropBox1000
       viewport?.setAttribute(data("dragging"), "true")
       mouseMoveListener = window.addEventListener(.mousemove) { [self] e in
         let point = framePoint(clientX: e.clientX, clientY: e.clientY)
@@ -1699,18 +1731,30 @@ internal struct CropInteractionState: Sendable {
             cropW = abs(point.x - anchorX)
             cropH = abs(point.y - anchorY)
           }
+          let nextBox = cropBox1000
+          if nextBox.x != startBox.x || nextBox.y != startBox.y || nextBox.w != startBox.w || nextBox.h != startBox.h {
+            moved = true
+          }
         } else {
           cropState.updateDrag(
             pointX: point.x, pointY: point.y, frameWidth: Double(frameW), frameHeight: Double(frameH))
         }
         drawCrop()
-        if editing { reportRegion(done: false) }
+        if editing && moved { reportRegion(done: false) }
       }
       mouseUpListener = window.addEventListener(.mouseup) { [self] _ in
         if editing {
           dragEditing = false
           endDrag()
-          reportRegion(done: true)
+          if moved {
+            reportRegion(done: true)
+          } else if frameW > 0, frameH > 0 {
+            cropX = regionX * Double(frameW) / 1000
+            cropY = regionY * Double(frameH) / 1000
+            cropW = regionW * Double(frameW) / 1000
+            cropH = regionH * Double(frameH) / 1000
+            drawCrop()
+          }
         } else {
           let result = cropState.finishDrag(zoom: zoom)
           endDrag()
@@ -1763,11 +1807,12 @@ internal struct CropInteractionState: Sendable {
         let dx = stringEquals(key, "ArrowLeft") ? -stepX : stringEquals(key, "ArrowRight") ? stepX : 0
         let dy = stringEquals(key, "ArrowUp") ? -stepY : stringEquals(key, "ArrowDown") ? stepY : 0
         if shift {
-          cropW = max(stepX, min(Double(frameW) - cropX, cropW + dx))
-          cropH = max(stepY, min(Double(frameH) - cropY, cropH + dy))
+          cropState.resizeByKey(
+            dx: dx, dy: dy, minStepX: stepX, minStepY: stepY,
+            frameWidth: Double(frameW), frameHeight: Double(frameH))
         } else {
-          cropX = max(0, min(Double(frameW) - cropW, cropX + dx))
-          cropY = max(0, min(Double(frameH) - cropH, cropY + dy))
+          if dx != 0 { cropX = max(0, min(Double(frameW) - cropW, cropX + dx)) }
+          if dy != 0 { cropY = max(0, min(Double(frameH) - cropH, cropY + dy)) }
         }
       } else {
         return false

@@ -579,12 +579,14 @@
       // next tile: no seam of the copy beneath between them.
       let overlapX = column + 1 < pyramid.columns(scale: scale) ? scale : 0
       let overlapY = row + 1 < pyramid.rows(scale: scale) ? scale : 0
+      let (tileW, wOverflow) = box.width.addingReportingOverflow(overlapX)
+      let (tileH, hOverflow) = box.height.addingReportingOverflow(overlapY)
       ensure(
         Tile(
           key: key, rank: TilePyramid.scaled(frameW, by: scale), kind: .tile, health: health,
-          url: pyramid.tileURL(service: serviceID, scale: scale, column: column, row: row, format: imageFormat),
-          x: box.x, y: box.y, width: box.width + overlapX, height: box.height + overlapY, wholeWidth: 0,
-          isCopy: false))
+          url: pyramid.tileURL(service: serviceID, scale: scale, box: box, format: imageFormat),
+          x: box.x, y: box.y, width: wOverflow ? box.width : tileW, height: hOverflow ? box.height : tileH,
+          wholeWidth: 0, isCopy: false))
       return key
     }
 

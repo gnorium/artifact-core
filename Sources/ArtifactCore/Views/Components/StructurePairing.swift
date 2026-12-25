@@ -220,47 +220,104 @@ enum StructurePairing {
     }
   }
 
+  /// Upper bound on Needleman–Wunsch DP table cells (`(n + 1) * (m + 1)`).
+  /// At 2 bits per traceback cell this caps traceback storage at 256 KiB and
+  /// bounds CPU/memory safely on wasm32.
+  static let maxComparisonCells = 1_048_576
+
+  /// Outcome of aligning two row sequences under the DP cell budget.
+  enum Alignment: Equatable {
+    case paired([Match])
+    case unavailable
+  }
+
+  /// Returns `(editionCount + 1) * (scanCount + 1)` when non-negative,
+  /// overflow-free, and within `maxCells`; `nil` otherwise.
+  static func requiredCells(
+    editionCount: Int, scanCount: Int, maxCells: Int = maxComparisonCells
+  ) -> Int? {
+    guard editionCount >= 0, scanCount >= 0, maxCells > 0 else { return nil }
+    let rows = editionCount.addingReportingOverflow(1)
+    let cols = scanCount.addingReportingOverflow(1)
+    guard !rows.overflow, !cols.overflow else { return nil }
+    let cells = rows.partialValue.multipliedReportingOverflow(by: cols.partialValue)
+    guard !cells.overflow, cells.partialValue <= maxCells else { return nil }
+    return cells.partialValue
+  }
+
   /// The two structures' rows paired in order by dynamic programming
   /// (Needleman–Wunsch): a pair costs twice its baselines' distance
   /// (`seated`), a row left unpaired the body's leading (`leading`)—a row
-  /// off by a whole line is no pair of it. The matches top to bottom.
-  static func pair(edition: [StructureRow], scan: [StructureRow], leading: Double) -> [Match] {
+  /// off by a whole line is no pair of it. Uses rolling 1D cost rows (`O(m)`)
+  /// and a 2-bit packed flat traceback table (`(cells + 3) / 4` bytes),
+  /// returning `.unavailable` without allocating when dimensions overflow or
+  /// exceed `maxCells`. The matches read top to bottom.
+  static func align(
+    edition: [StructureRow], scan: [StructureRow], leading: Double,
+    maxCells: Int = maxComparisonCells
+  ) -> Alignment {
     let n = edition.count
     let m = scan.count
-    var cost = [[Double]](repeating: [Double](repeating: 0, count: m + 1), count: n + 1)
-    // 0: a pair, 1: an edition row alone, 2: a scan row alone.
-    var step = [[Int]](repeating: [Int](repeating: 0, count: m + 1), count: n + 1)
+    guard let totalCells = requiredCells(editionCount: n, scanCount: m, maxCells: maxCells) else {
+      return .unavailable
+    }
+    let cols = m + 1
+    var prev = [Double](repeating: 0, count: cols)
+    var curr = [Double](repeating: 0, count: cols)
+    // 2 bits per cell: 0 = pair, 1 = edition row alone, 2 = scan row alone.
+    let packedBytes = (totalCells >> 2) + ((totalCells & 3) != 0 ? 1 : 0)
+    var moves = [UInt8](repeating: 0, count: packedBytes)
     for i in 0...n {
+      let rowOffset = i * cols
       for j in 0...m {
-        if i == 0 && j == 0 { continue }
-        var best = Double.infinity
-        var move = 0
-        if i > 0 && j > 0 {
+        if i == 0 && j == 0 {
+          curr[0] = 0
+          continue
+        }
+        var best: Double
+        var move: UInt8
+        if i == 0 {
+          best = curr[j - 1] + leading
+          move = 2
+        } else if j == 0 {
+          best = prev[0] + leading
+          move = 1
+        } else {
           let a = edition[i - 1]
           let b = scan[j - 1]
-          best = cost[i - 1][j - 1] + 2 * abs(a.seated - b.seated)
+          best = prev[j - 1] + 2 * abs(a.seated - b.seated)
+          move = 0
+          let extraCost = prev[j] + leading
+          if extraCost < best {
+            best = extraCost
+            move = 1
+          }
+          let missingCost = curr[j - 1] + leading
+          if missingCost < best {
+            best = missingCost
+            move = 2
+          } else if move == 1, missingCost == best {
+            // Of two equally good, the lower row last, so the pairing reads
+            // top to bottom (gnorium-python `layout_measure.pair_lines`).
+            move = edition[i - 1].top >= scan[j - 1].top ? 1 : 2
+          }
         }
-        if i > 0, cost[i - 1][j] + leading < best {
-          best = cost[i - 1][j] + leading
-          move = 1
+        curr[j] = best
+        if move != 0 {
+          let cell = rowOffset + j
+          moves[cell >> 2] |= move << ((cell & 3) * 2)
         }
-        if j > 0, cost[i][j - 1] + leading < best {
-          best = cost[i][j - 1] + leading
-          move = 2
-        } else if i > 0, j > 0, move == 1, cost[i][j - 1] + leading == best {
-          // Of two equally good, the lower row last, so the pairing reads
-          // top to bottom (gnorium-python `layout_measure.pair_lines`).
-          move = edition[i - 1].top >= scan[j - 1].top ? 1 : 2
-        }
-        cost[i][j] = best
-        step[i][j] = move
       }
+      swap(&prev, &curr)
     }
     var matches: [Match] = []
+    matches.reserveCapacity(max(n, m))
     var i = n
     var j = m
     while i > 0 || j > 0 {
-      switch step[i][j] {
+      let cell = i * cols + j
+      let move = (moves[cell >> 2] >> ((cell & 3) * 2)) & 3
+      switch move {
       case 0:
         matches.append(.pair(edition: i - 1, scan: j - 1, within: within(edition[i - 1], scan[j - 1], leading: leading)))
         i -= 1
@@ -273,6 +330,15 @@ enum StructurePairing {
         j -= 1
       }
     }
-    return matches.reversed()
+    return .paired(matches.reversed())
+  }
+
+  /// Convenience wrapper over ``align(edition:scan:leading:maxCells:)`` returning
+  /// `nil` when comparison exceeds ``maxComparisonCells``.
+  static func pair(edition: [StructureRow], scan: [StructureRow], leading: Double) -> [Match]? {
+    switch align(edition: edition, scan: scan, leading: leading) {
+    case .paired(let matches): return matches
+    case .unavailable: return nil
+    }
   }
 }

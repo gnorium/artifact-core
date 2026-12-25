@@ -153,9 +153,10 @@ enum OverlayRegistration {
   /// baseline as well (Hamlet Q1 p. 37 and p. 58: laid a row low, each
   /// line's start and end its neighbor's). gnorium-python
   /// `layout_measure.registration_down`.
-  static func registrationDown(edition: [StructureRow], scan: [StructureRow], leading: Double)
-    -> (down: Double, matches: [StructurePairing.Match])
-  {
+  static func registrationDown(
+    edition: [StructureRow], scan: [StructureRow], leading: Double,
+    maxCells: Int = StructurePairing.maxComparisonCells
+  ) -> (down: Double, matches: [StructurePairing.Match])? {
     func lowered(_ by: Double) -> [StructureRow] {
       scan.map { row in
         var moved = row
@@ -165,7 +166,9 @@ enum OverlayRegistration {
         return moved
       }
     }
-    let matches = StructurePairing.pair(edition: edition, scan: scan, leading: leading)
+    guard case .paired(let matches) = StructurePairing.align(
+      edition: edition, scan: scan, leading: leading, maxCells: maxCells)
+    else { return nil }
     var paired = 0
     for match in matches { if case .pair = match { paired += 1 } }
     guard paired >= 3 else { return (0, matches) }
@@ -177,13 +180,18 @@ enum OverlayRegistration {
       // two starts is one place.
       var down = start
       var laid = lowered(down)
-      var found = StructurePairing.pair(edition: edition, scan: laid, leading: leading)
+      guard case .paired(var found) = StructurePairing.align(
+        edition: edition, scan: laid, leading: leading, maxCells: maxCells)
+      else { return nil }
       for _ in 0..<settlings {
         let shift = baselineShift(found, edition: edition, scan: laid)
         if abs(shift) < 1e-9 { break }
         down += shift
         laid = lowered(down)
-        found = StructurePairing.pair(edition: edition, scan: laid, leading: leading)
+        guard case .paired(let nextFound) = StructurePairing.align(
+          edition: edition, scan: laid, leading: leading, maxCells: maxCells)
+        else { return nil }
+        found = nextFound
       }
       let agree = agreeing(found, edition: edition, scan: laid, leading: leading)
       let cost = pairingCost(found, edition: edition, scan: laid, leading: leading)

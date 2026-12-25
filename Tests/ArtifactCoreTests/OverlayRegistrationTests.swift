@@ -207,24 +207,25 @@ final class OverlayRegistrationTests: XCTestCase {
   /// laid the scan the wrong way and paired every line with the next. The
   /// scan is laid where its rows pair at least cost: each with its own.
   /// gnorium-python `test_the_scan_is_laid_down_where_its_lines_pair_at_least_cost_never_a_row_off`.
-  func testTheScanIsLaidDownWhereItsRowsPairAtLeastCostNeverARowOff() {
+  func testTheScanIsLaidDownWhereItsRowsPairAtLeastCostNeverARowOff() throws {
     let leading = 20.0
     let scan = (0..<36).map { n in StructureRow(left: 10, top: 20 * Double(n), right: 30, bottom: 20 * Double(n) + 10) }
     let edition = (0..<36).map { n in
       StructureRow(
         left: 10, top: 20 * Double(n) + 9.4 + 0.13 * Double(n), right: 30, bottom: 20 * Double(n) + 19.4 + 0.13 * Double(n))
     }
-    let first = OverlayRegistration.baselineShift(
-      StructurePairing.pair(edition: edition, scan: scan, leading: leading), edition: edition, scan: scan)
+    let initialMatches = try XCTUnwrap(StructurePairing.pair(edition: edition, scan: scan, leading: leading))
+    let first = OverlayRegistration.baselineShift(initialMatches, edition: edition, scan: scan)
     XCTAssertLessThan(first, 0, "the median of the first pairing lays the scan the wrong way")
-    let laid = OverlayRegistration.registrationDown(edition: edition, scan: scan, leading: leading)
+    let laid = try XCTUnwrap(OverlayRegistration.registrationDown(edition: edition, scan: scan, leading: leading))
     XCTAssertGreaterThan(laid.down, 9.4)
     XCTAssertLessThan(laid.down, 14)
     var pairs: [[Int]] = []
     for match in laid.matches { if case .pair(let e, let s, _) = match { pairs.append([e, s]) } }
     XCTAssertEqual(pairs, (0..<36).map { [$0, $0] })
-    XCTAssertEqual(
-      OverlayRegistration.registrationDown(edition: Array(edition[0..<2]), scan: Array(scan[0..<2]), leading: leading).down, 0)
+    let shortLaid = try XCTUnwrap(
+      OverlayRegistration.registrationDown(edition: Array(edition[0..<2]), scan: Array(scan[0..<2]), leading: leading))
+    XCTAssertEqual(shortLaid.down, 0)
   }
 
   /// Hamlet Q1 p. 37 (2026-10-29): its lines a leading apart, the render
@@ -234,7 +235,7 @@ final class OverlayRegistrationTests: XCTestCase {
   /// is laid where the most rows agree with their partners, widths and
   /// all: each its own. gnorium-python
   /// `test_the_scan_is_laid_where_its_lines_agree_with_their_own_never_a_neighbor_s`.
-  func testTheScanIsLaidWhereItsRowsAgreeWithTheirOwnNeverANeighbors() {
+  func testTheScanIsLaidWhereItsRowsAgreeWithTheirOwnNeverANeighbors() throws {
     let leading = 1.26
     // Top, height, left, right, baseline (and the edition's type's em), in em.
     let editionRows: [[Double]] = [
@@ -322,7 +323,7 @@ final class OverlayRegistrationTests: XCTestCase {
       StructureRow(left: $0[2], top: $0[0], right: $0[3], bottom: $0[0] + $0[1], em: $0[5], baseline: $0[4])
     }
     let scan = scanRows.map { StructureRow(left: $0[2], top: $0[0], right: $0[3], bottom: $0[0] + $0[1], baseline: $0[4]) }
-    let laid = OverlayRegistration.registrationDown(edition: edition, scan: scan, leading: leading)
+    let laid = try XCTUnwrap(OverlayRegistration.registrationDown(edition: edition, scan: scan, leading: leading))
     XCTAssertLessThan(abs(laid.down), leading / 4)
     var pairs: [[Int]] = []
     for match in laid.matches { if case .pair(let e, let s, _) = match { pairs.append([e, s]) } }
@@ -337,14 +338,11 @@ final class OverlayRegistrationTests: XCTestCase {
         return moved
       }
     }
-    let start =
-      OverlayRegistration.baselineShift(
-        StructurePairing.pair(edition: edition, scan: scan, leading: leading), edition: edition, scan: scan) + leading
-    let lower =
-      start
-      + OverlayRegistration.baselineShift(
-        StructurePairing.pair(edition: edition, scan: lowered(start), leading: leading), edition: edition, scan: lowered(start))
-    let low = StructurePairing.pair(edition: edition, scan: lowered(lower), leading: leading)
+    let baseMatches = try XCTUnwrap(StructurePairing.pair(edition: edition, scan: scan, leading: leading))
+    let start = OverlayRegistration.baselineShift(baseMatches, edition: edition, scan: scan) + leading
+    let startMatches = try XCTUnwrap(StructurePairing.pair(edition: edition, scan: lowered(start), leading: leading))
+    let lower = start + OverlayRegistration.baselineShift(startMatches, edition: edition, scan: lowered(start))
+    let low = try XCTUnwrap(StructurePairing.pair(edition: edition, scan: lowered(lower), leading: leading))
     let here = lowered(laid.down)
     XCTAssertLessThan(
       OverlayRegistration.pairingCost(low, edition: edition, scan: lowered(lower), leading: leading),
