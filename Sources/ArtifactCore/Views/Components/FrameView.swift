@@ -612,6 +612,7 @@ internal struct CropInteractionState: Sendable {
     private var mouseUpListener: Int32 = -1
     private var blurListener: Int32 = -1
     private var dragEditing = false
+    private var dragMoved = false
     private var isClickable = false
     private var resizeHandle: Int32 = -1
     private var viewportListeners: [(type: StaticString, id: Int32)] = []
@@ -1594,7 +1595,7 @@ internal struct CropInteractionState: Sendable {
       guard index >= 0, index * 2 + 1 < vertices.count else { return }
       endDrag()
       dragEditing = true
-      var moved = false
+      dragMoved = false
       viewport?.setAttribute(data("dragging"), "true")
       mouseMoveListener = window.addEventListener(.mousemove) { [self] e in
         guard index >= 0, index * 2 + 1 < vertices.count else { return }
@@ -1604,13 +1605,14 @@ internal struct CropInteractionState: Sendable {
         moveVertex(index, toX: point.x, y: point.y)
         guard index * 2 + 1 < vertices.count else { return }
         if vertices[index * 2] != prevX || vertices[index * 2 + 1] != prevY {
-          moved = true
+          dragMoved = true
         }
-        if moved {
+        if dragMoved {
           onVertexEdit?(index, vertices[index * 2], vertices[index * 2 + 1], false)
         }
       }
       mouseUpListener = window.addEventListener(.mouseup) { [self] _ in
+        let moved = dragMoved
         dragEditing = false
         endDrag()
         guard moved, index >= 0, index * 2 + 1 < vertices.count else { return }
@@ -1715,7 +1717,7 @@ internal struct CropInteractionState: Sendable {
         cropState.beginDrag(kind: dragKind, startX: start.x, startY: start.y, anchorX: ax, anchorY: ay)
       }
       dragEditing = editing
-      var moved = false
+      dragMoved = false
       let startBox = cropBox1000
       viewport?.setAttribute(data("dragging"), "true")
       mouseMoveListener = window.addEventListener(.mousemove) { [self] e in
@@ -1733,17 +1735,18 @@ internal struct CropInteractionState: Sendable {
           }
           let nextBox = cropBox1000
           if nextBox.x != startBox.x || nextBox.y != startBox.y || nextBox.w != startBox.w || nextBox.h != startBox.h {
-            moved = true
+            dragMoved = true
           }
         } else {
           cropState.updateDrag(
             pointX: point.x, pointY: point.y, frameWidth: Double(frameW), frameHeight: Double(frameH))
         }
         drawCrop()
-        if editing && moved { reportRegion(done: false) }
+        if editing && dragMoved { reportRegion(done: false) }
       }
       mouseUpListener = window.addEventListener(.mouseup) { [self] _ in
         if editing {
+          let moved = dragMoved
           dragEditing = false
           endDrag()
           if moved {
@@ -1842,6 +1845,7 @@ internal struct CropInteractionState: Sendable {
       blurListener = -1
       let abortedEdit = dragEditing
       dragEditing = false
+      dragMoved = false
       viewport?.setAttribute(data("dragging"), "false")
       if abortedEdit { onEditCancel?() }
       if cropState.isDragging {
