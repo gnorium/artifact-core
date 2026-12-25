@@ -35,10 +35,21 @@
     /// `valueStart..<valueEnd` is the points value; the region is the box
     /// around them.
     var points: [Int] = []
+    /// Enclosing `<surface>` coordinate system (`0, 0, 1000, 1000` when
+    /// omitted or for `bbox`).
+    var surfaceULX: Double = 0
+    var surfaceULY: Double = 0
+    var surfaceLRX: Double = 1000
+    var surfaceLRY: Double = 1000
+    /// For a `<zone>` that writes `points`: its raw vertices in the enclosing
+    /// surface's coordinate space (`x y x y …`), preserved verbatim for
+    /// untouched vertices on single-vertex drags.
+    var rawPoints: [Double] = []
 
     init(
       x: Int, y: Int, width: Int, height: Int, valueStart: Int = -1, valueEnd: Int = -1, quote: UInt8 = 0,
-      points: [Int] = []
+      points: [Int] = [], surfaceULX: Double = 0, surfaceULY: Double = 0, surfaceLRX: Double = 1000,
+      surfaceLRY: Double = 1000, rawPoints: [Double] = []
     ) {
       self.points = points
       self.quote = quote
@@ -48,6 +59,11 @@
       self.height = height
       self.valueStart = valueStart
       self.valueEnd = valueEnd
+      self.surfaceULX = surfaceULX
+      self.surfaceULY = surfaceULY
+      self.surfaceLRX = surfaceLRX
+      self.surfaceLRY = surfaceLRY
+      self.rawPoints = rawPoints
     }
 
     /// Whether a bbox names it, so it can be edited where it is written.
@@ -62,15 +78,24 @@
     }
 
     /// What replaces `valueStart..<valueEnd` for a box of this region's
-    /// kind: a bbox's "x y w h", or a zone's four corners with the
-    /// attribute names between them kept, in its own quote.
+    /// kind: a bbox's "x y w h", a polygon's `points` in its surface's
+    /// coordinate space, or a zone's four corners with the attribute names
+    /// between them kept, in its own quote.
     func writing(x: Int, y: Int, width: Int, height: Int) -> String {
-      if !points.isEmpty { return MarkupRegion.pointsText(scaled(toX: x, y: y, width: width, height: height)) }
+      if !points.isEmpty || !rawPoints.isEmpty {
+        return MarkupRegion.rawPointsText(scaledRawPoints(toX: x, y: y, width: width, height: height))
+      }
       guard quote != 0 else { return MarkupRegion(x: x, y: y, width: width, height: height).bbox }
       let q = String(decoding: [quote], as: UTF8.self)
+      let ulx = editedSurfaceX(Double(x))
+      let uly = editedSurfaceY(Double(y))
+      let lrx = editedSurfaceX(Double(x + width))
+      let lry = editedSurfaceY(Double(y + height))
       return stringJoin(
-        [intToString(x), q, " uly=", q, intToString(y), q, " lrx=", q, intToString(x + width), q, " lry=", q,
-         intToString(y + height)], separator: "")
+        [
+          MarkupRegion.formatNumber(ulx), q, " uly=", q, MarkupRegion.formatNumber(uly), q, " lrx=", q,
+          MarkupRegion.formatNumber(lrx), q, " lry=", q, MarkupRegion.formatNumber(lry),
+        ], separator: "")
     }
 
     /// Its vertices with the box around them moved and resized to the given
@@ -88,15 +113,134 @@
       return out
     }
 
-    /// What replaces the points value when vertex `vertex` is dragged to
-    /// `px`, `py` (the others stay where they are).
-    func writing(vertex: Int, toX px: Int, y py: Int) -> String {
-      var moved = points
-      if vertex >= 0, vertex * 2 + 1 < moved.count {
-        moved[vertex * 2] = max(0, min(1000, px))
-        moved[vertex * 2 + 1] = max(0, min(1000, py))
+    /// Its vertices scaled to the normalized 0–1000 box `(nx, ny, nw, nh)` and
+    /// inverse-transformed into the enclosing surface's coordinate space.
+    private func scaledRawPoints(toX nx: Int, y ny: Int, width nw: Int, height nh: Int) -> [Double] {
+      if rawPoints.count >= 6 && rawPoints.count % 2 == 0 {
+        if nx == x && ny == y && nw == width && nh == height {
+          return rawPoints
+        }
+        var rawLeft = rawPoints[0]
+        var rawTop = rawPoints[1]
+        var rawRight = rawPoints[0]
+        var rawBottom = rawPoints[1]
+        var index = 2
+        while index + 1 < rawPoints.count {
+          rawLeft = min(rawLeft, rawPoints[index])
+          rawRight = max(rawRight, rawPoints[index])
+          rawTop = min(rawTop, rawPoints[index + 1])
+          rawBottom = max(rawBottom, rawPoints[index + 1])
+          index += 2
+        }
+        let rawW = rawRight - rawLeft
+        let rawH = rawBottom - rawTop
+        let targetLeft = rawSurfaceX(Double(nx))
+        let targetTop = rawSurfaceY(Double(ny))
+        let targetRight = rawSurfaceX(Double(nx + nw))
+        let targetBottom = rawSurfaceY(Double(ny + nh))
+        let targetW = targetRight - targetLeft
+        let targetH = targetBottom - targetTop
+        let roundX = MarkupRegion.isIntegerAxis(surfaceULX, surfaceLRX)
+        let roundY = MarkupRegion.isIntegerAxis(surfaceULY, surfaceLRY)
+        var out: [Double] = []
+        out.reserveCapacity(rawPoints.count)
+        var i = 0
+        while i + 1 < rawPoints.count {
+          let sxRaw = rawW > 0 ? targetLeft + (rawPoints[i] - rawLeft) * targetW / rawW : targetLeft
+          let syRaw = rawH > 0 ? targetTop + (rawPoints[i + 1] - rawTop) * targetH / rawH : targetTop
+          let sxClamped = max(surfaceULX, min(surfaceLRX, sxRaw))
+          let syClamped = max(surfaceULY, min(surfaceLRY, syRaw))
+          out.append(roundX ? sxClamped.rounded() : sxClamped)
+          out.append(roundY ? syClamped.rounded() : syClamped)
+          i += 2
+        }
+        return out
       }
-      return MarkupRegion.pointsText(moved)
+      let scaledNormalized = scaled(toX: nx, y: ny, width: nw, height: nh)
+      var out: [Double] = []
+      out.reserveCapacity(scaledNormalized.count)
+      var index = 0
+      while index + 1 < scaledNormalized.count {
+        out.append(editedSurfaceX(Double(scaledNormalized[index])))
+        out.append(editedSurfaceY(Double(scaledNormalized[index + 1])))
+        index += 2
+      }
+      return out
+    }
+
+    /// What replaces the points value when vertex `vertex` is dragged to
+    /// `px`, `py` (in normalized 0–1000 space); untouched vertices keep their
+    /// exact raw surface coordinates.
+    func writing(vertex: Int, toX px: Int, y py: Int) -> String {
+      var moved: [Double]
+      if !rawPoints.isEmpty {
+        moved = rawPoints
+      } else {
+        moved = []
+        moved.reserveCapacity(points.count)
+        var index = 0
+        while index + 1 < points.count {
+          moved.append(editedSurfaceX(Double(points[index])))
+          moved.append(editedSurfaceY(Double(points[index + 1])))
+          index += 2
+        }
+      }
+      if vertex >= 0, vertex * 2 + 1 < moved.count {
+        moved[vertex * 2] = editedSurfaceX(Double(px))
+        moved[vertex * 2 + 1] = editedSurfaceY(Double(py))
+      }
+      return MarkupRegion.rawPointsText(moved)
+    }
+
+    private func rawSurfaceX(_ normalizedX: Double) -> Double {
+      let clamped = max(0.0, min(1000.0, normalizedX))
+      guard surfaceLRX > surfaceULX else { return clamped }
+      let raw = surfaceULX + clamped * (surfaceLRX - surfaceULX) / 1000.0
+      return max(surfaceULX, min(surfaceLRX, raw))
+    }
+
+    private func rawSurfaceY(_ normalizedY: Double) -> Double {
+      let clamped = max(0.0, min(1000.0, normalizedY))
+      guard surfaceLRY > surfaceULY else { return clamped }
+      let raw = surfaceULY + clamped * (surfaceLRY - surfaceULY) / 1000.0
+      return max(surfaceULY, min(surfaceLRY, raw))
+    }
+
+    private func editedSurfaceX(_ normalizedX: Double) -> Double {
+      let raw = rawSurfaceX(normalizedX)
+      return MarkupRegion.isIntegerAxis(surfaceULX, surfaceLRX) ? raw.rounded() : raw
+    }
+
+    private func editedSurfaceY(_ normalizedY: Double) -> Double {
+      let raw = rawSurfaceY(normalizedY)
+      return MarkupRegion.isIntegerAxis(surfaceULY, surfaceLRY) ? raw.rounded() : raw
+    }
+
+    static func isIntegerAxis(_ low: Double, _ high: Double) -> Bool {
+      low.isFinite && high.isFinite && low == low.rounded() && high == high.rounded() && (high - low) >= 1000.0
+    }
+
+    /// Formats a surface coordinate without trailing `.0` on exact integers,
+    /// using Embedded-Swift-safe helpers only.
+    static func formatNumber(_ value: Double) -> String {
+      guard value.isFinite else { return "0" }
+      let clean = value == 0 ? 0.0 : value
+      if clean == clean.rounded() && abs(clean) <= maxCoordinate * 2 {
+        return intToString(Int(clean))
+      }
+      return doubleToString(clean)
+    }
+
+    /// Raw surface-space vertices as `points` writes them: "x,y x,y …".
+    static func rawPointsText(_ values: [Double]) -> String {
+      var pairs: [String] = []
+      var index = 0
+      while index + 1 < values.count {
+        pairs.append(
+          stringJoin([formatNumber(values[index]), ",", formatNumber(values[index + 1])], separator: ""))
+        index += 2
+      }
+      return stringJoin(pairs, separator: " ")
     }
 
     /// The box around vertices (x y x y …), as a region; nil for fewer
@@ -140,19 +284,26 @@
       let written = writtenZones(text)
       let zones = stringIsEmpty(written) ? zones : stringJoin([written, zones], separator: ";")
       var stack: [Tag] = []
-      var candidates: [Tag] = []
+      var surfaces: [(depth: Int, surface: Surface)] = []
+      var candidates: [(tag: Tag, depth: Int)] = []
       var onTag = false
       for tag in tags(text) {
         // Touching a tag, either side of it, is being on it.
         if caret >= tag.start && caret <= tag.end + 1 {
           switch tag.kind {
           case .open, .empty:
-            candidates = [tag] + stack.reversed()
+            candidates = [(tag, stack.count)]
+            var k = stack.count - 1
+            while k >= 0 {
+              candidates.append((stack[k], k))
+              k -= 1
+            }
           case .close:
-            if let index = stack.lastIndex(where: { sameName($0, tag, in: text) }) {
-              candidates = Array(stack[0...index].reversed())
-            } else {
-              candidates = stack.reversed()
+            let top = stack.lastIndex(where: { sameName($0, tag, in: text) }) ?? (stack.count - 1)
+            var k = top
+            while k >= 0 {
+              candidates.append((stack[k], k))
+              k -= 1
             }
           }
           onTag = true
@@ -160,23 +311,108 @@
         }
         if tag.start >= caret { break }
         switch tag.kind {
-        case .open: stack.append(tag)
+        case .open:
+          let depth = stack.count
+          stack.append(tag)
+          if isTag(tag, named: "surface", in: text) {
+            surfaces.append((depth, parseSurface(of: tag, in: text)))
+          }
         case .empty: break
         case .close:
           if let index = stack.lastIndex(where: { sameName($0, tag, in: text) }) {
             stack.removeSubrange(index..<stack.count)
+            while let last = surfaces.last, last.depth >= index {
+              surfaces.removeLast()
+            }
           }
         }
       }
-      if !onTag { candidates = stack.reversed() }
-      for tag in candidates {
-        switch named(by: tag, in: text, zones: zones) {
+      if !onTag {
+        var k = stack.count - 1
+        while k >= 0 {
+          candidates.append((stack[k], k))
+          k -= 1
+        }
+      }
+      for candidate in candidates {
+        let surface = enclosingSurface(forDepth: candidate.depth, in: surfaces)
+        switch named(by: candidate.tag, in: text, zones: zones, surface: surface) {
         case .nothing: continue
         case .invalid: return nil
         case .region(let region): return region
         }
       }
       return nil
+    }
+
+    // MARK: - Surface coordinate system
+
+    /// Upper bound on any facsimile coordinate (matches `TEIFacsimile.maxCoordinate`).
+    static let maxCoordinate: Double = 10_000_000
+    /// Minimum positive surface span to prevent division overflow.
+    static let minSpan: Double = 1e-6
+
+    struct Surface {
+      let ulx: Double
+      let uly: Double
+      let lrx: Double
+      let lry: Double
+      let isValid: Bool
+
+      static let standard = Surface(ulx: 0, uly: 0, lrx: 1000, lry: 1000, isValid: true)
+      static let invalid = Surface(ulx: 0, uly: 0, lrx: 0, lry: 0, isValid: false)
+    }
+
+    static func isBounded(_ value: Double) -> Bool {
+      value.isFinite && abs(value) <= maxCoordinate
+    }
+
+    static func validSpan(_ low: Double, _ high: Double) -> Double? {
+      guard isBounded(low), isBounded(high) else { return nil }
+      let span = high - low
+      guard span.isFinite, span >= minSpan, span <= maxCoordinate * 2 else { return nil }
+      return span
+    }
+
+    static func parseSurface(of tag: Tag, in text: [UInt8]) -> Surface {
+      let attributes = self.attributes(of: tag, in: text)
+      let ulxAttr = value(of: "ulx", in: attributes)
+      let ulyAttr = value(of: "uly", in: attributes)
+      let lrxAttr = value(of: "lrx", in: attributes)
+      let lryAttr = value(of: "lry", in: attributes)
+      if case .none = ulxAttr, case .none = ulyAttr, case .none = lrxAttr, case .none = lryAttr {
+        return .standard
+      }
+      guard let ulxVal = ulxAttr, let ulxVal, let ulx = coordinate(ulxVal.bytes),
+        let ulyVal = ulyAttr, let ulyVal, let uly = coordinate(ulyVal.bytes),
+        let lrxVal = lrxAttr, let lrxVal, let lrx = coordinate(lrxVal.bytes),
+        let lryVal = lryAttr, let lryVal, let lry = coordinate(lryVal.bytes),
+        validSpan(ulx, lrx) != nil, validSpan(uly, lry) != nil
+      else {
+        return .invalid
+      }
+      return Surface(ulx: ulx, uly: uly, lrx: lrx, lry: lry, isValid: true)
+    }
+
+    static func enclosingSurface(forDepth depth: Int, in surfaces: [(depth: Int, surface: Surface)]) -> Surface {
+      var i = surfaces.count - 1
+      while i >= 0 {
+        if surfaces[i].depth < depth { return surfaces[i].surface }
+        i -= 1
+      }
+      return .standard
+    }
+
+    static func isTag(_ tag: Tag, named target: StaticString, in text: [UInt8]) -> Bool {
+      target.withUTF8Buffer { buffer in
+        guard tag.nameEnd - tag.nameStart == buffer.count else { return false }
+        var offset = 0
+        while offset < buffer.count {
+          if text[tag.nameStart + offset] != buffer[offset] { return false }
+          offset += 1
+        }
+        return true
+      }
     }
 
     // MARK: - Tags
@@ -348,7 +584,7 @@
       case region(MarkupRegion)
     }
 
-    static func named(by tag: Tag, in text: [UInt8], zones: String) -> Named {
+    static func named(by tag: Tag, in text: [UInt8], zones: String, surface: Surface = .standard) -> Named {
       guard tag.kind != .close else { return .nothing }
       let attributes = self.attributes(of: tag, in: text)
       if let bbox = value(of: "bbox", in: attributes) {
@@ -365,11 +601,10 @@
         guard let facs, !facs.bytes.isEmpty, facs.bytes[0] == 35 else { return .nothing }  // "#"
         return referenced(String(decoding: facs.bytes[1...], as: UTF8.self), in: text, zones: zones)
       }
-      let name = String(decoding: text[tag.nameStart..<tag.nameEnd], as: UTF8.self)
-      guard stringEquals(name, "zone") else { return .nothing }
+      guard isTag(tag, named: "zone", in: text) else { return .nothing }
       // As it is written now (user, 2026-10-16): its corners, else its
       // points; listed by its id only where it writes neither.
-      if case .some(let own) = written(attributes) {
+      if case .some(let own) = written(attributes, surface: surface) {
         return editable(own, attributes, in: text)
       }
       // Geometry written elsewhere: a zone that points at another
@@ -396,19 +631,20 @@
       _ own: Named, _ attributes: [(name: [UInt8], value: Value?)], in text: [UInt8]
     ) -> Named {
       guard case .region(let region) = own else { return own }
-      if let span = cornersSpan(attributes, in: text) {
+      if region.rawPoints.isEmpty, let span = cornersSpan(attributes, in: text) {
         return .region(
           MarkupRegion(
             x: region.x, y: region.y, width: region.width, height: region.height, valueStart: span.start,
-            valueEnd: span.end, quote: span.quote))
+            valueEnd: span.end, quote: span.quote, surfaceULX: region.surfaceULX, surfaceULY: region.surfaceULY,
+            surfaceLRX: region.surfaceLRX, surfaceLRY: region.surfaceLRY))
       }
-      if let points = value(of: "points", in: attributes), let points,
-        let values = numbers(points.bytes.map { $0 == 44 ? 32 : $0 })
-      {
+      if !region.rawPoints.isEmpty, let points = value(of: "points", in: attributes), let points {
         return .region(
           MarkupRegion(
             x: region.x, y: region.y, width: region.width, height: region.height, valueStart: points.start,
-            valueEnd: points.start + points.bytes.count, points: values))
+            valueEnd: points.start + points.bytes.count, points: region.points, surfaceULX: region.surfaceULX,
+            surfaceULY: region.surfaceULY, surfaceLRX: region.surfaceLRX, surfaceLRY: region.surfaceLRY,
+            rawPoints: region.rawPoints))
       }
       return own
     }
@@ -417,13 +653,31 @@
     /// where it stands (a facsimile's zone in the same document); else the
     /// page's listed one, shown.
     static func referenced(_ id: String, in text: [UInt8], zones: String) -> Named {
-      for tag in tags(text) where tag.kind != .close {
-        let name = String(decoding: text[tag.nameStart..<tag.nameEnd], as: UTF8.self)
-        guard stringEquals(name, "zone") else { continue }
+      var stack: [Tag] = []
+      var surfaces: [(depth: Int, surface: Surface)] = []
+      for tag in tags(text) {
+        if tag.kind == .close {
+          if let index = stack.lastIndex(where: { sameName($0, tag, in: text) }) {
+            stack.removeSubrange(index..<stack.count)
+            while let last = surfaces.last, last.depth >= index {
+              surfaces.removeLast()
+            }
+          }
+          continue
+        }
+        let currentSurface = surfaces.last?.surface ?? .standard
+        if tag.kind == .open {
+          let depth = stack.count
+          stack.append(tag)
+          if isTag(tag, named: "surface", in: text) {
+            surfaces.append((depth, parseSurface(of: tag, in: text)))
+          }
+        }
+        guard isTag(tag, named: "zone", in: text) else { continue }
         let attributes = self.attributes(of: tag, in: text)
         guard let own = value(of: "xml:id", in: attributes), let own,
           stringEquals(String(decoding: own.bytes, as: UTF8.self), id),
-          case .some(let geometry) = written(attributes)
+          case .some(let geometry) = written(attributes, surface: currentSurface)
         else { continue }
         return editable(geometry, attributes, in: text)
       }
@@ -455,44 +709,118 @@
     }
 
     /// A zone's region as its tag writes it: its corners (`ulx uly lrx
-    /// lry`), else the box around its `points` ("x,y x,y …"); nil where it
-    /// writes neither.
-    static func written(_ attributes: [(name: [UInt8], value: Value?)]) -> Named? {
-      if let ulx = value(of: "ulx", in: attributes) {
-        guard let ulx, let left = numbers(ulx.bytes), left.count == 1,
-          let uly = value(of: "uly", in: attributes), let uly, let top = numbers(uly.bytes), top.count == 1,
-          let lrx = value(of: "lrx", in: attributes), let lrx, let right = numbers(lrx.bytes), right.count == 1,
-          let lry = value(of: "lry", in: attributes), let lry, let bottom = numbers(lry.bytes), bottom.count == 1
+    /// lry`), else the box around its `points` ("x,y x,y …"), validated
+    /// against `surface` and normalized into the 0–1000 display space; nil
+    /// where it writes neither.
+    static func written(
+      _ attributes: [(name: [UInt8], value: Value?)], surface: Surface = .standard
+    ) -> Named? {
+      if let ulxAttr = value(of: "ulx", in: attributes) {
+        guard surface.isValid,
+          let surfaceW = validSpan(surface.ulx, surface.lrx),
+          let surfaceH = validSpan(surface.uly, surface.lry),
+          let ulxAttr, let left = coordinate(ulxAttr.bytes),
+          let ulyAttr = value(of: "uly", in: attributes), let ulyAttr, let top = coordinate(ulyAttr.bytes),
+          let lrxAttr = value(of: "lrx", in: attributes), let lrxAttr, let right = coordinate(lrxAttr.bytes),
+          let lryAttr = value(of: "lry", in: attributes), let lryAttr, let bottom = coordinate(lryAttr.bytes)
         else { return .invalid }
-        return checked(x: left[0], y: top[0], width: right[0] - left[0], height: bottom[0] - top[0])
+        return checkedOnSurface(
+          left: left, top: top, right: right, bottom: bottom, surface: surface, surfaceW: surfaceW,
+          surfaceH: surfaceH)
       }
-      if let points = value(of: "points", in: attributes) {
+      if let pointsAttr = value(of: "points", in: attributes) {
         // Each pair's comma read as a space: "x y x y …".
-        guard let points,
-          let values = numbers(points.bytes.map { $0 == 44 ? 32 : $0 }), values.count >= 6, values.count % 2 == 0
+        guard surface.isValid,
+          let surfaceW = validSpan(surface.ulx, surface.lrx),
+          let surfaceH = validSpan(surface.uly, surface.lry),
+          let pointsAttr,
+          let rawValues = coordinates(pointsAttr.bytes.map { $0 == 44 ? 32 : $0 }),
+          rawValues.count >= 6, rawValues.count % 2 == 0
         else { return .invalid }
-        var left = values[0], top = values[1], right = values[0], bottom = values[1]
-        var index = 2
-        while index < values.count {
-          left = min(left, values[index]); right = max(right, values[index])
-          top = min(top, values[index + 1]); bottom = max(bottom, values[index + 1])
+        var left = rawValues[0]
+        var top = rawValues[1]
+        var right = rawValues[0]
+        var bottom = rawValues[1]
+        var normalizedPoints: [Int] = []
+        normalizedPoints.reserveCapacity(rawValues.count)
+        var index = 0
+        while index + 1 < rawValues.count {
+          let px = rawValues[index]
+          let py = rawValues[index + 1]
+          guard px >= surface.ulx, px <= surface.lrx, py >= surface.uly, py <= surface.lry else {
+            return .invalid
+          }
+          left = min(left, px)
+          right = max(right, px)
+          top = min(top, py)
+          bottom = max(bottom, py)
+          let nx = max(0, min(1000, Int(((px - surface.ulx) / surfaceW * 1000.0).rounded())))
+          let ny = max(0, min(1000, Int(((py - surface.uly) / surfaceH * 1000.0).rounded())))
+          normalizedPoints.append(nx)
+          normalizedPoints.append(ny)
           index += 2
         }
-        return checked(x: left, y: top, width: right - left, height: bottom - top)
+        return checkedOnSurface(
+          left: left, top: top, right: right, bottom: bottom, surface: surface, surfaceW: surfaceW,
+          surfaceH: surfaceH, points: normalizedPoints, rawPoints: rawValues)
       }
       return nil
+    }
+
+    static func checkedOnSurface(
+      left: Double, top: Double, right: Double, bottom: Double,
+      surface: Surface, surfaceW: Double, surfaceH: Double,
+      points: [Int] = [], rawPoints: [Double] = []
+    ) -> Named {
+      guard left >= surface.ulx, top >= surface.uly, right <= surface.lrx, bottom <= surface.lry,
+        right > left, bottom > top
+      else { return .invalid }
+      let normLeft = (left - surface.ulx) / surfaceW * 1000.0
+      let normTop = (top - surface.uly) / surfaceH * 1000.0
+      let normRight = (right - surface.ulx) / surfaceW * 1000.0
+      let normBottom = (bottom - surface.uly) / surfaceH * 1000.0
+      guard normLeft.isFinite, normTop.isFinite, normRight.isFinite, normBottom.isFinite else {
+        return .invalid
+      }
+      let x = max(0, min(999, Int(normLeft.rounded())))
+      let y = max(0, min(999, Int(normTop.rounded())))
+      let xEnd = max(x + 1, min(1000, Int(normRight.rounded())))
+      let yEnd = max(y + 1, min(1000, Int(normBottom.rounded())))
+      return .region(
+        MarkupRegion(
+          x: x, y: y, width: xEnd - x, height: yEnd - y, points: points,
+          surfaceULX: surface.ulx, surfaceULY: surface.uly, surfaceLRX: surface.lrx, surfaceLRY: surface.lry,
+          rawPoints: rawPoints))
     }
 
     /// The zones the code writes, each with an id and a region: "id x y w h"
     /// a ";", as a page's `data-zones` lists them.
     static func writtenZones(_ text: [UInt8]) -> String {
       var entries: [String] = []
-      for tag in tags(text) where tag.kind != .close {
-        let name = String(decoding: text[tag.nameStart..<tag.nameEnd], as: UTF8.self)
-        guard stringEquals(name, "zone") else { continue }
+      var stack: [Tag] = []
+      var surfaces: [(depth: Int, surface: Surface)] = []
+      for tag in tags(text) {
+        if tag.kind == .close {
+          if let index = stack.lastIndex(where: { sameName($0, tag, in: text) }) {
+            stack.removeSubrange(index..<stack.count)
+            while let last = surfaces.last, last.depth >= index {
+              surfaces.removeLast()
+            }
+          }
+          continue
+        }
+        let currentSurface = surfaces.last?.surface ?? .standard
+        if tag.kind == .open {
+          let depth = stack.count
+          stack.append(tag)
+          if isTag(tag, named: "surface", in: text) {
+            surfaces.append((depth, parseSurface(of: tag, in: text)))
+          }
+        }
+        guard isTag(tag, named: "zone", in: text) else { continue }
         let attributes = self.attributes(of: tag, in: text)
         guard let id = value(of: "xml:id", in: attributes), let id, !id.bytes.isEmpty,
-          case .some(.region(let region)) = written(attributes)
+          case .some(.region(let region)) = written(attributes, surface: currentSurface)
         else { continue }
         entries.append(stringJoin(
           [String(decoding: id.bytes, as: UTF8.self), intToString(region.x), intToString(region.y),
@@ -589,6 +917,31 @@
         }
       }
       if current >= 0 { values.append(current) }
+      return values
+    }
+
+    /// One finite, bounded coordinate from an attribute's bytes; nil for
+    /// anything else.
+    static func coordinate(_ bytes: [UInt8]) -> Double? {
+      guard let values = coordinates(bytes), values.count == 1 else { return nil }
+      return values[0]
+    }
+
+    /// Space-separated finite, bounded coordinates; nil for any invalid token.
+    static func coordinates(_ bytes: [UInt8]) -> [Double]? {
+      var values: [Double] = []
+      let count = bytes.count
+      var i = 0
+      while i < count {
+        while i < count, isSpace(bytes[i]) { i += 1 }
+        let start = i
+        while i < count, !isSpace(bytes[i]) { i += 1 }
+        if i > start {
+          let token = String(decoding: bytes[start..<i], as: UTF8.self)
+          guard let value = parseDouble(token), isBounded(value) else { return nil }
+          values.append(value)
+        }
+      }
       return values
     }
   }

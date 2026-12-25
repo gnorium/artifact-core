@@ -1,3 +1,141 @@
+/// Pure, platform-independent state machine for crop-box pointer gestures on
+/// ``FrameView``: tracks the visible rectangle, the committed crop state, and
+/// the pre-gesture snapshot so click-to-clear and `blur`/abort never let the
+/// visible box diverge from what the host holds.
+internal struct CropInteractionState: Sendable {
+  struct Rect: Equatable, Sendable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+
+    static let zero = Rect(x: 0, y: 0, width: 0, height: 0)
+
+    var isValid: Bool {
+      x.isFinite && y.isFinite && width.isFinite && height.isFinite && width > 0 && height > 0
+    }
+  }
+
+  enum DragKind: Equatable, Sendable {
+    case draw
+    case move
+    case resize
+  }
+
+  enum FinishResult: Equatable, Sendable {
+    /// A valid crop completed and committed; caller should draw and emit it.
+    case commit(Rect)
+    /// The gesture ended below the minimum screen size and cleared the crop;
+    /// `emitClear` is `true` whenever a crop had been committed or visible.
+    case clear(emitClear: Bool)
+  }
+
+  enum AbortResult: Equatable, Sendable {
+    /// No crop drag was active.
+    case none
+    /// Restored the previously committed crop rectangle; caller should redraw.
+    case restored(Rect)
+    /// No valid prior crop existed; cleared visual and committed state.
+    /// `emitClear` is `true` whenever a clear event should be emitted.
+    case cleared(emitClear: Bool)
+  }
+
+  /// Current visible rectangle in image pixels (`width == 0` when hidden).
+  var box: Rect = .zero
+  /// Whether a non-empty crop has been emitted to the host and not yet cleared.
+  var hasCommittedCrop: Bool = false
+  /// The committed crop saved on drag start, restored if the drag is aborted.
+  var previousCrop: Rect? = nil
+  /// Active crop gesture, or `nil` when idle.
+  var activeDrag: DragKind? = nil
+  /// Anchor point in image pixels for the active drag.
+  var anchorX: Double = 0
+  var anchorY: Double = 0
+  /// Drag start point in image pixels.
+  var startX: Double = 0
+  var startY: Double = 0
+
+  var isDragging: Bool { activeDrag != nil }
+
+  mutating func beginDrag(
+    kind: DragKind, startX: Double, startY: Double, anchorX: Double, anchorY: Double
+  ) {
+    previousCrop = (hasCommittedCrop && box.isValid) ? box : nil
+    activeDrag = kind
+    self.startX = startX
+    self.startY = startY
+    self.anchorX = anchorX
+    self.anchorY = anchorY
+    switch kind {
+    case .draw:
+      box = Rect(x: startX, y: startY, width: 0, height: 0)
+    case .move, .resize:
+      break
+    }
+  }
+
+  mutating func updateDrag(pointX: Double, pointY: Double, frameWidth: Double, frameHeight: Double) {
+    guard let kind = activeDrag,
+      pointX.isFinite, pointY.isFinite, frameWidth.isFinite, frameHeight.isFinite,
+      frameWidth > 0, frameHeight > 0
+    else { return }
+    let px = max(0, min(frameWidth, pointX))
+    let py = max(0, min(frameHeight, pointY))
+    switch kind {
+    case .move:
+      box.x = max(0, min(frameWidth - box.width, anchorX + px - startX))
+      box.y = max(0, min(frameHeight - box.height, anchorY + py - startY))
+    case .resize, .draw:
+      box.x = min(anchorX, px)
+      box.y = min(anchorY, py)
+      box.width = abs(px - anchorX)
+      box.height = abs(py - anchorY)
+    }
+  }
+
+  mutating func finishDrag(zoom: Double, minimumScreenPixels: Double = 4) -> FinishResult {
+    activeDrag = nil
+    previousCrop = nil
+    guard zoom.isFinite, zoom > 0, box.isValid,
+      box.width * zoom >= minimumScreenPixels, box.height * zoom >= minimumScreenPixels
+    else {
+      let emitClear = clear()
+      return .clear(emitClear: emitClear)
+    }
+    hasCommittedCrop = true
+    return .commit(box)
+  }
+
+  mutating func abortDrag() -> AbortResult {
+    guard activeDrag != nil else { return .none }
+    activeDrag = nil
+    if let prev = previousCrop, prev.isValid {
+      previousCrop = nil
+      box = prev
+      return .restored(prev)
+    }
+    previousCrop = nil
+    let emitClear = clear()
+    return .cleared(emitClear: emitClear)
+  }
+
+  mutating func markCommitted() {
+    if box.isValid {
+      hasCommittedCrop = true
+    }
+  }
+
+  @discardableResult
+  mutating func clear() -> Bool {
+    let had = hasCommittedCrop || box.width > 0
+    hasCommittedCrop = false
+    previousCrop = nil
+    activeDrag = nil
+    box = .zero
+    return had
+  }
+}
+
 #if SERVER
   import CSSBuilder
   import DesignTokens
@@ -460,10 +598,23 @@
     /// an attached image), the box in image pixels (width 0: none), the
     /// corner a drag started from, and its element over the image.
     private var cropping = false
-    private var cropX: Double = 0
-    private var cropY: Double = 0
-    private var cropW: Double = 0
-    private var cropH: Double = 0
+    private var cropState = CropInteractionState()
+    private var cropX: Double {
+      get { cropState.box.x }
+      set { cropState.box.x = newValue }
+    }
+    private var cropY: Double {
+      get { cropState.box.y }
+      set { cropState.box.y = newValue }
+    }
+    private var cropW: Double {
+      get { cropState.box.width }
+      set { cropState.box.width = newValue }
+    }
+    private var cropH: Double {
+      get { cropState.box.height }
+      set { cropState.box.height = newValue }
+    }
     private var cropStartX: Double = 0
     private var cropStartY: Double = 0
     private var cropBox: DOM.Element?
@@ -513,8 +664,7 @@
     var onEditCancel: (() -> Void)?
     /// What a drag on the box does: draws a new one, moves it, or resizes
     /// it from the corner it holds still (`anchorX`, `anchorY`).
-    private enum CropDrag { case draw, move, resize }
-    private var cropDrag = CropDrag.draw
+    private var cropDrag = CropInteractionState.DragKind.draw
     private var anchorX: Double = 0
     private var anchorY: Double = 0
 
@@ -1321,9 +1471,9 @@
 
     /// The box taken away, and said so.
     func clearCrop() {
-      let had = cropW > 0
-      cropW = 0
-      cropH = 0
+      let wasCropDragging = cropState.isDragging
+      let had = cropState.clear()
+      if wasCropDragging { endDrag() }
       drawCrop()
       if had { onCrop?(serviceID) }
     }
@@ -1343,6 +1493,8 @@
     private func reportCrop() {
       guard cropW > 0, cropH > 0 else { return }
       let box = cropBox1000
+      guard box.w > 0, box.h > 0 else { return }
+      cropState.markCommitted()
       onCrop?(stringJoin([serviceID, intToString(box.x), intToString(box.y), intToString(box.w), intToString(box.h)],
         separator: " "))
     }
@@ -1500,54 +1652,76 @@
     private func beginCrop(clientX: Double, clientY: Double, part: String) {
       endDrag()
       let start = framePoint(clientX: clientX, clientY: clientY)
+      let dragKind: CropInteractionState.DragKind
+      let ax: Double
+      let ay: Double
+      if stringEquals(part, "move") {
+        dragKind = .move
+        ax = cropX
+        ay = cropY
+      } else if !stringIsEmpty(part) {
+        dragKind = .resize
+        // The corner across from the one held stays put.
+        ax = stringEndsWith(part, "w") ? cropX + cropW : cropX
+        ay = stringStartsWith(part, "n") ? cropY + cropH : cropY
+      } else {
+        dragKind = .draw
+        ax = start.x
+        ay = start.y
+      }
       cropStartX = start.x
       cropStartY = start.y
-      if stringEquals(part, "move") {
-        cropDrag = .move
-        anchorX = cropX
-        anchorY = cropY
-      } else if !stringIsEmpty(part) {
-        cropDrag = .resize
-        // The corner across from the one held stays put.
-        anchorX = stringEndsWith(part, "w") ? cropX + cropW : cropX
-        anchorY = stringStartsWith(part, "n") ? cropY + cropH : cropY
+      cropDrag = dragKind
+      anchorX = ax
+      anchorY = ay
+      if editing {
+        if case .draw = dragKind {
+          cropX = start.x
+          cropY = start.y
+          cropW = 0
+          cropH = 0
+        }
       } else {
-        cropDrag = .draw
-        anchorX = start.x
-        anchorY = start.y
-        cropX = start.x
-        cropY = start.y
-        cropW = 0
-        cropH = 0
+        cropState.beginDrag(kind: dragKind, startX: start.x, startY: start.y, anchorX: ax, anchorY: ay)
       }
       dragEditing = editing
       viewport?.setAttribute(data("dragging"), "true")
       mouseMoveListener = window.addEventListener(.mousemove) { [self] e in
         let point = framePoint(clientX: e.clientX, clientY: e.clientY)
-        switch cropDrag {
-        case .move:
-          cropX = max(0, min(Double(frameW) - cropW, anchorX + point.x - cropStartX))
-          cropY = max(0, min(Double(frameH) - cropH, anchorY + point.y - cropStartY))
-        case .resize, .draw:
-          cropX = min(anchorX, point.x)
-          cropY = min(anchorY, point.y)
-          cropW = abs(point.x - anchorX)
-          cropH = abs(point.y - anchorY)
+        if editing {
+          switch cropDrag {
+          case .move:
+            cropX = max(0, min(Double(frameW) - cropW, anchorX + point.x - cropStartX))
+            cropY = max(0, min(Double(frameH) - cropH, anchorY + point.y - cropStartY))
+          case .resize, .draw:
+            cropX = min(anchorX, point.x)
+            cropY = min(anchorY, point.y)
+            cropW = abs(point.x - anchorX)
+            cropH = abs(point.y - anchorY)
+          }
+        } else {
+          cropState.updateDrag(
+            pointX: point.x, pointY: point.y, frameWidth: Double(frameW), frameHeight: Double(frameH))
         }
         drawCrop()
         if editing { reportRegion(done: false) }
       }
       mouseUpListener = window.addEventListener(.mouseup) { [self] _ in
-        dragEditing = false
-        endDrag()
         if editing {
+          dragEditing = false
+          endDrag()
           reportRegion(done: true)
-        } else if cropW * zoom < 4 || cropH * zoom < 4 {
-          // A click, or a sliver under four screen pixels, draws no box.
-          clearCrop()
         } else {
-          drawCrop()
-          reportCrop()
+          let result = cropState.finishDrag(zoom: zoom)
+          endDrag()
+          switch result {
+          case .clear(let emitClear):
+            drawCrop()
+            if emitClear { onCrop?(serviceID) }
+          case .commit:
+            drawCrop()
+            reportCrop()
+          }
         }
       }
       blurListener = window.addEventListener("blur") { [self] _ in
@@ -1582,7 +1756,7 @@
         cropW = Double(frameW) / 2
         cropH = Double(frameH) / 2
       } else if stringEquals(key, "Delete") || stringEquals(key, "Backspace") || stringEquals(key, "Escape") {
-        guard cropW > 0 else { return false }
+        guard cropW > 0 || cropState.hasCommittedCrop else { return false }
         clearCrop()
         return true
       } else if cropW > 0, stringStartsWith(key, "Arrow") {
@@ -1625,6 +1799,17 @@
       dragEditing = false
       viewport?.setAttribute(data("dragging"), "false")
       if abortedEdit { onEditCancel?() }
+      if cropState.isDragging {
+        switch cropState.abortDrag() {
+        case .none:
+          break
+        case .restored:
+          drawCrop()
+        case .cleared(let emitClear):
+          drawCrop()
+          if emitClear { onCrop?(serviceID) }
+        }
+      }
     }
 
     /// A single-finger touch pan in progress on the viewport.
