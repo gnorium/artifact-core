@@ -2345,12 +2345,30 @@
   /// for it meanwhile. An answer that read nothing this time
   /// (`ArtifactManifest.CanvasSwitch.pending`: no answer, unread, too many
   /// reads) is not kept: the next ask, a reader's retry, reads again.
+  /// Every in-flight read has a bounded deadline so a stalled fetch drains
+  /// waiting subscribers cleanly, skips detached subscribers, and permits
+  /// subsequent retries instead of blocking indefinitely.
   enum ManifestReads {
     private static let maxEntries = 32
     private static let maxBytes = 8 * 1024 * 1024
+    private static let timeoutMs: Double = 30_000
+
+    struct Subscriber {
+      let isAlive: @Sendable () -> Bool
+      let deliver: @Sendable (String?) -> Void
+    }
+
+    struct WaitingEntry {
+      let id: Int
+      let url: String
+      var timerID: Int32
+      var subscribers: [Subscriber]
+    }
+
     nonisolated(unsafe) static var answers: [(url: String, json: String)] = []
     nonisolated(unsafe) static var totalBytes = 0
-    nonisolated(unsafe) static var waiting: [(url: String, callbacks: [@Sendable (String?) -> Void])] = []
+    nonisolated(unsafe) static var nextRequestID = 0
+    nonisolated(unsafe) static var waiting: [WaitingEntry] = []
 
     static func forget(_ url: String) {
       if let at = answers.firstIndex(where: { stringEquals($0.url, url) }) {
@@ -2359,40 +2377,63 @@
       }
     }
 
-    static func read(_ url: String, _ callback: @escaping @Sendable (String?) -> Void) {
+    static func read(
+      _ url: String,
+      isAlive: @escaping @Sendable () -> Bool = { true },
+      _ callback: @escaping @Sendable (String?) -> Void
+    ) {
       if let at = answers.firstIndex(where: { stringEquals($0.url, url) }) {
         let kept = answers.remove(at: at)
         answers.append(kept)
-        callback(kept.json)
+        if isAlive() { callback(kept.json) }
         return
       }
       if let at = waiting.firstIndex(where: { stringEquals($0.url, url) }) {
-        waiting[at].callbacks.append(callback)
+        waiting[at].subscribers.removeAll { !$0.isAlive() }
+        waiting[at].subscribers.append(Subscriber(isAlive: isAlive, deliver: callback))
         return
       }
-      waiting.append((url: url, callbacks: [callback]))
+      nextRequestID += 1
+      let requestID = nextRequestID
+      let timerID = window.setTimeout(timeoutMs) {
+        Self.complete(requestID: requestID, url: url, json: nil)
+      }
+      waiting.append(
+        WaitingEntry(
+          id: requestID,
+          url: url,
+          timerID: timerID,
+          subscribers: [Subscriber(isAlive: isAlive, deliver: callback)]
+        )
+      )
       window.fetch(url) { response in
-        let json = response.jsonString
-        var callbacks: [@Sendable (String?) -> Void] = []
-        if let at = waiting.firstIndex(where: { stringEquals($0.url, url) }) {
-          callbacks = waiting[at].callbacks
-          waiting.remove(at: at)
-        }
-        if ArtifactManifest.parse(json).canvasSwitch != .pending {
-          let bytes = json.utf8.count
-          if bytes <= maxBytes {
-            if let existing = answers.firstIndex(where: { stringEquals($0.url, url) }) {
-              totalBytes -= answers[existing].json.utf8.count
-              answers.remove(at: existing)
-            }
-            while !answers.isEmpty && (answers.count >= maxEntries || totalBytes + bytes > maxBytes) {
-              totalBytes -= answers.removeFirst().json.utf8.count
-            }
-            answers.append((url: url, json: json))
-            totalBytes += bytes
+        Self.complete(requestID: requestID, url: url, json: response.jsonString)
+      }
+    }
+
+    private static func complete(requestID: Int, url: String, json: String?) {
+      guard let at = waiting.firstIndex(where: { $0.id == requestID }) else { return }
+      let entry = waiting.remove(at: at)
+      if entry.timerID >= 0 {
+        window.clearTimeout(entry.timerID)
+      }
+      if let json, ArtifactManifest.parse(json).canvasSwitch != .pending {
+        let bytes = json.utf8.count
+        if bytes <= maxBytes {
+          if let existing = answers.firstIndex(where: { stringEquals($0.url, url) }) {
+            totalBytes -= answers[existing].json.utf8.count
+            answers.remove(at: existing)
           }
+          while !answers.isEmpty && (answers.count >= maxEntries || totalBytes + bytes > maxBytes) {
+            totalBytes -= answers.removeFirst().json.utf8.count
+          }
+          answers.append((url: url, json: json))
+          totalBytes += bytes
         }
-        for each in callbacks { each(json) }
+      }
+      for subscriber in entry.subscribers {
+        guard subscriber.isAlive() else { continue }
+        subscriber.deliver(json)
       }
     }
   }
@@ -7108,7 +7149,10 @@
       manifestGeneration &+= 1
       let generation = manifestGeneration
       // Read once a page, whichever reader asks first (`ManifestReads`).
-      ManifestReads.read(url) { [self] jsonStr in
+      ManifestReads.read(
+        url,
+        isAlive: { [self] in self.isInDocument && self.manifestGeneration == generation }
+      ) { [self] jsonStr in
         guard self.isInDocument, self.manifestGeneration == generation else { return }
         let manifest = ArtifactManifest.parse(jsonStr)
         let firstAttempt = manifestRetries == 0
@@ -8110,8 +8154,11 @@
         if e.metaKey || e.ctrlKey { return }
         let key = e.key
         if stringEquals(key, "Escape") {
-          if let input = pageInput as? HTML.HTMLInputElement {
-            input.value = "\(frameIndex + 1)"
+          let currentPage = intToString(frameIndex + 1)
+          if let input = pageInput as? HTML.HTMLInputElement, !stringEquals(input.value, currentPage) {
+            input.value = currentPage
+            e.preventDefault()
+            e.stopPropagation()
           }
           return
         }
@@ -8199,11 +8246,17 @@
 
     private func hasExternalOpenModal() -> Bool {
       for dialog in document.querySelectorAll("dialog[open]")
-      where !root.contains(dialog) && !dialog.contains(root) {
+      where !dialog.contains(root) {
         return true
       }
-      for sheet in document.querySelectorAll(".dialog-sheet[data-open='true']")
-      where !root.contains(sheet) && !sheet.contains(root) {
+      for sheet in SheetMotion.openDialogSheets()
+      where !sheet.contains(root) {
+        return true
+      }
+      if let searchMenu = document.querySelector("[data-search-menu='true']"),
+        SheetMotion.isOpen(searchMenu),
+        !searchMenu.contains(root)
+      {
         return true
       }
       return false
@@ -8214,6 +8267,7 @@
         "button:not([disabled]), a[href], area[href], summary, input:not([disabled]):not([type=\"hidden\"]), select:not([disabled]), textarea:not([disabled]), [contenteditable]:not([contenteditable=\"false\"]), [tabindex]:not([tabindex=\"-1\"])"
       ).filter { el in
         if el.closest("[hidden], [inert]") != nil { return false }
+        if el.closest("[data-sheet-covered='true']") != nil && el.closest(".dialog-sheet") == nil { return false }
         if let rect = el.getBoundingClientRect(), rect.width == 0 && rect.height == 0 { return false }
         return true
       }
