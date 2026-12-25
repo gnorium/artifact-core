@@ -127,10 +127,18 @@ struct ArtifactManifest {
           blank = stringEquals(raw, "true")
         }
       }
+      // Zero or negative canvas dimensions cannot be rendered; normalize them
+      // as an unavailable (blank) image while preserving page order and label.
+      let validDimensions = width > 0 && height > 0
       manifest.pages.append(
         Page(
-          serviceID: id, width: width, height: height, label: label,
-          images: pageImages, live: live, blank: blank))
+          serviceID: id,
+          width: validDimensions ? width : 0,
+          height: validDimensions ? height : 0,
+          label: label,
+          images: validDimensions ? pageImages : [],
+          live: validDimensions ? live : false,
+          blank: blank || !validDimensions))
     }
     if manifest.pages.isEmpty {
       manifest.error = errorText

@@ -191,8 +191,8 @@
       let nameEnd: Int
     }
 
-    /// The element tags of the text, in order; comments, declarations and
-    /// processing instructions passed over.
+    /// The element tags of the text, in order; comments, CDATA sections,
+    /// declarations and processing instructions passed over.
     static func tags(_ text: [UInt8]) -> [Tag] {
       var found: [Tag] = []
       let count = text.count
@@ -203,18 +203,90 @@
           continue
         }
         let next = i + 1 < count ? text[i + 1] : 0
-        if next == 33 || next == 63 {  // "!" or "?"
-          let comment = i + 3 < count && text[i + 2] == 45 && text[i + 3] == 45
+        if next == 63 {  // "?" — processing instruction: scan through "?>"
           var j = i + 2
-          while j < count {
-            if comment {
-              if text[j] == 62 && text[j - 1] == 45 && text[j - 2] == 45 && j - 2 > i + 3 { break }
-            } else if text[j] == 62 {
+          var resume = count
+          while j + 1 < count {
+            if text[j] == 63 && text[j + 1] == 62 {  // "?>"
+              resume = j + 2
               break
             }
             j += 1
           }
-          i = j + 1
+          i = resume
+          continue
+        }
+        if next == 33 {  // "!" — comment, CDATA section, or declaration
+          if i + 3 < count, text[i + 2] == 45, text[i + 3] == 45 {  // "<!--"
+            var j = i + 4
+            var resume = count
+            while j + 2 < count {
+              if text[j] == 45 && text[j + 1] == 45 && text[j + 2] == 62 {  // "-->"
+                resume = j + 3
+                break
+              }
+              j += 1
+            }
+            i = resume
+            continue
+          }
+          if i + 8 < count,
+            text[i + 2] == 91, text[i + 3] == 67, text[i + 4] == 68, text[i + 5] == 65,
+            text[i + 6] == 84, text[i + 7] == 65, text[i + 8] == 91  // "<![CDATA["
+          {
+            var j = i + 9
+            var resume = count
+            while j + 2 < count {
+              if text[j] == 93 && text[j + 1] == 93 && text[j + 2] == 62 {  // "]]>"
+                resume = j + 3
+                break
+              }
+              j += 1
+            }
+            i = resume
+            continue
+          }
+          // Declaration (e.g. <!DOCTYPE ...>, <!ENTITY ...>): quote- and
+          // internal-subset-bracket-aware scan through its closing ">".
+          var j = i + 2
+          var quote: UInt8 = 0
+          var bracketDepth = 0
+          var resume = count
+          while j < count {
+            let byte = text[j]
+            if quote != 0 {
+              if byte == quote { quote = 0 }
+            } else if bracketDepth > 0, byte == 60, j + 3 < count,
+              text[j + 1] == 33, text[j + 2] == 45, text[j + 3] == 45
+            {
+              var k = j + 4
+              while k + 2 < count {
+                if text[k] == 45 && text[k + 1] == 45 && text[k + 2] == 62 { break }
+                k += 1
+              }
+              j = k + 2 < count ? k + 3 : count
+              continue
+            } else if bracketDepth > 0, byte == 60, j + 1 < count, text[j + 1] == 63 {
+              var k = j + 2
+              while k + 1 < count {
+                if text[k] == 63 && text[k + 1] == 62 { break }
+                k += 1
+              }
+              j = k + 1 < count ? k + 2 : count
+              continue
+            } else if byte == 34 || byte == 39 {
+              quote = byte
+            } else if byte == 91 {  // "["
+              bracketDepth += 1
+            } else if byte == 93 {  // "]"
+              if bracketDepth > 0 { bracketDepth -= 1 }
+            } else if byte == 62 && bracketDepth == 0 {  // ">"
+              resume = j + 1
+              break
+            }
+            j += 1
+          }
+          i = resume
           continue
         }
         let closing = next == 47  // "/"

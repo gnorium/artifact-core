@@ -56,7 +56,7 @@ final class ArtifactHeaderTests: XCTestCase {
     let node = withMarkup(header: Self.header)
     let root = try XCTUnwrap(node as? DOM.Element)
     XCTAssertEqual(attribute(root, "data-header"), "false")
-    let start = try XCTUnwrap(first("artifact-footer-start", in: node))
+    let start = try XCTUnwrap(first("artifact-footer-start-inner", in: node))
     let switches = start.children.compactMap { $0 as? DOM.Element }
     let xml = try XCTUnwrap(switches.firstIndex { classes($0).contains("artifact-xml-toggle") })
     let header = try XCTUnwrap(switches.firstIndex { classes($0).contains("artifact-header-toggle") })

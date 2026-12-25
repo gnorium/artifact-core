@@ -92,4 +92,27 @@ final class MarkupRegionTests: XCTestCase {
   func testAPolygonOutsideTheFrameNamesNothing() {
     XCTAssertNil(region(#"<zone points="900,900 1100,900 1100,950"/>"#, caretAt: "points"))
   }
+
+  func testZonesInsideCDATAPIsAndDeclarationsAreIgnored() throws {
+    let cdata =
+      ##"<text><![CDATA[a > b <zone xml:id="fake" ulx="10" uly="20" lrx="110" lry="70"/><zone xml:id="fake2" ulx="10" uly="20" lrx="110" lry="70"/>]]><p facs="#fake">Hello</p><zone xml:id="real" ulx="50" uly="60" lrx="150" lry="160"/></text>"##
+    XCTAssertNil(region(cdata, caretAt: #"xml:id="fake""#))
+    XCTAssertNil(region(cdata, caretAt: #"xml:id="fake2""#))
+    XCTAssertNil(region(cdata, caretAt: "Hello"))
+    let realFromCDATA = try XCTUnwrap(region(cdata, caretAt: #"xml:id="real""#))
+    XCTAssertEqual([realFromCDATA.x, realFromCDATA.y, realFromCDATA.width, realFromCDATA.height], [50, 60, 100, 100])
+    XCTAssertTrue(realFromCDATA.editable)
+
+    let pi =
+      ##"<?example a > b <zone xml:id="fake" ulx="10" uly="20" lrx="110" lry="70"/> ?><zone xml:id="real" ulx="20" uly="30" lrx="120" lry="80"/>"##
+    XCTAssertNil(region(pi, caretAt: #"xml:id="fake""#))
+    let realFromPI = try XCTUnwrap(region(pi, caretAt: #"xml:id="real""#))
+    XCTAssertEqual([realFromPI.x, realFromPI.y, realFromPI.width, realFromPI.height], [20, 30, 100, 50])
+
+    let decl =
+      ##"<!DOCTYPE TEI [ <!ENTITY fake '> <zone xml:id="fake" ulx="10" uly="20" lrx="110" lry="70"/>'> <!-- ]> --> ]><zone xml:id="real" ulx="30" uly="40" lrx="130" lry="90"/>"##
+    XCTAssertNil(region(decl, caretAt: #"xml:id="fake""#))
+    let realFromDecl = try XCTUnwrap(region(decl, caretAt: #"xml:id="real""#))
+    XCTAssertEqual([realFromDecl.x, realFromDecl.y, realFromDecl.width, realFromDecl.height], [30, 40, 100, 50])
+  }
 }

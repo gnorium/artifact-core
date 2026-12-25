@@ -2618,6 +2618,7 @@
         window.clearTimeout(manifestRetryTimer)
         manifestRetryTimer = -1
       }
+      manifestGeneration &+= 1
       primaryFrameFailed = false
       compareFrameFailed = false
       clearObjectError()
@@ -2631,6 +2632,8 @@
       measureCanvas?.forgetIfDetached()
       measureCanvas = nil
       for canvas in frameViews { canvas.detach() }
+      frameViews = []
+      shownFrame = nil
       for canvas in compareFrameViews { canvas.detach() }
       compareFrameViews = []
       shownCompareFrame = nil
@@ -3451,8 +3454,13 @@
     /// Whether the manifest has confirmed an image, so the switch is
     /// offered: until then it stays hidden and the images off.
     private var frameConfirmed = false
-    /// The reads again of an unread manifest so far.
+    /// The reads again of an unread manifest so far (backoff counter only).
     private var manifestRetries = 0
+    /// Whether `serviceIDs` and its parallel page arrays have been populated
+    /// by either `pageParse()` or a manifest response.
+    private var pagesInitialized = false
+    /// Monotonic token so stale in-flight manifest callbacks are ignored.
+    private var manifestGeneration = 0
 
     /// The page images, off until the manifest confirms one, then off
     /// unless this session turned them on (`confirmCanvasSwitch`).
@@ -3490,6 +3498,19 @@
     private func dropFrameSwitch() {
       guard let _ = frameToggle else { return }
       frameToggle = nil
+      frameConfirmed = false
+      root.setAttribute(data("canvas-confirmed"), "false")
+      frameShown = parsePanes.isEmpty
+      root.setAttribute(data("canvas-shown"), frameShown ? "true" : "false")
+    }
+
+    /// A manifest fetch failed with a retryable error: hide the switch and
+    /// images without discarding `frameToggle`, so a subsequent manual Retry
+    /// that succeeds can confirm and show the switch.
+    private func suspendFrameSwitch() {
+      guard let _ = frameToggle else { return }
+      frameConfirmed = false
+      root.setAttribute(data("canvas-confirmed"), "false")
       frameShown = parsePanes.isEmpty
       root.setAttribute(data("canvas-shown"), frameShown ? "true" : "false")
     }
@@ -3622,10 +3643,18 @@
       toggle.querySelector("button")?.setAttribute("aria-pressed", on ? "true" : "false")
     }
 
+    private func hasFrameSize(_ idx: Int) -> Bool {
+      idx >= 0 && idx < frameWidths.count && idx < frameHeights.count
+        && frameWidths[idx] > 0 && frameHeights[idx] > 0
+    }
+
     /// Whether the page on screen has an image to show: none on a page
     /// shown with no image (`isBlank`: changed at its source with no copy of
-    /// what was sent kept, or every copy failed to load; user, 2026-10-17).
-    private var pageHasFrame: Bool { !isBlank(frameIndex) }
+    /// what was sent kept, invalid canvas dimensions, or every copy failed
+    /// to load; user, 2026-10-17).
+    private var pageHasFrame: Bool {
+      !isBlank(frameIndex) && (frameWidths.isEmpty || hasFrameSize(frameIndex))
+    }
 
     /// Whether the page images are on screen: the person's switch on
     /// (`canvasShown`, kept as they left it) and an image to show. A page
@@ -5428,7 +5457,7 @@
     /// session (`storedZoom` then its actual size).
     private func zoomUnset() -> Bool {
       if case .some = rawVisible ? parseAtFit : renderingAtFit { return false }
-      return (sessionStorage.getItem(Self.zoomKey + zoomKind) ?? "").isEmpty
+      return stringIsEmpty(sessionStorage.getItem(Self.zoomKey + zoomKind) ?? "")
     }
 
     /// The shown layer's zoom as drawn now.
@@ -7031,69 +7060,97 @@
     /// (`ArtifactManifest.retryDelay`). An answer that
     /// names images then pages by them, on the page on screen, and offers
     /// the switch; one that names none keeps it hidden.
+    private func resetPages() {
+      serviceIDs = []
+      frameWidths = []
+      frameHeights = []
+      frameLabels = []
+      plainImages = []
+      liveImages = []
+      blankPages = []
+    }
+
+    private func retryManifestNow(url: String) {
+      if manifestRetryTimer >= 0 {
+        window.clearTimeout(manifestRetryTimer)
+        manifestRetryTimer = -1
+      }
+      ManifestReads.forget(url)
+      manifestRetries = 0
+      clearObjectError()
+      loadManifest(url: url)
+    }
+
     private func loadManifest(url: String) {
+      if manifestRetryTimer >= 0 {
+        window.clearTimeout(manifestRetryTimer)
+        manifestRetryTimer = -1
+      }
+      manifestGeneration &+= 1
+      let generation = manifestGeneration
       // Read once a page, whichever reader asks first (`ManifestReads`).
       ManifestReads.read(url) { [self] jsonStr in
-        guard self.isInDocument else { return }
+        guard self.isInDocument, self.manifestGeneration == generation else { return }
         let manifest = ArtifactManifest.parse(jsonStr)
-        let first = manifestRetries == 0
+        let firstAttempt = manifestRetries == 0
+        var confirmed = false
         switch manifest.canvasSwitch {
         case .pending:
-          if first {
+          if firstAttempt {
             if let reason = manifest.error {
               showObjectError(reason) { [self] in
-                ManifestReads.forget(url)
-                self.manifestRetries = 0
-                self.clearObjectError()
-                self.loadManifest(url: url)
+                self.retryManifestNow(url: url)
               }
             }
             // Not read yet is no failure: a host holds what it says of the
             // address until an answer settles it.
             root.dispatchEvent(CustomEvent(type: "artifact-manifest-pending", detail: manifest.error ?? ""))
             root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "0"))
-            pageParse()
+            if !pagesInitialized {
+              pageParse()
+            }
+          } else if errorEl == nil, let reason = manifest.error {
+            showObjectError(reason) { [self] in
+              self.retryManifestNow(url: url)
+            }
           }
           retryManifest(url: url)
           return
         case .none:
-          dropFrameSwitch()
-        case .confirmed:
-          confirmFrameSwitch()
-        }
-        // Read again after the markup paged meanwhile: by the manifest now,
-        // on the page on screen.
-        if !first {
-          if manifest.pages.isEmpty {
-            // Settled as none after the wait: said as a first answer is.
-            if let reason = manifest.error {
-              showObjectError(reason) { [self] in
-                ManifestReads.forget(url)
-                self.manifestRetries = 0
-                self.clearObjectError()
-                self.loadManifest(url: url)
-              }
-              root.dispatchEvent(CustomEvent(type: "artifact-manifest-error", detail: reason))
-            }
-            root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "0"))
-            return
+          if let reason = manifest.error, !stringIsEmpty(reason) {
+            suspendFrameSwitch()
+          } else {
+            dropFrameSwitch()
           }
-          clearObjectError()
-          manifestFailed = false
+        case .confirmed:
+          confirmed = true
+        }
+        if manifest.pages.isEmpty {
+          if let reason = manifest.error {
+            showObjectError(reason) { [self] in
+              self.retryManifestNow(url: url)
+            }
+            root.dispatchEvent(CustomEvent(type: "artifact-manifest-error", detail: reason))
+          } else {
+            clearObjectError()
+          }
+          root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "0"))
+          if !pagesInitialized {
+            pageParse()
+          }
+          return
+        }
+        clearObjectError()
+        manifestFailed = false
+        if pagesInitialized {
           if frameIndex < serviceIDs.count && !stringIsEmpty(serviceIDs[frameIndex]) {
             startService = serviceIDs[frameIndex]
           } else {
             startService = ""
             startFrame = frameIndex
           }
-          serviceIDs = []
-          frameWidths = []
-          frameHeights = []
-          frameLabels = []
-          plainImages = []
-          liveImages = []
-          blankPages = []
         }
+        resetPages()
         for page in manifest.pages {
           serviceIDs.append(page.serviceID)
           plainImages.append(page.images)
@@ -7103,23 +7160,12 @@
           frameHeights.append(page.height)
           frameLabels.append(page.label)
         }
-        if manifest.pages.isEmpty, let reason = manifest.error {
-          showObjectError(reason) { [self] in
-            ManifestReads.forget(url)
-            self.manifestRetries = 0
-            self.clearObjectError()
-            self.loadManifest(url: url)
-          }
-          root.dispatchEvent(CustomEvent(type: "artifact-manifest-error", detail: reason))
-        } else if !manifest.pages.isEmpty {
-          clearObjectError()
+        pagesInitialized = true
+        if confirmed {
+          confirmFrameSwitch()
         }
         root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "\(serviceIDs.count)"))
-        if serviceIDs.isEmpty {
-          pageParse()
-        } else {
-          open()
-        }
+        open()
       }
     }
 
@@ -7131,7 +7177,6 @@
         window.clearTimeout(manifestRetryTimer)
         manifestRetryTimer = -1
       }
-      clearObjectError()
       let delay = ArtifactManifest.retryDelay(after: manifestRetries)
       manifestRetries += 1
       manifestRetryTimer = window.setTimeout(delay) { [self] in
@@ -7149,6 +7194,7 @@
     /// windowed markup counts them all and knows the image of those drawn.
     private func pageParse() {
       manifestFailed = true
+      resetPages()
       if windowed {
         let count = parseInt(root.dataset["page-count"] ?? "") ?? 0
         var services: [String] = []
@@ -7163,15 +7209,15 @@
           frameHeights.append(0)
           frameLabels.append("")
         }
-        open()
-        return
+      } else {
+        for pane in parsePanes {
+          serviceIDs.append(pane.dataset["service-id"] ?? "")
+          frameWidths.append(0)
+          frameHeights.append(0)
+          frameLabels.append("")
+        }
       }
-      for pane in parsePanes {
-        serviceIDs.append(pane.dataset["service-id"] ?? "")
-        frameWidths.append(0)
-        frameHeights.append(0)
-        frameLabels.append("")
-      }
+      pagesInitialized = !serviceIDs.isEmpty
       open()
     }
 
@@ -7288,24 +7334,25 @@
       errorRetryEl = retry
     }
 
+    private func hidePrimaryFrame() {
+      for element in object?.querySelectorAll("[data-service-id]") ?? [] {
+        element.setAttribute(data("active"), "false")
+      }
+      shownFrame?.hide()
+      shownFrame = nil
+    }
+
     private func showFrame(_ idx: Int, matchingParse: ViewerZoom.Region? = nil) {
       primaryFrameFailed = false
-      clearObjectError()
-      guard frameShown, object != nil, frameWidths[idx] > 0, frameHeights[idx] > 0 else {
-        hideCompareFrame()
-        return
-      }
-      // A page shown with no image (`ArtifactManifest.Page.blank`, or every
-      // copy failed to load; user, 2026-10-17): no canvas active and none
-      // read, the image pane put away and the text alone, as with the images
-      // off (`framesShown`)—never the image its service serves now, nor the
-      // last page's.
-      if isBlank(idx) {
-        for element in object?.querySelectorAll("[data-service-id]") ?? [] {
-          element.setAttribute(data("active"), "false")
-        }
-        shownFrame?.hide()
-        shownFrame = nil
+      if showingFrameError { clearObjectError() }
+      // A page with images off, invalid/unavailable dimensions, or shown with
+      // no image (`ArtifactManifest.Page.blank`, or every copy failed to load;
+      // user, 2026-10-17): deactivate and clear both primary and comparison
+      // frames so the previous page's scan never lingers under the new label.
+      guard frameShown, object != nil,
+        idx >= 0, idx < serviceIDs.count, hasFrameSize(idx), !isBlank(idx)
+      else {
+        hidePrimaryFrame()
         hideCompareFrame()
         return
       }
@@ -7375,7 +7422,8 @@
     /// (`liveImages`)—never a page changed at its source, whose image now is
     /// not what was sent (user, 2026-10-17).
     private func readsService(_ idx: Int) -> Bool {
-      !isBlank(idx) && (idx >= plainImages.count || plainImages[idx].isEmpty)
+      !isBlank(idx) && hasFrameSize(idx)
+        && (idx >= plainImages.count || plainImages[idx].isEmpty)
         && (idx >= liveImages.count || liveImages[idx])
     }
 
@@ -7845,7 +7893,11 @@
       pageInput?.setAttribute("size", intToString(digits))
       let frameLabel = label(of: frameIndex)
       frameLabelEl?.textContent = frameLabel
-      shownFrame?.setAccessibleLabel(frameLabel)
+      if let shown = shownFrame, frameIndex < serviceIDs.count,
+        stringEquals(shown.serviceID, serviceIDs[frameIndex])
+      {
+        shown.setAccessibleLabel(frameLabel)
+      }
       showParse(for: frameIndex)
       // The property AND the class. The pager greys itself with
       // `pagination-disabled`, so setting only the property left a working
@@ -8321,6 +8373,7 @@
       showCompareParse(for: index)
       guard !parsePanes.isEmpty else {
         root.dispatchEvent(CustomEvent(type: "artifact-canvas-change", detail: service))
+        if frameToggle != nil { reflectFrameShown() }
         return
       }
       // A markup that follows the image (`markup-follows-canvas`): its page
@@ -10883,7 +10936,7 @@
         if let lBox = lRow.getBoundingClientRect(), let rBox = rRow.getBoundingClientRect(),
           lBox.height > 0 || rBox.height > 0
         {
-          let height = doubleToString(max(lBox.height, rBox.height)) + "px"
+          let height = stringJoin([doubleToString(max(lBox.height, rBox.height)), "px"], separator: "")
           lRow.style.setProperty("min-height", height)
           rRow.style.setProperty("min-height", height)
         }
@@ -10977,7 +11030,7 @@
       }
 
       let digits = max(2, Self.splitDigitCount(max(proposedNum, previousNum)))
-      let numWidth = intToString(digits) + "ch"
+      let numWidth = stringJoin([intToString(digits), "ch"], separator: "")
       leftLines.style.setProperty("--split-num-width", numWidth)
       rightLines.style.setProperty("--split-num-width", numWidth)
       leftPane.replaceChildren([leftLines])
@@ -10985,32 +11038,22 @@
       syncSplitRowHeights(left: leftLines, right: rightLines)
 
       let leftHandle = leftPane.addEventListener(.scroll) { [self] _ in
-        if let matched = self.matchedSplitLeft,
-          abs(leftPane.scrollLeft - matched.x) <= 1,
-          abs(leftPane.scrollTop - matched.y) <= 1
-        {
-          return
+        if let matched = self.matchedSplitLeft {
+          self.matchedSplitLeft = nil
+          if abs(leftPane.scrollLeft - matched.x) <= 1 && abs(leftPane.scrollTop - matched.y) <= 1 {
+            return
+          }
         }
-        self.matchedSplitLeft = nil
-        let targetTop = leftPane.scrollTop
-        let targetLeft = leftPane.scrollLeft
-        self.matchedSplitRight = (targetLeft, targetTop)
-        rightPane.scrollTop = targetTop
-        rightPane.scrollLeft = targetLeft
+        Self.syncSplitScroll(from: leftPane, to: rightPane, targetMatch: &self.matchedSplitRight)
       }
       let rightHandle = rightPane.addEventListener(.scroll) { [self] _ in
-        if let matched = self.matchedSplitRight,
-          abs(rightPane.scrollLeft - matched.x) <= 1,
-          abs(rightPane.scrollTop - matched.y) <= 1
-        {
-          return
+        if let matched = self.matchedSplitRight {
+          self.matchedSplitRight = nil
+          if abs(rightPane.scrollLeft - matched.x) <= 1 && abs(rightPane.scrollTop - matched.y) <= 1 {
+            return
+          }
         }
-        self.matchedSplitRight = nil
-        let targetTop = rightPane.scrollTop
-        let targetLeft = rightPane.scrollLeft
-        self.matchedSplitLeft = (targetLeft, targetTop)
-        leftPane.scrollTop = targetTop
-        leftPane.scrollLeft = targetLeft
+        Self.syncSplitScroll(from: rightPane, to: leftPane, targetMatch: &self.matchedSplitLeft)
       }
       splitScrollListeners = [(leftPane, leftHandle), (rightPane, rightHandle)]
       splitResizePane = leftPane
@@ -11018,6 +11061,26 @@
         if self.splitActive && self.reflowOn {
           self.syncSplitRowHeights(left: leftLines, right: rightLines)
         }
+      }
+    }
+
+    private static func syncSplitScroll(
+      from source: DOM.Element, to target: DOM.Element, targetMatch: inout (x: Double, y: Double)?
+    ) {
+      let targetTop = source.scrollTop
+      let targetLeft = source.scrollLeft
+      let beforeLeft = target.scrollLeft
+      let beforeTop = target.scrollTop
+      target.scrollTop = targetTop
+      target.scrollLeft = targetLeft
+      let actualLeft = target.scrollLeft
+      let actualTop = target.scrollTop
+      if actualLeft != beforeLeft || actualTop != beforeTop {
+        targetMatch = (actualLeft, actualTop)
+      } else if let pending = targetMatch,
+        abs(actualLeft - pending.x) > 1 || abs(actualTop - pending.y) > 1
+      {
+        targetMatch = nil
       }
     }
 

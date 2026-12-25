@@ -12,8 +12,8 @@ public struct LanguageMap: Sendable {
 
   private var entries: [Entry]
 
-  public init(_ storage: [String: [String]] = [:]) {
-    self.entries = storage.map { Entry(language: $0.key, values: $0.value) }
+  public init() {
+    self.entries = []
   }
 
   public init(_ entries: [Entry]) {
@@ -21,6 +21,10 @@ public struct LanguageMap: Sendable {
   }
 
   #if SERVER
+    public init(_ storage: [String: [String]]) {
+      self.entries = storage.map { Entry(language: $0.key, values: $0.value) }
+    }
+
     public init(from decoder: Decoder) throws {
       let container = try decoder.singleValueContainer()
       let storage = try container.decode([String: [String]].self)

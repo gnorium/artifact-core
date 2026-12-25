@@ -650,7 +650,18 @@
       viewportListeners = []
       zoomInput?.unbind()
       zoomInput = nil
+      onRegion = nil
+      onNoImage = nil
+      onLoadFailure = nil
+      onResize = nil
+      onCrop = nil
+      onRegionEdit = nil
+      onVertexEdit = nil
+      onEditCancel = nil
+      compositor?.onNoImage = nil
+      compositor?.onLoadFailure = nil
       compositor?.detach()
+      compositor = nil
     }
 
     /// What showing an image of `width` by `height` in this image's

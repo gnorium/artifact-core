@@ -304,7 +304,7 @@ final class HostHealth: @unchecked Sendable {
   /// for again for the whole images' fence (or that time), doubled each time
   /// it fails again.
   func markBad(width: Int, now: Double, after: Double) {
-    badWidths.removeAll { $0.until <= now }
+    badWidths.removeAll { $0.width != width && $0.until <= now }
     let fallback = after.isFinite ? max(after, 1) : Self.minimumTimeout
     let base = min(Self.maximumTimeout, fence(.whole) ?? fallback)
     for index in badWidths.indices where badWidths[index].width == width {

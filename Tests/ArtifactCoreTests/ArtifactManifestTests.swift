@@ -69,6 +69,22 @@ final class ArtifactManifestTests: XCTestCase {
   func testAManifestThatNamesNoImageDropsTheSwitch() {
     XCTAssertEqual(ArtifactManifest.parse(#"{"canvases":[],"error":"The source URL can't be read."}"#).canvasSwitch, .none)
     XCTAssertEqual(ArtifactManifest.parse(#"{"canvases":[{"h":0,"id":"https://h/i1","l":"","w":0}]}"#).canvasSwitch, .none)
+    XCTAssertEqual(ArtifactManifest.parse(#"{"canvases":[{"h":-600,"id":"https://h/i1","l":"p. 1","w":400}]}"#).canvasSwitch, .none)
+  }
+
+  func testZeroAndNegativeDimensionsNormalizeToBlankWhilePreservingOrderAndLabels() {
+    let manifest = ArtifactManifest.parse(
+      #"{"canvases":[{"h":600,"id":"https://h/i1","l":"p. 1","w":400},{"h":600,"id":"https://h/i2","imgs":["https://web.archive.org/web/20261016154929id_/https://h/i2/full/max/0/default.jpg"],"l":"p. 2","live":true,"w":0},{"h":-10,"id":"https://h/i3","l":"p. 3","w":400},{"h":-5,"id":"https://h/i4","l":"p. 4","w":-20},{"h":800,"id":"https://h/i5","l":"p. 5","w":500}]}"#)
+    XCTAssertEqual(manifest.canvasSwitch, .confirmed)
+    XCTAssertEqual(
+      manifest.pages.map(\.serviceID),
+      ["https://h/i1", "https://h/i2", "https://h/i3", "https://h/i4", "https://h/i5"])
+    XCTAssertEqual(manifest.pages.map(\.label), ["p. 1", "p. 2", "p. 3", "p. 4", "p. 5"])
+    XCTAssertEqual(manifest.pages.map(\.width), [400, 0, 0, 0, 500])
+    XCTAssertEqual(manifest.pages.map(\.height), [600, 0, 0, 0, 800])
+    XCTAssertEqual(manifest.pages.map(\.blank), [false, true, true, true, false])
+    XCTAssertEqual(manifest.pages.map(\.live), [true, false, false, false, true])
+    XCTAssertEqual(manifest.pages[1].images, [])
   }
 
   private func elements(in node: DOM.Node) -> [DOM.Element] {
@@ -90,5 +106,3 @@ final class ArtifactManifestTests: XCTestCase {
       })
   }
 }
-
-extension ArtifactManifest.CanvasSwitch: Equatable {}
