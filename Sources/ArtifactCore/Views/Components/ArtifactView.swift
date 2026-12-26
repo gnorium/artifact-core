@@ -2501,6 +2501,450 @@ public struct ArtifactNearObserver: Sendable {
   }
 }
 
+/// Pure, WASM-safe parser for Contract 5 `artifact-crop-mode` JSON payloads:
+/// `{"services":["svc1",...],"crops":{"svc1":{"x":100,"y":200,"w":300,"h":400}},"restore":true}`.
+/// Uses only UTF-8 byte scanning with zero Foundation or Unicode stdlib calls.
+public enum ArtifactCropMode {
+  public struct Box: Sendable, Equatable {
+    public let x: Int
+    public let y: Int
+    public let w: Int
+    public let h: Int
+
+    public init?(x: Int, y: Int, w: Int, h: Int) {
+      guard x >= 0, x <= 999, y >= 0, y <= 999, w >= 1, w <= 1000 - x, h >= 1, h <= 1000 - y else {
+        return nil
+      }
+      self.x = x
+      self.y = y
+      self.w = w
+      self.h = h
+    }
+  }
+
+  public struct Entry: Sendable {
+    public let service: String
+    public let box: Box
+
+    public init(service: String, box: Box) {
+      self.service = service
+      self.box = box
+    }
+  }
+
+  public struct Payload: Sendable {
+    public let services: [String]
+    public let crops: [Entry]
+    public let restore: Bool
+
+    public init(services: [String], crops: [Entry], restore: Bool) {
+      self.services = services
+      self.crops = crops
+      self.restore = restore
+    }
+  }
+
+  public static func parse(_ raw: String) -> Payload? {
+    let bytes = Array(raw.utf8)
+    var i = 0
+    skipWhitespace(bytes, &i)
+    if i == bytes.count {
+      return Payload(services: [], crops: [], restore: false)
+    }
+    guard bytes[i] == 0x7B else { return nil }  // '{'
+    i += 1
+    var services: [String] = []
+    var crops: [Entry] = []
+    var restore = false
+    skipWhitespace(bytes, &i)
+    if i < bytes.count, bytes[i] == 0x7D {  // '}'
+      i += 1
+      skipWhitespace(bytes, &i)
+      return i == bytes.count ? Payload(services: [], crops: [], restore: false) : nil
+    }
+    while i < bytes.count {
+      skipWhitespace(bytes, &i)
+      guard let key = parseString(bytes, &i) else { return nil }
+      skipWhitespace(bytes, &i)
+      guard i < bytes.count, bytes[i] == 0x3A else { return nil }  // ':'
+      i += 1
+      skipWhitespace(bytes, &i)
+      if utf8EqualsASCII(key, "services") {
+        guard let parsed = parseStringArray(bytes, &i) else { return nil }
+        for svc in parsed where !svc.utf8.isEmpty {
+          if !containsUTF8(services, svc) {
+            services.append(svc)
+          }
+        }
+      } else if utf8EqualsASCII(key, "crops") {
+        guard let parsed = parseCropsObject(bytes, &i) else { return nil }
+        crops = parsed
+      } else if utf8EqualsASCII(key, "restore") {
+        guard let flag = parseBool(bytes, &i) else { return nil }
+        restore = flag
+      } else {
+        guard skipJSONValue(bytes, &i) else { return nil }
+      }
+      skipWhitespace(bytes, &i)
+      guard i < bytes.count else { return nil }
+      if bytes[i] == 0x2C {  // ','
+        i += 1
+        continue
+      }
+      if bytes[i] == 0x7D {  // '}'
+        i += 1
+        skipWhitespace(bytes, &i)
+        return i == bytes.count ? Payload(services: services, crops: crops, restore: restore) : nil
+      }
+      return nil
+    }
+    return nil
+  }
+
+  private static func isWS(_ b: UInt8) -> Bool {
+    b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+  }
+
+  private static func skipWhitespace(_ bytes: [UInt8], _ i: inout Int) {
+    while i < bytes.count && isWS(bytes[i]) { i += 1 }
+  }
+
+  private static func utf8EqualsASCII(_ value: String, _ ascii: StaticString) -> Bool {
+    let a = Array(value.utf8)
+    let count = ascii.utf8CodeUnitCount
+    guard a.count == count else { return false }
+    return ascii.withUTF8Buffer { ptr in
+      for idx in 0..<count where a[idx] != ptr[idx] { return false }
+      return true
+    }
+  }
+
+  private static func utf8Equals(_ lhs: String, _ rhs: String) -> Bool {
+    let a = Array(lhs.utf8)
+    let b = Array(rhs.utf8)
+    guard a.count == b.count else { return false }
+    for idx in 0..<a.count where a[idx] != b[idx] { return false }
+    return true
+  }
+
+  private static func containsUTF8(_ list: [String], _ target: String) -> Bool {
+    for item in list where utf8Equals(item, target) { return true }
+    return false
+  }
+
+  private static func matchLiteral(_ bytes: [UInt8], _ i: inout Int, _ literal: StaticString) -> Bool {
+    let count = literal.utf8CodeUnitCount
+    guard i + count <= bytes.count else { return false }
+    let matched = literal.withUTF8Buffer { ptr in
+      for idx in 0..<count where bytes[i + idx] != ptr[idx] { return false }
+      return true
+    }
+    if matched { i += count }
+    return matched
+  }
+
+  private static func parseBool(_ bytes: [UInt8], _ i: inout Int) -> Bool? {
+    if matchLiteral(bytes, &i, "true") { return true }
+    if matchLiteral(bytes, &i, "false") { return false }
+    return nil
+  }
+
+  private static func hexValue(_ b: UInt8) -> UInt32? {
+    if b >= 0x30 && b <= 0x39 { return UInt32(b - 0x30) }
+    if b >= 0x41 && b <= 0x46 { return UInt32(b - 0x41 + 10) }
+    if b >= 0x61 && b <= 0x66 { return UInt32(b - 0x61 + 10) }
+    return nil
+  }
+
+  private static func parseHex4(_ bytes: [UInt8], _ i: inout Int) -> UInt32? {
+    guard i + 4 <= bytes.count else { return nil }
+    guard let d0 = hexValue(bytes[i]),
+      let d1 = hexValue(bytes[i + 1]),
+      let d2 = hexValue(bytes[i + 2]),
+      let d3 = hexValue(bytes[i + 3])
+    else { return nil }
+    i += 4
+    return (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+  }
+
+  private static func appendScalar(_ scalar: UInt32, to out: inout [UInt8]) {
+    if scalar <= 0x7F {
+      out.append(UInt8(scalar))
+    } else if scalar <= 0x7FF {
+      out.append(UInt8(0xC0 | (scalar >> 6)))
+      out.append(UInt8(0x80 | (scalar & 0x3F)))
+    } else if scalar <= 0xFFFF {
+      out.append(UInt8(0xE0 | (scalar >> 12)))
+      out.append(UInt8(0x80 | ((scalar >> 6) & 0x3F)))
+      out.append(UInt8(0x80 | (scalar & 0x3F)))
+    } else if scalar <= 0x10FFFF {
+      out.append(UInt8(0xF0 | (scalar >> 18)))
+      out.append(UInt8(0x80 | ((scalar >> 12) & 0x3F)))
+      out.append(UInt8(0x80 | ((scalar >> 6) & 0x3F)))
+      out.append(UInt8(0x80 | (scalar & 0x3F)))
+    }
+  }
+
+  private static func parseString(_ bytes: [UInt8], _ i: inout Int) -> String? {
+    guard i < bytes.count, bytes[i] == 0x22 else { return nil }  // '"'
+    i += 1
+    var out: [UInt8] = []
+    while i < bytes.count {
+      let b = bytes[i]
+      if b == 0x22 {
+        i += 1
+        return String(decoding: out, as: UTF8.self)
+      }
+      if b < 0x20 { return nil }
+      if b == 0x5C {  // '\\'
+        i += 1
+        guard i < bytes.count else { return nil }
+        let esc = bytes[i]
+        i += 1
+        switch esc {
+        case 0x22: out.append(0x22)
+        case 0x5C: out.append(0x5C)
+        case 0x2F: out.append(0x2F)
+        case 0x62: out.append(0x08)
+        case 0x66: out.append(0x0C)
+        case 0x6E: out.append(0x0A)
+        case 0x72: out.append(0x0D)
+        case 0x74: out.append(0x09)
+        case 0x75:  // 'u'
+          guard let unit = parseHex4(bytes, &i) else { return nil }
+          if unit >= 0xD800 && unit <= 0xDBFF {
+            guard i + 2 <= bytes.count, bytes[i] == 0x5C, bytes[i + 1] == 0x75 else { return nil }
+            i += 2
+            guard let low = parseHex4(bytes, &i), low >= 0xDC00 && low <= 0xDFFF else { return nil }
+            let scalar = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+            appendScalar(scalar, to: &out)
+          } else if unit >= 0xDC00 && unit <= 0xDFFF {
+            return nil
+          } else {
+            appendScalar(unit, to: &out)
+          }
+        default:
+          return nil
+        }
+      } else {
+        out.append(b)
+        i += 1
+      }
+    }
+    return nil
+  }
+
+  private static func parseNonNegativeInt(_ bytes: [UInt8], _ i: inout Int) -> Int? {
+    guard i < bytes.count else { return nil }
+    if bytes[i] == 0x2D { return nil }  // '-'
+    let start = i
+    if bytes[i] == 0x30 {
+      i += 1
+      if i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { return nil }
+    } else {
+      guard bytes[i] >= 0x31 && bytes[i] <= 0x39 else { return nil }
+      while i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+    }
+    guard i > start else { return nil }
+    if i < bytes.count && (bytes[i] == 0x2E || bytes[i] == 0x65 || bytes[i] == 0x45) {
+      return nil
+    }
+    var value = 0
+    for idx in start..<i {
+      let (timesTen, mulOvf) = value.multipliedReportingOverflow(by: 10)
+      let (next, addOvf) = timesTen.addingReportingOverflow(Int(bytes[idx] - 0x30))
+      if mulOvf || addOvf { return nil }
+      value = next
+    }
+    return value
+  }
+
+  private static func parseStringArray(_ bytes: [UInt8], _ i: inout Int) -> [String]? {
+    guard i < bytes.count, bytes[i] == 0x5B else { return nil }  // '['
+    i += 1
+    var out: [String] = []
+    skipWhitespace(bytes, &i)
+    if i < bytes.count, bytes[i] == 0x5D {
+      i += 1
+      return out
+    }
+    while i < bytes.count {
+      skipWhitespace(bytes, &i)
+      guard let item = parseString(bytes, &i) else { return nil }
+      out.append(item)
+      skipWhitespace(bytes, &i)
+      guard i < bytes.count else { return nil }
+      if bytes[i] == 0x2C {
+        i += 1
+        continue
+      }
+      if bytes[i] == 0x5D {
+        i += 1
+        return out
+      }
+      return nil
+    }
+    return nil
+  }
+
+  private static func parseBoxObject(_ bytes: [UInt8], _ i: inout Int) -> Box? {
+    guard i < bytes.count, bytes[i] == 0x7B else { return nil }
+    i += 1
+    var x: Int?
+    var y: Int?
+    var w: Int?
+    var h: Int?
+    skipWhitespace(bytes, &i)
+    if i < bytes.count, bytes[i] == 0x7D {
+      return nil
+    }
+    while i < bytes.count {
+      skipWhitespace(bytes, &i)
+      guard let key = parseString(bytes, &i) else { return nil }
+      skipWhitespace(bytes, &i)
+      guard i < bytes.count, bytes[i] == 0x3A else { return nil }
+      i += 1
+      skipWhitespace(bytes, &i)
+      if utf8EqualsASCII(key, "x") {
+        guard let v = parseNonNegativeInt(bytes, &i) else { return nil }
+        x = v
+      } else if utf8EqualsASCII(key, "y") {
+        guard let v = parseNonNegativeInt(bytes, &i) else { return nil }
+        y = v
+      } else if utf8EqualsASCII(key, "w") {
+        guard let v = parseNonNegativeInt(bytes, &i) else { return nil }
+        w = v
+      } else if utf8EqualsASCII(key, "h") {
+        guard let v = parseNonNegativeInt(bytes, &i) else { return nil }
+        h = v
+      } else {
+        guard skipJSONValue(bytes, &i) else { return nil }
+      }
+      skipWhitespace(bytes, &i)
+      guard i < bytes.count else { return nil }
+      if bytes[i] == 0x2C {
+        i += 1
+        continue
+      }
+      if bytes[i] == 0x7D {
+        i += 1
+        guard let rx = x, let ry = y, let rw = w, let rh = h else { return nil }
+        return Box(x: rx, y: ry, w: rw, h: rh)
+      }
+      return nil
+    }
+    return nil
+  }
+
+  private static func parseCropsObject(_ bytes: [UInt8], _ i: inout Int) -> [Entry]? {
+    guard i < bytes.count, bytes[i] == 0x7B else { return nil }
+    i += 1
+    var out: [Entry] = []
+    skipWhitespace(bytes, &i)
+    if i < bytes.count, bytes[i] == 0x7D {
+      i += 1
+      return out
+    }
+    while i < bytes.count {
+      skipWhitespace(bytes, &i)
+      guard let service = parseString(bytes, &i) else { return nil }
+      skipWhitespace(bytes, &i)
+      guard i < bytes.count, bytes[i] == 0x3A else { return nil }
+      i += 1
+      skipWhitespace(bytes, &i)
+      guard let box = parseBoxObject(bytes, &i) else { return nil }
+      if !service.utf8.isEmpty {
+        out.removeAll { utf8Equals($0.service, service) }
+        out.append(Entry(service: service, box: box))
+      }
+      skipWhitespace(bytes, &i)
+      guard i < bytes.count else { return nil }
+      if bytes[i] == 0x2C {
+        i += 1
+        continue
+      }
+      if bytes[i] == 0x7D {
+        i += 1
+        return out
+      }
+      return nil
+    }
+    return nil
+  }
+
+  private static func skipJSONValue(_ bytes: [UInt8], _ i: inout Int, depth: Int = 0) -> Bool {
+    guard depth < 16, i < bytes.count else { return false }
+    let b = bytes[i]
+    if b == 0x22 {
+      if case .some = parseString(bytes, &i) { return true }
+      return false
+    }
+    if b == 0x74 { return matchLiteral(bytes, &i, "true") }
+    if b == 0x66 { return matchLiteral(bytes, &i, "false") }
+    if b == 0x6E { return matchLiteral(bytes, &i, "null") }
+    if b == 0x7B {
+      i += 1
+      skipWhitespace(bytes, &i)
+      if i < bytes.count, bytes[i] == 0x7D { i += 1; return true }
+      while i < bytes.count {
+        skipWhitespace(bytes, &i)
+        guard case .some = parseString(bytes, &i) else { return false }
+        skipWhitespace(bytes, &i)
+        guard i < bytes.count, bytes[i] == 0x3A else { return false }
+        i += 1
+        skipWhitespace(bytes, &i)
+        guard skipJSONValue(bytes, &i, depth: depth + 1) else { return false }
+        skipWhitespace(bytes, &i)
+        guard i < bytes.count else { return false }
+        if bytes[i] == 0x2C { i += 1; continue }
+        if bytes[i] == 0x7D { i += 1; return true }
+        return false
+      }
+      return false
+    }
+    if b == 0x5B {
+      i += 1
+      skipWhitespace(bytes, &i)
+      if i < bytes.count, bytes[i] == 0x5D { i += 1; return true }
+      while i < bytes.count {
+        skipWhitespace(bytes, &i)
+        guard skipJSONValue(bytes, &i, depth: depth + 1) else { return false }
+        skipWhitespace(bytes, &i)
+        guard i < bytes.count else { return false }
+        if bytes[i] == 0x2C { i += 1; continue }
+        if bytes[i] == 0x5D { i += 1; return true }
+        return false
+      }
+      return false
+    }
+    if b == 0x2D || (b >= 0x30 && b <= 0x39) {
+      let start = i
+      if bytes[i] == 0x2D { i += 1 }
+      guard i < bytes.count else { return false }
+      if bytes[i] == 0x30 {
+        i += 1
+      } else if bytes[i] >= 0x31 && bytes[i] <= 0x39 {
+        while i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+      } else {
+        return false
+      }
+      if i < bytes.count && bytes[i] == 0x2E {
+        i += 1
+        guard i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return false }
+        while i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+      }
+      if i < bytes.count && (bytes[i] == 0x65 || bytes[i] == 0x45) {
+        i += 1
+        if i < bytes.count && (bytes[i] == 0x2B || bytes[i] == 0x2D) { i += 1 }
+        guard i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39 else { return false }
+        while i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+      }
+      return i > start
+    }
+    return false
+  }
+}
+
 #if CLIENT
   import CSSBuilder
   import CSSOMBuilder
@@ -2858,6 +3302,12 @@ public struct ArtifactNearObserver: Sendable {
     /// The canvases a host lets the reader draw a crop box on
     /// (`artifact-crop-mode`), by image service.
     private var cropServices: [String] = []
+    /// Restored crop boxes keyed by image service (`F39`), kept independently
+    /// of mounted `FrameView` instances so lazily mounted canvases draw them.
+    private var restoredCrops: [ArtifactCropMode.Entry] = []
+    /// Suppresses emitting `artifact-crop-change` while applying restored crop
+    /// state (`restore == true`).
+    private var suppressingCropChange = false
     /// The page-images switch, when the viewer has one, and whether the
     /// canvas shows: always without the switch.
     private var frameToggle: DOM.Element?
@@ -3120,17 +3570,55 @@ public struct ArtifactNearObserver: Sendable {
         }
       }
       // A crop box (a call's, on an attached canvas): `artifact-crop-mode`
-      // names the services, one a line, a box may be drawn on (none: off);
+      // carries Contract 5 JSON `{"services":[...],"crops":{...},"restore":bool}`.
       // `artifact-crop-clear` takes the box off one service (empty: all).
       // Each box drawn, moved or cleared is told as `artifact-crop-change`,
       // "<service> x y w h" in the 0–1000 space, or "<service>" cleared.
       _ = root.addEventListener("artifact-crop-mode") { [self] (event: Event) in
-        self.cropServices = stringSplit(event.detail, separator: "\n").filter { !stringIsEmpty($0) }
-        for canvas in self.frameViews { canvas.setCropping(self.mayCrop(canvas.serviceID)) }
+        guard let payload = ArtifactCropMode.parse(event.detail) else { return }
+        let previousSuppress = self.suppressingCropChange
+        if payload.restore { self.suppressingCropChange = true }
+        defer { self.suppressingCropChange = previousSuppress }
+        self.cropServices = payload.services
+        if payload.restore {
+          var nextRestored: [ArtifactCropMode.Entry] = []
+          for entry in payload.crops where self.mayCrop(entry.service) {
+            nextRestored.append(entry)
+          }
+          self.restoredCrops = nextRestored
+          for canvas in self.frameViews {
+            canvas.clearCrop()
+            canvas.setCropping(self.mayCrop(canvas.serviceID))
+            self.syncRestoredCrop(on: canvas)
+          }
+        } else {
+          var nextRestored: [ArtifactCropMode.Entry] = []
+          for entry in self.restoredCrops where self.mayCrop(entry.service) {
+            nextRestored.append(entry)
+          }
+          self.restoredCrops = nextRestored
+          for entry in payload.crops where self.mayCrop(entry.service) {
+            self.setRestoredCrop(entry)
+          }
+          for canvas in self.frameViews {
+            let allowed = self.mayCrop(canvas.serviceID)
+            canvas.setCropping(allowed)
+            if !allowed {
+              canvas.clearCrop()
+            }
+            self.syncRestoredCrop(on: canvas)
+          }
+        }
       }
       _ = root.addEventListener("artifact-crop-clear") { [self] (event: Event) in
+        if stringIsEmpty(event.detail) {
+          self.restoredCrops = []
+        } else {
+          _ = self.clearRestoredCrop(for: event.detail)
+        }
         for canvas in self.frameViews
         where stringIsEmpty(event.detail) || stringEquals(canvas.serviceID, event.detail) {
+          self.syncRestoredCrop(on: canvas)
           canvas.clearCrop()
         }
       }
@@ -8040,6 +8528,7 @@ public struct ArtifactNearObserver: Sendable {
       canvas.show(
         width: frameWidths[idx], height: frameHeights[idx], images: idx < plainImages.count ? plainImages[idx] : [],
         live: idx >= liveImages.count || liveImages[idx])
+      syncRestoredCrop(on: canvas)
       if let parseRegion = matchingParse, syncs {
         // Opening Frame from Parse diff or Parse alone: bring the scan to where
         // the reader is already inspecting Parse instead of pulling Parse back
@@ -8137,7 +8626,10 @@ public struct ArtifactNearObserver: Sendable {
       }
       let canvas = FrameView(root: element ?? FrameView.make(serviceID: service))
       let viewer = root
-      canvas.onCrop = { detail in
+      canvas.onCrop = { [self] detail in
+        guard !self.suppressingCropChange else { return }
+        _ = self.clearRestoredCrop(for: service)
+        self.syncRestoredCrop(on: canvas)
         viewer.dispatchEvent(CustomEvent(type: "artifact-crop-change", detail: detail))
       }
       canvas.onRegionEdit = { [self] x, y, width, height, done in
@@ -8160,8 +8652,13 @@ public struct ArtifactNearObserver: Sendable {
         }
       }
       canvas.setCropping(mayCrop(service))
-      canvas.onRegion = { [self] region in self.matchText(to: region) }
+      syncRestoredCrop(on: canvas)
+      canvas.onRegion = { [self] region in
+        self.syncRestoredCrop(on: canvas)
+        self.matchText(to: region)
+      }
       canvas.onResize = { [self] in
+        self.syncRestoredCrop(on: canvas)
         if self.overlayOn && !self.overlayFlipActive {
           self.scheduleZoom()
         } else if !self.overlayOn && !self.overlayLeaving && self.syncs,
@@ -8547,6 +9044,78 @@ public struct ArtifactNearObserver: Sendable {
     private func mayCrop(_ service: String) -> Bool {
       for allowed in cropServices where stringEquals(allowed, service) { return true }
       return false
+    }
+
+    private func restoredCrop(for service: String) -> ArtifactCropMode.Box? {
+      for entry in restoredCrops where stringEquals(entry.service, service) {
+        return entry.box
+      }
+      return nil
+    }
+
+    private func setRestoredCrop(_ entry: ArtifactCropMode.Entry) {
+      var updated: [ArtifactCropMode.Entry] = []
+      for existing in restoredCrops where !stringEquals(existing.service, entry.service) {
+        updated.append(existing)
+      }
+      updated.append(entry)
+      restoredCrops = updated
+    }
+
+    @discardableResult
+    private func clearRestoredCrop(for service: String) -> Bool {
+      var removed = false
+      var remaining: [ArtifactCropMode.Entry] = []
+      for existing in restoredCrops {
+        if stringEquals(existing.service, service) {
+          removed = true
+        } else {
+          remaining.append(existing)
+        }
+      }
+      restoredCrops = remaining
+      return removed
+    }
+
+    private func syncRestoredCrop(on canvas: FrameView) {
+      guard let vp = canvas.root.querySelector(".frame-viewport") else { return }
+      let existing = vp.querySelector(".frame-crop[data-restored='true']")
+      guard mayCrop(canvas.serviceID), let box = restoredCrop(for: canvas.serviceID) else {
+        if let existing {
+          existing.remove()
+          existing.forgetIfDetached()
+        }
+        return
+      }
+      guard let placement = canvas.placement, placement.width > 0, placement.height > 0, placement.zoom > 0 else {
+        existing?.setAttribute(.hidden, "")
+        return
+      }
+      let overlay: DOM.Element
+      if let existing {
+        overlay = existing
+      } else {
+        overlay = document.createElement(.div)
+        overlay.className = "frame-crop"
+        overlay.setAttribute("aria-hidden", "true")
+        overlay.setAttribute(data("restored"), "true")
+        for corner in ["nw", "ne", "sw", "se"] {
+          let handle = document.createElement(.div)
+          handle.className = "frame-crop-handle"
+          handle.setAttribute(data("corner"), corner)
+          overlay.appendChild(handle)
+        }
+        vp.appendChild(overlay)
+      }
+      let pxX = Double(box.x) / 1000.0 * placement.width
+      let pxY = Double(box.y) / 1000.0 * placement.height
+      let pxW = Double(box.w) / 1000.0 * placement.width
+      let pxH = Double(box.h) / 1000.0 * placement.height
+      overlay.removeAttribute(.hidden)
+      overlay.style.setProperty("left", stringJoin([doubleToString(placement.panX + pxX * placement.zoom), "px"], separator: ""))
+      overlay.style.setProperty("top", stringJoin([doubleToString(placement.panY + pxY * placement.zoom), "px"], separator: ""))
+      overlay.style.setProperty("width", stringJoin([doubleToString(pxW * placement.zoom), "px"], separator: ""))
+      overlay.style.setProperty("height", stringJoin([doubleToString(pxH * placement.zoom), "px"], separator: ""))
     }
 
     private func updateUI() {
