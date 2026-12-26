@@ -457,6 +457,7 @@
               div {}
                 .class("artifact-compare-frame")
                 .ariaHidden(true)
+                .setAttribute("inert", "")
               div {
                 div {
                   div { compareParse }
@@ -497,6 +498,12 @@
           }
         }
         .class("artifact-viewer-container")
+
+        // Owned alert host inside the viewer root (`F03`) so image/manifest
+        // load errors and their Retry button remain inside the active top
+        // layer and Tab cycle in both `:fullscreen` and `[data-fills-window]`.
+        div {}
+          .class("artifact-error-host")
 
         // ── Footer ───────────────────────────────────────────────────────────
         let hasFooterStart = (rawSwitch && !markup.isEmpty) || hasHeader
@@ -658,6 +665,9 @@
       .class("artifact-view")
       .data("manifest-url", manifestURL)
       .data("start-canvas", startCanvas.map { "\($0)" } ?? "")
+      .data(
+        "current-frame-index",
+        pageCount.map { min(max(0, startCanvas ?? 0), max($0 - 1, 0)) } ?? max(0, startCanvas ?? 0))
       .data("start-service", startService ?? "")
       .data("style", style.rawValue)
       // Hidden until the reader knows the session's choice, so that a reader
@@ -960,12 +970,22 @@
         minHeight(0)
         overflow(.clip)
       }
-      selector("& + .artifact-error-alert") {
+      descendant(".artifact-error-host") {
+        flexShrink(0)
+        padding(spacing8)
+        backgroundColor(backgroundColorBase)
+        borderBlockStart(borderWidthBase, .solid, borderColorSubtle)
+        boxSizing(.borderBox)
+      }
+      descendant(".artifact-error-host:empty") {
+        display(.none)
+      }
+      descendant(".artifact-error-alert") {
         display(.flex)
         alignItems(.flexStart)
         gap(spacing8)
         width(perc(100))
-        marginBlockStart(spacing16)
+        margin(0)
         padding(spacing16)
         borderWidth(borderWidthBase)
         borderStyle(.solid)
@@ -978,14 +998,14 @@
         lineHeight(lineHeightMedium26)
         boxSizing(.borderBox)
       }
-      selector("& + .artifact-error-alert .artifact-error-icon") {
+      descendant(".artifact-error-alert .artifact-error-icon") {
         display(.flex)
         alignItems(.center)
         height(lineHeightMedium26)
         color(colorRed)
         flexShrink(0)
       }
-      selector("& + .artifact-error-alert .artifact-error-content") {
+      descendant(".artifact-error-alert .artifact-error-content") {
         display(.flex)
         flexWrap(.wrap)
         alignItems(.center)
@@ -994,16 +1014,16 @@
         flex(1)
         minWidth(0)
       }
-      selector("& + .artifact-error-alert .artifact-error-message") {
+      descendant(".artifact-error-alert .artifact-error-message") {
         flex(1, 1, px(240))
         minWidth(0)
         overflowWrap(.anywhere)
       }
-      selector("& + .artifact-error-alert .artifact-error-retry") {
+      descendant(".artifact-error-alert .artifact-error-retry") {
         display(.inlineFlex)
         alignItems(.center)
         gap(spacing8)
-        padding(spacing4, spacing8)
+        padding(spacing8)
         borderWidth(0)
         borderStyle(.none)
         borderRadius(borderRadiusBase)
@@ -1016,14 +1036,17 @@
         cursor(.pointer)
         boxSizing(.borderBox)
       }
-      selector("& + .artifact-error-alert .artifact-error-retry:hover", "& + .artifact-error-alert .artifact-error-retry:focus-visible") {
+      selector(
+        "& .artifact-error-alert .artifact-error-retry:hover",
+        "& .artifact-error-alert .artifact-error-retry:focus-visible"
+      ) {
         backgroundColor(backgroundColorBlueSubtleHover)
         color(colorBlueHover)
       }
-      selector("& + .artifact-error-alert .artifact-error-retry:active") {
+      descendant(".artifact-error-alert .artifact-error-retry:active") {
         backgroundColor(backgroundColorBlueSubtleActive)
       }
-      selector("& + .artifact-error-alert .artifact-error-retry svg") {
+      descendant(".artifact-error-alert .artifact-error-retry svg") {
         display(.block)
         flexShrink(0)
       }
@@ -2241,6 +2264,62 @@ public enum ArtifactPageInput {
     return page > total ? total : page
   }
 
+  /// Pure, WASM-safe parser for non-negative 0-based frame indices carried in
+  /// `data-current-frame-index`, `data-page-index`, or `data-start-canvas`.
+  /// Rejects negative strings (including `Int.min`), empty strings, and
+  /// non-digits; clamps overflowing positive digit strings to `Int.max - 1` so
+  /// downstream `+ 1` conversion to 1-based frame numbers cannot trap on `wasm32`.
+  public static func parseNonNegativeIndex(_ raw: String) -> Int? {
+    let bytes = Array(raw.utf8)
+    var start = 0
+    var end = bytes.count
+    while start < end && isASCIIWhitespace(bytes[start]) { start += 1 }
+    while end > start && isASCIIWhitespace(bytes[end - 1]) { end -= 1 }
+    guard start < end else { return nil }
+
+    var value = 0
+    var overflowed = false
+    let limit = Int.max - 1
+    var index = start
+    while index < end {
+      let byte = bytes[index]
+      guard byte >= 48 && byte <= 57 else { return nil }
+      if !overflowed {
+        let (timesTen, mulOverflow) = value.multipliedReportingOverflow(by: 10)
+        let (next, addOverflow) = timesTen.addingReportingOverflow(Int(byte - 48))
+        if mulOverflow || addOverflow || next > limit {
+          value = limit
+          overflowed = true
+        } else {
+          value = next
+        }
+      }
+      index += 1
+    }
+    return value
+  }
+
+  /// Resolves the authoritative committed 0-based frame index from viewer
+  /// state attributes (`data-current-frame-index`, falling back to the active
+  /// `.tei-page`'s `data-page-index`, then `data-start-canvas`), clamping to
+  /// `>= 0` and NEVER reading or subtracting from `.page-box`.
+  public static func committedIndex(
+    currentFrameIndex: String?,
+    activePageIndex: String? = nil,
+    startCanvas: String? = nil
+  ) -> Int {
+    if let raw = currentFrameIndex, let idx = parseNonNegativeIndex(raw) {
+      return idx
+    }
+    if let raw = activePageIndex, let idx = parseNonNegativeIndex(raw) {
+      return idx
+    }
+    if let raw = startCanvas, let idx = parseNonNegativeIndex(raw) {
+      return idx
+    }
+    return 0
+  }
+
   private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
     byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
   }
@@ -2262,6 +2341,149 @@ public enum ArtifactRuleComparison {
   }
 }
 
+/// Pure, WASM-safe bookkeeping for one-shot figure `"load"` listeners, keyed by
+/// bridge node ID (`Int32`) and listener handle (`Int32`).
+///
+/// Tracks only valid registrations (`nodeID >= 0`, `handle >= 0`), supports
+/// one-shot removal by `(nodeID, handle)` (never Swift object identity `===`),
+/// and prunes disconnected/evicted nodes across windowed page eviction cycles.
+public struct FigureListenerBookkeeping: Sendable {
+  public struct Entry: Sendable {
+    public let nodeID: Int32
+    public let handle: Int32
+
+    public init(nodeID: Int32, handle: Int32) {
+      self.nodeID = nodeID
+      self.handle = handle
+    }
+  }
+
+  public private(set) var entries: [Entry] = []
+
+  public init() {}
+
+  public var count: Int { entries.count }
+  public var isEmpty: Bool { entries.isEmpty }
+
+  /// Records `(nodeID, handle)` when both are non-negative; ignores failed
+  /// registrations (`< 0`) and duplicate `(nodeID, handle)` pairs.
+  @discardableResult
+  public mutating func add(nodeID: Int32, handle: Int32) -> Bool {
+    guard nodeID >= 0, handle >= 0 else { return false }
+    for entry in entries where entry.nodeID == nodeID && entry.handle == handle {
+      return false
+    }
+    entries.append(Entry(nodeID: nodeID, handle: handle))
+    return true
+  }
+
+  /// Removes a single `(nodeID, handle)` entry (for example, when a one-shot
+  /// `"load"` callback fires). Returns `true` if a matching entry was removed.
+  @discardableResult
+  public mutating func remove(nodeID: Int32, handle: Int32) -> Bool {
+    var kept: [Entry] = []
+    kept.reserveCapacity(entries.count)
+    var removed = false
+    for entry in entries {
+      if entry.nodeID == nodeID && entry.handle == handle {
+        removed = true
+        continue
+      }
+      kept.append(entry)
+    }
+    entries = kept
+    return removed
+  }
+
+  /// Retains only entries for which `isConnected(nodeID)` returns `true`,
+  /// returning all dropped entries in order so the caller can clean up any
+  /// listener still attached to a node moved outside the viewer root.
+  @discardableResult
+  public mutating func prune(isConnected: (Int32) -> Bool) -> [Entry] {
+    var kept: [Entry] = []
+    kept.reserveCapacity(entries.count)
+    var pruned: [Entry] = []
+    for entry in entries {
+      if isConnected(entry.nodeID) {
+        kept.append(entry)
+      } else {
+        pruned.append(entry)
+      }
+    }
+    entries = kept
+    return pruned
+  }
+
+  /// Drains and returns all tracked entries (used on viewer `detach()`).
+  public mutating func removeAll() -> [Entry] {
+    let drained = entries
+    entries = []
+    return drained
+  }
+}
+
+#if SERVER
+  extension FigureListenerBookkeeping.Entry: Equatable {}
+#endif
+
+/// Pure, WASM-safe handle bookkeeping for `ArtifactHydration.Instance.whenNear`:
+/// replaces any prior `IntersectionObserver` handle, signals immediate fallback
+/// execution when already near the viewport or when observer registration fails
+/// (`< 0`), and fires one-shot intersection callbacks at most once.
+public struct ArtifactNearObserver: Sendable {
+  public private(set) var handle: Int32 = -1
+
+  public init() {}
+
+  /// Replaces any prior observer handle via `unobserve`, then registers a new
+  /// observer when not `isAlreadyNear`. Returns `true` when the caller should
+  /// invoke `action()` immediately (already near, or `observe()` returned `< 0`).
+  @discardableResult
+  public mutating func register(
+    isAlreadyNear: Bool,
+    unobserve: (Int32) -> Void,
+    observe: () -> Int32
+  ) -> Bool {
+    if handle >= 0 {
+      let previous = handle
+      handle = -1
+      unobserve(previous)
+    }
+    if isAlreadyNear {
+      return true
+    }
+    let registered = observe()
+    if registered < 0 {
+      handle = -1
+      return true
+    }
+    handle = registered
+    return false
+  }
+
+  /// Consumes an intersection callback: if `near` and an observer is active,
+  /// clears the handle, calls `unobserve`, and returns `true` so the caller
+  /// invokes `action()` once outside the `inout` mutation.
+  public mutating func consumeIntersection(
+    near: Bool,
+    unobserve: (Int32) -> Void
+  ) -> Bool {
+    guard near, handle >= 0 else { return false }
+    let active = handle
+    handle = -1
+    unobserve(active)
+    return true
+  }
+
+  /// Unobserves and clears any active handle (used on viewer `detach()`).
+  public mutating func cancel(unobserve: (Int32) -> Void) {
+    guard handle >= 0 else { return }
+    let active = handle
+    handle = -1
+    unobserve(active)
+  }
+}
+
 #if CLIENT
   import CSSBuilder
   import CSSOMBuilder
@@ -2272,6 +2494,19 @@ public enum ArtifactRuleComparison {
   import WebAPIs
   import WebTypes
   import WebComponents
+
+  extension ArtifactPageInput {
+    /// Reads the viewer's authoritative committed 0-based canvas index from
+    /// `data-current-frame-index` (falling back to the active `.tei-page`'s
+    /// `data-page-index` or `data-start-canvas`), clamped to `>= 0`.
+    /// Never reads the uncommitted user-editable `.page-box` input.
+    public static func committedIndex(of viewer: DOM.Element) -> Int {
+      committedIndex(
+        currentFrameIndex: viewer.getAttribute(data("current-frame-index")),
+        activePageIndex: viewer.querySelector(".artifact-markup .tei-page[data-active='true']")?.getAttribute(data("page-index")),
+        startCanvas: viewer.getAttribute(data("start-canvas")))
+    }
+  }
 
   public final class ArtifactHydration: @unchecked Sendable {
     public static nonisolated(unsafe) var instance: ArtifactHydration?
@@ -2385,7 +2620,7 @@ public enum ArtifactRuleComparison {
         let instance = Instance(
           root: viewer,
           manifestURL: manifestURL,
-          startFrame: parseInt(viewer.dataset["start-canvas"] ?? ""),
+          startFrame: ArtifactPageInput.parseNonNegativeIndex(viewer.dataset["start-canvas"] ?? ""),
           startService: viewer.dataset["start-service"] ?? ""
         )
         // Reveal `.tei-view` only after `Instance.init` has activated and fitted
@@ -2466,7 +2701,9 @@ public enum ArtifactRuleComparison {
         )
       )
       window.fetch(url) { response in
-        Self.complete(requestID: requestID, url: url, json: response.jsonString)
+        Self.complete(
+          requestID: requestID, url: url,
+          json: ArtifactManifest.responsePayload(ok: response.ok, body: response.jsonString))
       }
     }
 
@@ -2476,7 +2713,7 @@ public enum ArtifactRuleComparison {
       if entry.timerID >= 0 {
         window.clearTimeout(entry.timerID)
       }
-      if let json, ArtifactManifest.parse(json).canvasSwitch != .pending {
+      if let json, ArtifactManifest.shouldCacheResponse(ok: true, body: json) {
         let bytes = json.utf8.count
         if bytes <= maxBytes {
           if let existing = answers.firstIndex(where: { stringEquals($0.url, url) }) {
@@ -2618,7 +2855,7 @@ public enum ArtifactRuleComparison {
     }
     private func savedFrameIndex() -> Int {
       guard !stringIsEmpty(manifestURL) else { return 0 }
-      return parseInt(localStorage.getItem(storageKey()) ?? "") ?? 0
+      return ArtifactPageInput.parseNonNegativeIndex(localStorage.getItem(storageKey()) ?? "") ?? 0
     }
 
     /// The window and document listeners, observers, and timers, so a reader
@@ -2656,15 +2893,52 @@ public enum ArtifactRuleComparison {
     /// takes the old viewer with it, and nothing tells the reader.
     var isInDocument: Bool { document.body.contains(root) }
 
-    private var figureLoadListeners: [(DOM.Element, Int32)] = []
+    private var figureLoadListeners = FigureListenerBookkeeping()
+
+    private final class LoadListenerBox: @unchecked Sendable {
+      var handle: Int32 = -1
+    }
+
+    private func pruneFigureLoadListeners() {
+      let root = self.root
+      let pruned = figureLoadListeners.prune { nodeID in
+        let image = DOM.Element(id: nodeID)
+        return image.isConnected && root.contains(image)
+      }
+      for entry in pruned {
+        let image = DOM.Element(id: entry.nodeID)
+        if image.isConnected {
+          image.removeEventListener("load", entry.handle)
+        }
+      }
+    }
+
+    private func watchFigureLoadOnce(_ image: DOM.Element, onLoad: @escaping @Sendable () -> Void) {
+      pruneFigureLoadListeners()
+      let box = LoadListenerBox()
+      let imageID = image.id
+      let handle = image.addEventListener("load", { [self, image, box] _ in
+        let h = box.handle
+        if h >= 0 {
+          box.handle = -1
+          image.removeEventListener("load", h)
+          self.figureLoadListeners.remove(nodeID: imageID, handle: h)
+        }
+        guard self.isInDocument, image.isConnected, self.root.contains(image) else { return }
+        onLoad()
+      }, capture: false, passive: true)
+      box.handle = handle
+      if handle >= 0 {
+        figureLoadListeners.add(nodeID: imageID, handle: handle)
+      }
+    }
 
     /// Let go of everything outside the viewer. The viewer's own listeners
     /// went with it; the window's, document's, observers', and timers' did not.
     func detach() {
-      for (image, handle) in figureLoadListeners {
-        image.removeEventListener("load", handle)
+      for entry in figureLoadListeners.removeAll() {
+        DOM.Element(id: entry.nodeID).removeEventListener("load", entry.handle)
       }
-      figureLoadListeners = []
       if keyDownListener >= 0 {
         window.removeEventListener(.keydown, keyDownListener)
         keyDownListener = -1
@@ -2692,9 +2966,9 @@ public enum ArtifactRuleComparison {
       endPan()
       endComparePan()
       cancelDrag()
-      if nearHandle >= 0 {
-        root.unobserveIntersection(nearHandle)
-        nearHandle = -1
+      let root = self.root
+      nearObserver.cancel { handle in
+        root.unobserveIntersection(handle)
       }
       if paneResizeHandle >= 0 {
         parsePane?.unobserveResize(paneResizeHandle)
@@ -2721,7 +2995,7 @@ public enum ArtifactRuleComparison {
       manifestGeneration &+= 1
       primaryFrameFailed = false
       compareFrameFailed = false
-      clearObjectError()
+      clearObjectError(restoreFocus: false)
       if let placeholder = fillsWindowPlaceholder {
         placeholder.parentElement?.removeChild(placeholder)
         placeholder.forgetIfDetached()
@@ -2758,6 +3032,8 @@ public enum ArtifactRuleComparison {
       editableCode = stringEquals(root.dataset["editable-code"] ?? "false", "true")
       object = root.querySelector(".artifact-object")
       compareFrameSlot = root.querySelector(".artifact-compare-frame")
+      compareFrameSlot?.setAttribute("aria-hidden", "true")
+      compareFrameSlot?.setAttribute("inert", "")
       pageInput = root.querySelector(".artifact-page-nav .page-box")
       pageTotal = root.querySelector(".artifact-page-nav .pagination-total")
       frameLabelEl = root.querySelector(".artifact-canvas-label")
@@ -2796,6 +3072,8 @@ public enum ArtifactRuleComparison {
       // cached word handles so correspondence and highlights bind to the fresh DOM.
       _ = root.addEventListener("artifact-rendering-replaced") { [self] _ in
         self.wordLinks = nil
+        self.compareWordLinks = nil
+        self.pruneFigureLoadListeners()
         self.overlayTarget = OverlayTarget()
         self.invalidateStructure()
         self.showQuote()
@@ -2842,7 +3120,7 @@ public enum ArtifactRuleComparison {
       // Or by its place in the sequence (0-based), as a roster of the
       // canvases names it: `artifact-show-canvas`.
       _ = root.addEventListener("artifact-show-canvas") { [self] (event: Event) in
-        if let index = Int(event.detail) {
+        if let index = ArtifactPageInput.parseNonNegativeIndex(event.detail) {
           if self.serviceIDs.isEmpty {
             self.startService = ""
             self.startFrame = index
@@ -2874,6 +3152,11 @@ public enum ArtifactRuleComparison {
       _ = root.addEventListener("artifact-markup-added") { [self] _ in
         self.wordLinks = nil
         self.compareWordLinks = nil
+        self.overlayTarget = OverlayTarget()
+        self.compareOverlayTarget = OverlayTarget()
+        self.invalidateStructure()
+        self.invalidateCompareStructure()
+        self.pruneFigureLoadListeners()
         for pane in self.parsePanes {
           let index = parseInt(pane.dataset["page-index"] ?? "") ?? -1
           if self.manifestFailed, index >= 0, index < self.serviceIDs.count, stringIsEmpty(self.serviceIDs[index]) {
@@ -2899,6 +3182,8 @@ public enum ArtifactRuleComparison {
       _ = root.addEventListener("artifact-zones-loaded") { [self] _ in
         self.wordLinks = nil
         self.compareWordLinks = nil
+        self.overlayTarget = OverlayTarget()
+        self.compareOverlayTarget = OverlayTarget()
         self.invalidateStructure()
         self.invalidateCompareStructure()
         self.showQuote()
@@ -2925,25 +3210,41 @@ public enum ArtifactRuleComparison {
       }
     }
 
-    /// The observer waiting for the viewer to come near the screen
-    /// (`whenNear`); -1 for none.
-    private var nearHandle: Int32 = -1
+    /// The observer waiting for the viewer to come near the screen (`whenNear`).
+    private var nearObserver = ArtifactNearObserver()
 
     /// `action` once the viewer is on screen or within a screen of it (an
     /// `IntersectionObserver` whose margin is the screen's height), at once
-    /// where it already is; a viewer with no box (in a closed accordion)
-    /// waits till it has one.
+    /// where it already is or if observer registration fails (`< 0`); a viewer
+    /// with no box (in a closed accordion) waits till it has one.
     private func whenNear(_ action: @escaping @Sendable () -> Void) {
+      let root = self.root
       let height = window.innerHeight
+      let alreadyNear: Bool
       if let rect = root.getBoundingClientRect(), rect.height > 0, rect.bottom > -height, rect.top < 2 * height {
-        action()
-        return
+        alreadyNear = true
+      } else {
+        alreadyNear = false
       }
-      let margin = stringJoin([intToString(Int(height)), "px 0px"], separator: "")
-      nearHandle = root.observeIntersection(rootMargin: margin) { [self] near in
-        guard near, self.nearHandle >= 0 else { return }
-        self.root.unobserveIntersection(self.nearHandle)
-        self.nearHandle = -1
+      let runNow = nearObserver.register(
+        isAlreadyNear: alreadyNear,
+        unobserve: { handle in
+          root.unobserveIntersection(handle)
+        },
+        observe: {
+          let margin = stringJoin([intToString(Int(height)), "px 0px"], separator: "")
+          return root.observeIntersection(rootMargin: margin) { [self] near in
+            if self.nearObserver.consumeIntersection(
+              near: near,
+              unobserve: { handle in
+                root.unobserveIntersection(handle)
+              })
+            {
+              action()
+            }
+          }
+        })
+      if runNow {
         action()
       }
     }
@@ -3877,6 +4178,8 @@ public enum ArtifactRuleComparison {
         comparePane.setAttribute("tabindex", blockFocus ? "-1" : "0")
         if blockFocus { comparePane.blur() }
       }
+      for canvas in frameViews { canvas.syncInteractivity() }
+      for canvas in compareFrameViews { canvas.syncInteractivity() }
       // The overlay's switch disabled, as Detach's is, where it cannot
       // apply: Raw, the Header, Reflow, a single pane alone (neither Frame
       // nor Compare open), or a page with nothing to overlay.
@@ -4743,7 +5046,7 @@ public enum ArtifactRuleComparison {
       // title page's 2.5 times, user 2026-10-28: the panes' sync zoomed
       // the image far past the text).
       let zoom = layer.offsetWidth > 0 ? box.width / layer.offsetWidth : stated
-      let id = stringJoin([page.getAttribute(data("service-id")) ?? "", layer.getAttribute(data("layer")) ?? ""], separator: " ")
+      let id = pageCacheKey(page: page, layer: layer)
       let cached = compare ? compareOverlayTarget : overlayTarget
       if !stringEquals(cached.page, id) || cached.box.count != 4 {
         let textBlockElement = layer.querySelector(".tei-text-block") ?? layer
@@ -4774,8 +5077,7 @@ public enum ArtifactRuleComparison {
         // measured again once it has (as a drawing once inlined).
         for image in textBlockElement.querySelectorAll(".tei-figure-image:not([data-measured-on-load])") {
           image.setAttribute(data("measured-on-load"), "true")
-          let handle = image.addEventListener("load", { [self] _ in
-            guard self.isInDocument else { return }
+          watchFigureLoadOnce(image) { [self] in
             if compare {
               self.compareOverlayTarget = OverlayTarget()
               self.invalidateCompareStructure()
@@ -4785,8 +5087,7 @@ public enum ArtifactRuleComparison {
               self.invalidateStructure()
               self.scheduleZoom()
             }
-          }, capture: false, passive: true)
-          figureLoadListeners.append((image, handle))
+          }
         }
         var ink = InkExtent()
         // How each line is set (`StructureAlignment`, as the structure's
@@ -4818,13 +5119,21 @@ public enum ArtifactRuleComparison {
         // (a face wider than the print's) runs past it, and the scan's text
         // block is the measure's. A block whose ink reaches both of the
         // type area's sides within a word space of its face (its lines
-        // justified to the measure) spans it (`laid`).
+        // justified to the measure) spans it (`laid`). In vertical writing
+        // modes the inline measure runs along Y, so clamp and test top/bottom.
         var spans = false
         if textBlockElement.id != layer.id, let edges = textBlockElement.getBoundingClientRect() {
-          ink.left = max(ink.left, edges.left)
-          ink.right = min(ink.right, edges.right)
+          let style = window.getComputedStyle(textBlockElement)
+          let blockAxis = InkExtent.WritingAxis.from(
+            cssWritingMode: style.getPropertyValue("writing-mode"))
+          if blockAxis.isVertical {
+            ink.top = max(ink.top, edges.top)
+            ink.bottom = min(ink.bottom, edges.bottom)
+          } else {
+            ink.left = max(ink.left, edges.left)
+            ink.right = min(ink.right, edges.right)
+          }
           if let context = measurementContext() {
-            let style = window.getComputedStyle(textBlockElement)
             context.font = stringJoin(
               [
                 style.getPropertyValue("font-style"),
@@ -4834,7 +5143,11 @@ public enum ArtifactRuleComparison {
               ], separator: " ")
             context.fontStretch = style.getPropertyValue("font-stretch")
             let space = context.measureText(" ").width * zoom
-            spans = ink.left - edges.left <= space && edges.right - ink.right <= space
+            if blockAxis.isVertical {
+              spans = ink.top - edges.top <= space && edges.bottom - ink.bottom <= space
+            } else {
+              spans = ink.left - edges.left <= space && edges.right - ink.right <= space
+            }
           }
         }
         guard let measured = ink.box, zoom > 0 else { return nil }
@@ -4906,6 +5219,42 @@ public enum ArtifactRuleComparison {
       inkLinesWithText(of: node, in: parent, context: context, range: range).map { $0.row }
     }
 
+    /// Snapshot- and generation-pinned cache key shared across `WordLinks`,
+    /// `Structure`, `OverlayTarget`, and `registrationShift` (`F20`).
+    private func pageCacheKey(page: DOM.Element, layer: DOM.Element) -> String {
+      OverlayRegistration.cacheKey(
+        serviceID: page.getAttribute(data("service-id")) ?? "",
+        layer: layer.getAttribute(data("layer")) ?? "",
+        snapshot: page.getAttribute(data("page-snapshot")) ?? "",
+        paneGen: page.getAttribute(data("pane-gen")) ?? "")
+    }
+
+    /// Resolves the computed writing axis of an element, falling back to its
+    /// descendant `.tei-text-block` when `writing-mode` is scoped inside a
+    /// `data-type-area="true"` page wrapper.
+    private func writingAxis(of element: DOM.Element) -> InkExtent.WritingAxis {
+      let own = InkExtent.WritingAxis.from(
+        cssWritingMode: window.getComputedStyle(element).getPropertyValue("writing-mode"))
+      if own.isVertical { return own }
+      if let textBlock = element.querySelector(".tei-text-block") {
+        return InkExtent.WritingAxis.from(
+          cssWritingMode: window.getComputedStyle(textBlock).getPropertyValue("writing-mode"))
+      }
+      return own
+    }
+
+    /// Resolves whether an element's layout direction is right-to-left, falling
+    /// back to its descendant `.tei-text-block` when scoped there.
+    private func isRightToLeft(of element: DOM.Element) -> Bool {
+      if stringEquals(window.getComputedStyle(element).getPropertyValue("direction"), "rtl") {
+        return true
+      }
+      if let textBlock = element.querySelector(".tei-text-block") {
+        return stringEquals(window.getComputedStyle(textBlock).getPropertyValue("direction"), "rtl")
+      }
+      return false
+    }
+
     private func inkLinesWithText(
       of node: DOM.Text, in parent: DOM.Element, context: DOM.CanvasRenderingContext2D, range: DOM.Range
     ) -> [(row: StructureRow, text: String)] {
@@ -4935,6 +5284,7 @@ public enum ArtifactRuleComparison {
         String(decoding: bytes[from..<to], as: UTF8.self)
       }
       let style = window.getComputedStyle(parent)
+      let axis = InkExtent.WritingAxis.from(cssWritingMode: style.getPropertyValue("writing-mode"))
       context.font = stringJoin(
         [
           style.getPropertyValue("font-style"),
@@ -4947,9 +5297,79 @@ public enum ArtifactRuleComparison {
       context.fontKerning = style.getPropertyValue("font-kerning")
       range.setStart(node, 0)
       range.setEnd(node, node.length)
+      if axis.isVertical {
+        let boxes = range.getClientRects().filter { $0.width > 0 && $0.height > 0 }
+        let clientRects = boxes.map {
+          InkExtent.MeasuredRect(left: $0.left, top: $0.top, right: $0.right, bottom: $0.bottom)
+        }
+        guard !clientRects.isEmpty else { return [] }
+        let oneLine = InkExtent.isSingleLine(clientRects, axis: axis)
+        var runs: [InkExtent.GlyphRun] = []
+        if oneLine, let firstGlyph = glyphs.first, let lastGlyph = glyphs.last {
+          if glyphs.count == 1 {
+            if let rect = drawn(firstGlyph.start, firstGlyph.end), rect.width > 0, rect.height > 0 {
+              let measured = InkExtent.MeasuredRect(
+                left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom)
+              runs = [
+                InkExtent.GlyphRun(
+                  start: firstGlyph.start, end: firstGlyph.end,
+                  from: firstGlyph.from, to: firstGlyph.to,
+                  firstRect: measured, lastRect: measured)
+              ]
+            }
+          } else if let firstDOM = drawn(firstGlyph.start, firstGlyph.end),
+            let lastDOM = drawn(lastGlyph.start, lastGlyph.end),
+            firstDOM.width > 0, firstDOM.height > 0, lastDOM.width > 0, lastDOM.height > 0,
+            firstDOM.left < lastDOM.right, lastDOM.left < firstDOM.right
+          {
+            let firstRect = InkExtent.MeasuredRect(
+              left: firstDOM.left, top: firstDOM.top, right: firstDOM.right, bottom: firstDOM.bottom)
+            let lastRect = InkExtent.MeasuredRect(
+              left: lastDOM.left, top: lastDOM.top, right: lastDOM.right, bottom: lastDOM.bottom)
+            runs = [
+              InkExtent.GlyphRun(
+                start: firstGlyph.start, end: lastGlyph.end,
+                from: firstGlyph.from, to: lastGlyph.to,
+                firstRect: firstRect, lastRect: lastRect)
+            ]
+          }
+        }
+        if runs.isEmpty {
+          var measuredGlyphs: [(start: Int, end: Int, from: Int, to: Int, rect: InkExtent.MeasuredRect)] = []
+          for glyph in glyphs {
+            guard let rect = drawn(glyph.start, glyph.end), rect.width > 0, rect.height > 0 else { continue }
+            measuredGlyphs.append(
+              (
+                glyph.start, glyph.end, glyph.from, glyph.to,
+                InkExtent.MeasuredRect(left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom)
+              ))
+          }
+          runs = InkExtent.groupGlyphs(measuredGlyphs, axis: axis)
+        }
+        for run in runs {
+          guard let box = drawn(run.start, run.end) else { continue }
+          let slice = text(run.from, run.to)
+          let metrics = context.measureText(slice)
+          guard
+            let col = InkExtent.verticalColumn(
+              drawnLeft: box.left, drawnRight: box.right,
+              firstGlyphTop: min(run.firstRect.top, run.lastRect.top),
+              lastGlyphBottom: max(run.firstRect.bottom, run.lastRect.bottom),
+              fontAscent: metrics.fontBoundingBoxAscent, fontDescent: metrics.fontBoundingBoxDescent,
+              inkAscent: metrics.actualBoundingBoxAscent, inkDescent: metrics.actualBoundingBoxDescent)
+          else { continue }
+          var row = StructureRow(left: col.left, top: col.top, right: col.right, bottom: col.bottom)
+          row.baseline = col.baseline
+          found.append((row, slice))
+        }
+        return found
+      }
       let boxes = range.getClientRects().filter { $0.height > 0 }
-      guard let firstBox = boxes.first else { return [] }
-      let oneLine = boxes.allSatisfy { $0.top < firstBox.bottom && firstBox.top < $0.bottom }
+      let clientRects = boxes.map {
+        InkExtent.MeasuredRect(left: $0.left, top: $0.top, right: $0.right, bottom: $0.bottom)
+      }
+      guard !clientRects.isEmpty else { return [] }
+      let oneLine = InkExtent.isSingleLine(clientRects, axis: axis)
       // Each line: its span (UTF-16, UTF-8), its rows, its first and last
       // glyph's bytes and drawn left.
       var lines: [(start: Int, end: Int, from: Int, to: Int, top: Double, bottom: Double, ends: [(Int, Int, Double)])] =
@@ -5071,7 +5491,7 @@ public enum ArtifactRuleComparison {
       // (`editionOnFrame`), the overlay's room fitting it where the image
       // has no place yet.
       if overlayOn && progress >= 1, let page = layer.closest(".tei-page") {
-        let key = stringJoin([page.getAttribute(data("service-id")) ?? "", layer.getAttribute(data("layer")) ?? ""], separator: " ")
+        let key = pageCacheKey(page: page, layer: layer)
         if shownFrame != nil, overlayZone(in: page) != nil, !stringEquals(registrationShift.key, key) {
           _ = currentStructure()
         }
@@ -5100,19 +5520,19 @@ public enum ArtifactRuleComparison {
           let layerW = layer.offsetWidth > 0 ? layer.offsetWidth : natural.width
           let layerH = layer.offsetHeight > 0 ? layer.offsetHeight : natural.height
           if let sizing = shownFrame?.sizing, let zone = overlayZone(),
-            let scan = scanBlock(zone: zone, sizing: (sizing.width, sizing.height)),
             let block = textBlock(in: layer, drawnAt: 1),
-            block.count == 4, block[2] > block[0], block[3] > block[1],
+            let transform = OverlayRegistration.SyncTransform(
+              textBlock: block, scanZone: zone, scanSize: (sizing.width, sizing.height)),
             sizing.fit > 0, sizing.viewportWidth > 0, region.scale > 0,
-            pane.clientWidth > 0, layerW > 0, layerH > 0, fit > 0
+            pane.clientWidth > 0, layerW > 0, layerH > 0, fit > 0,
+            let mapped = transform.mapScanToText(
+              x: region.centerX * sizing.width, y: region.centerY * sizing.height)
           {
-            let u = (region.centerX * sizing.width - scan[0]) / (scan[2] - scan[0])
-            let v = (region.centerY * sizing.height - scan[1]) / (scan[3] - scan[1])
-            tx = (block[0] + u * (block[2] - block[0])) / layerW
-            ty = (block[1] + v * (block[3] - block[1])) / layerH
-            let share = sizing.viewportWidth / (region.scale * sizing.fit) / (scan[2] - scan[0])
-            let mappedZoom = Double(pane.clientWidth) / (share * (block[2] - block[0]))
-            if mappedZoom / fit <= Self.wholeScale { return fittedBack }
+            tx = mapped.x / layerW
+            ty = mapped.y / layerH
+            let frameZoom = region.scale * sizing.fit
+            let mappedZoom = (Double(pane.clientWidth) / sizing.viewportWidth) * frameZoom * mapped.scale
+            if !mappedZoom.isFinite || mappedZoom / fit <= Self.wholeScale { return fittedBack }
             let limit = region.maxScale > 0 ? max(fit, mappedZoom * (region.maxScale / region.scale)) : maxZoom(fit: fit)
             targetZoom = max(fit, min(limit, mappedZoom))
           } else {
@@ -5525,7 +5945,7 @@ public enum ArtifactRuleComparison {
       let fit = containFit(width: natural.width, height: natural.height, paneWidth: paneWidth, paneHeight: paneHeight)
       lastCompareFit = fit
 
-      let key = stringJoin([page.getAttribute(data("service-id")) ?? "", layer.getAttribute(data("layer")) ?? ""], separator: " ")
+      let key = pageCacheKey(page: page, layer: layer)
       if shownCompareFrame != nil, overlayZone(in: page) != nil, !stringEquals(compareRegistrationShift.key, key) {
         _ = currentStructure(compare: true)
       }
@@ -6160,16 +6580,11 @@ public enum ArtifactRuleComparison {
       return shownFrame?.region.map(textTerms)?.maxScale
     }
 
-    /// The page's main text block on both sides, the two panes' sync's
-    /// common ground (user, 2026-10-28: the image is the photograph—its
-    /// facing leaf, its ruler, its mount—and the text its leaf alone, so a
-    /// fraction of one is no fraction of the other): the scan's text block
-    /// (its zone's bounds, in the image's pixels) and the rendered one (its
-    /// ink, as the overlay registers by: `textBlock(in:drawnAt:)`, in the
-    /// shown layer at zoom 1), and the layer's size at zoom 1. Nil where
-    /// the page has no text block or none is drawn; then each pane is
-    /// matched by its whole, as before.
-    private func syncBlocks() -> (frame: [Double], text: [Double], layer: (width: Double, height: Double))? {
+    /// The page's projective correspondence between its rendered text block and
+    /// its photographed scan text block (`OverlayRegistration.SyncTransform`),
+    /// plus the layer's unzoomed size. Nil where the page has no text block or
+    /// none is drawn; then each pane is matched by its whole, as before.
+    private func syncBlocks() -> (transform: OverlayRegistration.SyncTransform, layer: (width: Double, height: Double))? {
       // The layer's own size, its layout's: its box over the zoom its
       // attribute states read a page turned to, not yet scaled, at the
       // page before's zoom (Hamlet Q1's cover from p. 3, a zoom set by
@@ -6177,39 +6592,26 @@ public enum ArtifactRuleComparison {
       guard let sizing = shownFrame?.sizing, let zone = overlayZone(), let layer = shownLayer(),
         layer.offsetWidth > 0, layer.offsetHeight > 0
       else { return nil }
-      guard let ink = textBlock(in: layer, drawnAt: currentZoom()), ink.count == 4, ink[2] > ink[0], ink[3] > ink[1],
-        let scan = scanBlock(zone: zone, sizing: (sizing.width, sizing.height))
+      guard let ink = textBlock(in: layer, drawnAt: currentZoom()),
+        let transform = OverlayRegistration.SyncTransform(
+          textBlock: ink, scanZone: zone, scanSize: (sizing.width, sizing.height))
       else { return nil }
-      return (scan, ink, (layer.offsetWidth, layer.offsetHeight))
-    }
-
-    /// The scan's text block (left, top, right, bottom) in the image's
-    /// pixels: its zone's mid-edges (without skew inflation), the zone in the
-    /// 0–1000 space.
-    private func scanBlock(zone: [Double], sizing: (width: Double, height: Double)) -> [Double]? {
-      guard zone.count >= 8 else { return nil }
-      let left = min(zone[0] + zone[6], zone[2] + zone[4]) / 2 / Self.zoneExtent * sizing.width
-      let right = max(zone[0] + zone[6], zone[2] + zone[4]) / 2 / Self.zoneExtent * sizing.width
-      let top = min(zone[1] + zone[3], zone[5] + zone[7]) / 2 / Self.zoneExtent * sizing.height
-      let bottom = max(zone[1] + zone[3], zone[5] + zone[7]) / 2 / Self.zoneExtent * sizing.height
-      guard right > left, bottom > top else { return nil }
-      return [left, top, right, bottom]
+      return (transform, (layer.offsetWidth, layer.offsetHeight))
     }
 
     /// A region of the text (fractions of its layer, its zoom over its fit)
-    /// as the image's: the same point of the text block, and the same
-    /// share of its width in view (`syncBlocks`).
+    /// as the image's: mapped through the registered projective homography
+    /// (`syncBlocks`) with local Jacobian zoom scale at the anchor (`F24`).
     private func frameTerms(_ text: ViewerZoom.Region) -> ViewerZoom.Region {
-      guard let blocks = syncBlocks(), let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
-        pane.clientWidth > 0
+      guard let synced = syncBlocks(), let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
+        pane.clientWidth > 0, text.scale > 0
       else { return text }
-      let (frame, block, layer) = blocks
-      let u = (text.centerX * layer.width - block[0]) / (block[2] - block[0])
-      let v = (text.centerY * layer.height - block[1]) / (block[3] - block[1])
-      // The share of the block's width the text pane shows, and the image's zoom that shows the same.
-      let share = Double(pane.clientWidth) / (text.scale * lastFit) / (block[2] - block[0])
-      let zoom = sizing.viewportWidth / (share * (frame[2] - frame[0]))
-      let factor = zoom / sizing.fit / text.scale
+      let (transform, layer) = synced
+      guard let mapped = transform.mapTextToScan(
+        x: text.centerX * layer.width, y: text.centerY * layer.height)
+      else { return text }
+      let factor = (sizing.viewportWidth / Double(pane.clientWidth)) * (lastFit / sizing.fit) / mapped.scale
+      guard factor.isFinite, factor > 0 else { return text }
       // The text at its fit is the image at its fit, as `textTerms` has it
       // the other way: a mode, never a number. The leaf fills its pane and
       // the photograph holds more than the leaf (user, 2026-10-31), so the
@@ -6217,30 +6619,31 @@ public enum ArtifactRuleComparison {
       // past its fit, its edge cut off, and the text, mapped back, past
       // its own, a scrollbar across.
       return .init(
-        centerX: (frame[0] + u * (frame[2] - frame[0])) / sizing.width,
-        centerY: (frame[1] + v * (frame[3] - frame[1])) / sizing.height,
+        centerX: mapped.x / sizing.width,
+        centerY: mapped.y / sizing.height,
         scale: text.scale <= Self.wholeScale ? 1 : text.scale * factor, maxScale: text.maxScale * factor)
     }
 
-    /// A region of the image as the text's (`frameTerms` the other way).
+    /// A region of the image as the text's (`frameTerms` the other way via the
+    /// exact inverse homography and local Jacobian at the mapped anchor, `F24`).
     private func textTerms(_ frame: ViewerZoom.Region) -> ViewerZoom.Region {
-      guard let blocks = syncBlocks(), let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
+      guard let synced = syncBlocks(), let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
         pane.clientWidth > 0, frame.scale > 0
       else { return frame }
-      let (scan, block, layer) = blocks
-      let u = (frame.centerX * sizing.width - scan[0]) / (scan[2] - scan[0])
-      let v = (frame.centerY * sizing.height - scan[1]) / (scan[3] - scan[1])
-      let share = sizing.viewportWidth / (frame.scale * sizing.fit) / (scan[2] - scan[0])
-      let zoom = Double(pane.clientWidth) / (share * (block[2] - block[0]))
-      let factor = zoom / lastFit / frame.scale
+      let (transform, layer) = synced
+      guard let mapped = transform.mapScanToText(
+        x: frame.centerX * sizing.width, y: frame.centerY * sizing.height)
+      else { return frame }
+      let factor = (Double(pane.clientWidth) / sizing.viewportWidth) * (sizing.fit / lastFit) * mapped.scale
+      guard factor.isFinite, factor > 0 else { return frame }
       // The image at its fit is the text at its fit, each its whole in
       // its pane: a mode, never a number. Mapped as a number, it was
       // the fit of the page turned from (`lastFit`) over a layer not yet
       // laid out, and the page turned to (Hamlet Q1's cover from p. 3,
       // user 2026-10-31) opened at that zoom, its leaf cut off.
       return .init(
-        centerX: (block[0] + u * (block[2] - block[0])) / layer.width,
-        centerY: (block[1] + v * (block[3] - block[1])) / layer.height,
+        centerX: mapped.x / layer.width,
+        centerY: mapped.y / layer.height,
         scale: frame.scale <= Self.wholeScale ? 1 : frame.scale * factor, maxScale: frame.maxScale * factor)
     }
 
@@ -7392,6 +7795,7 @@ public enum ArtifactRuleComparison {
 
     private func loadFrame(_ idx: Int) {
       guard idx >= 0, idx < serviceIDs.count else { return }
+      pruneFigureLoadListeners()
       // Another page's code names other regions.
       overlayPanState = nil
       compareOverlayPanState = nil
@@ -7400,15 +7804,57 @@ public enum ArtifactRuleComparison {
       shownFrame?.clearRegion()
       clearCorrespondence()
       frameIndex = idx
+      root.setAttribute(data("current-frame-index"), intToString(frameIndex))
       saveFrameIndex()
       updateUI()
       showFrame(idx)
     }
 
+    private func ensureErrorHost() -> DOM.Element {
+      if let existing = root.querySelector(":scope > .artifact-error-host") {
+        return existing
+      }
+      let host = document.createElement(.div)
+      host.className = "artifact-error-host"
+      if let footer = root.querySelector(":scope > .artifact-footer") {
+        root.insertBefore(host, footer)
+      } else {
+        root.appendChild(host)
+      }
+      return host
+    }
+
+    private func isControlFocusable(_ el: DOM.Element) -> Bool {
+      guard el.isConnected else { return false }
+      if el.hasAttribute("disabled") { return false }
+      if el.closest("[hidden], [inert]") != nil { return false }
+      if let rect = el.getBoundingClientRect(), rect.width == 0 && rect.height == 0 { return false }
+      return true
+    }
+
+    private func restoreFocusFromObjectError(_ errorContainer: DOM.Element) {
+      guard isInDocument,
+        let active = document.activeElement,
+        errorContainer.contains(active)
+      else { return }
+      if let vp = shownFrame?.focusableViewport {
+        vp.focus(DOM.FocusOptions(preventScroll: true))
+        return
+      }
+      if let button = fullscreenButton, isControlFocusable(button) {
+        button.focus(DOM.FocusOptions(preventScroll: true))
+        return
+      }
+      for control in focusableControlsInRoot() where !errorContainer.contains(control) {
+        control.focus(DOM.FocusOptions(preventScroll: true))
+        return
+      }
+    }
+
     /// The canvas of the page on screen, read; the one before it put away;
     /// the four either side fetched ahead. The rest fetch nothing until they
     /// are paged to.
-    private func clearObjectError() {
+    private func clearObjectError(restoreFocus: Bool = true) {
       showingFrameError = false
       if let btn = errorRetryEl, errorRetryListener >= 0 {
         btn.removeEventListener(.click, errorRetryListener)
@@ -7417,6 +7863,9 @@ public enum ArtifactRuleComparison {
       errorRetryEl = nil
       errorAction = nil
       if let el = errorEl {
+        if restoreFocus {
+          restoreFocusFromObjectError(el)
+        }
         el.parentElement?.removeChild(el)
         el.forgetIfDetached()
       }
@@ -7456,17 +7905,20 @@ public enum ArtifactRuleComparison {
       }
     }
 
-    private static nonisolated(unsafe) var errorAlertSequence = 0
-
     private func showObjectError(_ message: String, onRetry: @escaping () -> Void) {
-      guard !stringIsEmpty(message), let parent = root.parentElement else { return }
-      clearObjectError()
-      Self.errorAlertSequence &+= 1
-      let token = intToString(Self.errorAlertSequence)
-      root.insertAdjacentHTML(
-        .afterend,
-        "<div class=\"artifact-error-alert\" role=\"alert\" aria-live=\"assertive\" data-error-token=\"\(token)\"></div>")
-      guard let alert = parent.querySelector(".artifact-error-alert[data-error-token=\"\(token)\"]") else { return }
+      guard !stringIsEmpty(message) else { return }
+      let hadFocus: Bool
+      if let existing = errorEl, let active = document.activeElement {
+        hadFocus = existing.contains(active)
+      } else {
+        hadFocus = false
+      }
+      clearObjectError(restoreFocus: false)
+      let host = ensureErrorHost()
+      let alert = document.createElement(.div)
+      alert.className = "artifact-error-alert"
+      alert.setAttribute("role", "alert")
+      alert.setAttribute("aria-live", "assertive")
       let icon = document.createElement(.span)
       icon.className = "artifact-error-icon"
       icon.setAttribute(.ariaHidden, true)
@@ -7492,8 +7944,12 @@ public enum ArtifactRuleComparison {
       }
       content.appendChild(retry)
       alert.appendChild(content)
+      host.appendChild(alert)
       errorEl = alert
       errorRetryEl = retry
+      if hadFocus {
+        retry.focus(DOM.FocusOptions(preventScroll: true))
+      }
     }
 
     private func hidePrimaryFrame() {
@@ -7674,7 +8130,7 @@ public enum ArtifactRuleComparison {
       }
       let drawn = FrameView.make(serviceID: service)
       slot.appendChild(drawn)
-      let canvas = FrameView(root: drawn)
+      let canvas = FrameView(root: drawn, passive: true)
       canvas.onNoImage = { [self] in self.showNoImage(ofService: service) }
       canvas.onLoadFailure = { [self] failed in
         guard let shown = self.shownCompareFrame, shown === canvas else { return }
@@ -8157,37 +8613,55 @@ public enum ArtifactRuleComparison {
     /// manifest request is in flight.
     private func activateInitialParse() {
       let panes = parsePanes
-      guard !panes.isEmpty else { return }
-      let asked = startFrame ?? savedFrameIndex()
+      let asked = min(max(0, startFrame ?? savedFrameIndex()), Int.max - 1)
+      guard !panes.isEmpty else {
+        frameIndex = asked
+        root.setAttribute(data("current-frame-index"), intToString(frameIndex))
+        return
+      }
       if parseFollowsFrame {
+        frameIndex = asked
+        root.setAttribute(data("current-frame-index"), intToString(frameIndex))
         let frames = parseFrames
-        let shown = frames.isEmpty || frames.contains(max(0, asked) + 1)
+        let shown = frames.isEmpty || frames.contains(asked + 1)
         for pane in panes {
           pane.setAttribute(data("active"), shown ? "true" : "false")
         }
         return
       }
       var matched = false
+      var activeIndex = asked
       if !stringIsEmpty(startService) {
-        for pane in panes {
+        for (position, pane) in panes.enumerated() {
           let id = pane.dataset["service-id"] ?? ""
           let isActive = !stringIsEmpty(id) && stringEquals(id, startService)
-          if isActive { matched = true }
+          if isActive {
+            matched = true
+            let place = windowed ? (ArtifactPageInput.parseNonNegativeIndex(pane.dataset["page-index"] ?? "") ?? position) : position
+            activeIndex = min(max(0, place), Int.max - 1)
+          }
           pane.setAttribute(data("active"), isActive ? "true" : "false")
         }
       }
       if !matched {
-        let target = max(0, asked)
+        let target = asked
         for (position, pane) in panes.enumerated() {
-          let place = windowed ? (parseInt(pane.dataset["page-index"] ?? "") ?? -1) : position
+          let place = windowed ? (ArtifactPageInput.parseNonNegativeIndex(pane.dataset["page-index"] ?? "") ?? -1) : position
           let isActive = place == target
-          if isActive { matched = true }
+          if isActive {
+            matched = true
+            activeIndex = min(max(0, place), Int.max - 1)
+          }
           pane.setAttribute(data("active"), isActive ? "true" : "false")
         }
       }
       if !matched, let first = panes.first {
         first.setAttribute(data("active"), "true")
+        let place = windowed ? (ArtifactPageInput.parseNonNegativeIndex(first.dataset["page-index"] ?? "") ?? 0) : 0
+        activeIndex = min(max(0, place), Int.max - 1)
       }
+      frameIndex = activeIndex
+      root.setAttribute(data("current-frame-index"), intToString(frameIndex))
       activateInitialCompareParse()
     }
 
@@ -8662,6 +9136,7 @@ public enum ArtifactRuleComparison {
     /// markup that skips a canvas still lands on the right one; a pane that
     /// names nothing the manifest has simply never shows.
     private func showParse(for index: Int) {
+      root.setAttribute(data("current-frame-index"), intToString(min(max(0, index), Int.max - 1)))
       let service = index < serviceIDs.count ? serviceIDs[index] : ""
       // The page turned whether or not markup reads it: a host that
       // follows the pager (a roster of the canvases, a prompt preview)
@@ -8742,13 +9217,7 @@ public enum ArtifactRuleComparison {
 
     // MARK: - The scan's structure
 
-    /// A row of the scan's structure laid in the shown layer's own pixels:
-    /// its box and its lines' corners there.
-    private struct ScanRow {
-      var box: StructureRow
-      var lines: [[Double]]
-      var words: [StructureRow] = []
-    }
+    private typealias ScanRow = OverlayRegistration.ScanRow
 
     /// The edition's structure and the scan's, laid in the shown layer's
     /// own pixels (unzoomed), paired (`StructurePairing`): what the
@@ -8818,7 +9287,7 @@ public enum ArtifactRuleComparison {
         let page = layer.closest(".tei-page"),
         !stringEquals(page.dataset["zones-lazy"] ?? "false", "true")
       else { return nil }
-      let key = stringJoin([page.getAttribute(data("service-id")) ?? "", layer.getAttribute(data("layer")) ?? ""], separator: " ")
+      let key = pageCacheKey(page: page, layer: layer)
       let cached = compare ? compareStructure : structure
       if let cached, stringEquals(cached.key, key) { return cached }
       let unavailableKey = compare ? compareUnavailableStructureKey : unavailableStructureKey
@@ -8844,7 +9313,9 @@ public enum ArtifactRuleComparison {
       // The body's leading in the layer's pixels: the body type's (the
       // type area's em) times the scale's leading in rem.
       let textBlockElement = layer.querySelector(".tei-text-block")
-      let rem = pixels(window.getComputedStyle(textBlockElement ?? layer).getPropertyValue("font-size"))
+      let mainRoot = textBlockElement ?? layer
+      let pageAxis = writingAxis(of: mainRoot)
+      let rem = pixels(window.getComputedStyle(mainRoot).getPropertyValue("font-size"))
       let leading = leadingRem * rem
       guard leading > 0 else { return nil }
 
@@ -8889,16 +9360,20 @@ public enum ArtifactRuleComparison {
           }
           continue
         }
-        var row = ScanRow(box: bounds(points), lines: [points])
-        // Its baseline laid as its corners are: the middle of its two ends
-        // (gnorium-python `layout_measure.registered`).
+        var rowBox = bounds(points)
+        rowBox.scanBlock = zone.block
+        // Its baseline laid as its corners are: along X for vertical columns,
+        // along Y for horizontal lines (`F26`).
         if zone.baseline.count == 4 {
           let start = map.apply(
             x: zone.baseline[0] / Self.zoneExtent * size.width, y: zone.baseline[1] / Self.zoneExtent * size.height)
           let end = map.apply(
             x: zone.baseline[2] / Self.zoneExtent * size.width, y: zone.baseline[3] / Self.zoneExtent * size.height)
-          row.box.baseline = (start.y + end.y) / 2
+          rowBox.baseline = pageAxis.isVertical ? (start.x + end.x) / 2 : (start.y + end.y) / 2
+        } else if pageAxis.isVertical {
+          rowBox.baseline = (rowBox.left + rowBox.right) / 2
         }
+        let row = ScanRow(box: rowBox, lines: [points])
         if zone.main {
           mainLines.append(row)
           lastLineIsMain = true
@@ -8908,22 +9383,6 @@ public enum ArtifactRuleComparison {
         } else {
           lastLineIsMain = nil
         }
-      }
-      // Lines side by side one row (`StructurePairing.rows`).
-      func scanRows(_ lines: [ScanRow]) -> [ScanRow] {
-        var rows: [ScanRow] = []
-        for var line in lines.sorted(by: { $0.box.top < $1.box.top }) {
-          line.words.sort(by: { $0.left < $1.left })
-          if let last = rows.last, StructurePairing.beside(last.box, line.box) {
-            rows[rows.count - 1].box = last.box.joined(line.box)
-            rows[rows.count - 1].lines += line.lines
-            rows[rows.count - 1].words += line.words
-            rows[rows.count - 1].words.sort(by: { $0.left < $1.left })
-          } else {
-            rows.append(line)
-          }
-        }
-        return rows
       }
       // Gap-only lines (`<lb facs="#…"/><gap/>` with no transcribed ink, e.g. Hamlet Q1 p. 4, 18, 56
       // trimmed running heads) render zero ink in the edition: suppress matching scan rows before
@@ -8951,13 +9410,36 @@ public enum ArtifactRuleComparison {
       if !gapZones.isEmpty {
         mainLines = mainLines.filter { !isGapOnly($0.box) }
       }
-      var scanMain = scanRows(mainLines)
+      var scanMain = OverlayRegistration.scanRows(mainLines, axis: pageAxis)
 
       // The edition's: each line's ink in the layer's own pixels, side by
-      // side one row; each block the box around its lines.
+      // side one row (partitioned by `.tei-column` on multi-column pages so
+      // columns never bridge gutters, `F27`); each block the box around its lines.
       let range = document.createRange()
       var blocks: [(id: Int32, box: StructureRow)] = []
       func editionRows(of roots: [DOM.Element]) -> [StructureRow] {
+        let axis = roots.first.map { writingAxis(of: $0) } ?? .horizontal
+        let isRTL = roots.first.map { isRightToLeft(of: $0) } ?? false
+        let hasColumns = roots.contains { $0.querySelector(".tei-column") != nil }
+        var activeColumnID: Int32 = -1
+        var currentPartition = -1
+        var columnPartitions: [(id: Int32, partition: Int)] = []
+        func columnPartition(for parent: DOM.Element) -> Int {
+          guard hasColumns else { return -1 }
+          if let col = parent.closest(".tei-column") {
+            let colID = col.id
+            activeColumnID = colID
+            for entry in columnPartitions where entry.id == colID { return entry.partition }
+            currentPartition += 1
+            columnPartitions.append((colID, currentPartition))
+            return currentPartition
+          }
+          if activeColumnID != -1 || currentPartition < 0 {
+            currentPartition += 1
+            activeColumnID = -1
+          }
+          return currentPartition
+        }
         var lines: [StructureRow] = []
         for root in roots {
           let walker = document.createTreeWalker(root, DOM.NodeFilter.SHOW_TEXT)
@@ -8968,16 +9450,20 @@ public enum ArtifactRuleComparison {
             // line on the scan is its row's type alone, as the measuring reads it.
             if case .some = parent.closest(".tei-drop-initial") { continue }
             let block: Int32 = parent.closest(".tei-block").map { $0.id } ?? -1
+            let scanBlock = columnPartition(for: parent)
             // How its line is set: the edges the print aligns, and its
             // type's em (CSS pixels, the layer's own).
             let style = window.getComputedStyle(parent)
             let alignment = Self.alignment(of: style)
             let em = pixels(style.getPropertyValue("font-size"))
+            let nodeAxis = InkExtent.WritingAxis.from(
+              cssWritingMode: style.getPropertyValue("writing-mode"))
             for line in inkLines(of: node, in: parent, context: context, range: range) {
               let row = StructureRow(
                 left: (line.left - box.x) / scale, top: (line.top - box.y) / scale, right: (line.right - box.x) / scale,
                 bottom: (line.bottom - box.y) / scale, alignment: alignment, em: em, block: block,
-                baseline: line.baseline.map { ($0 - box.y) / scale }, baselineEm: em)
+                baseline: line.baseline.map { (nodeAxis.isVertical ? ($0 - box.x) : ($0 - box.y)) / scale },
+                baselineEm: em, scanBlock: scanBlock)
               lines.append(row)
               if block >= 0 {
                 if let index = blocks.firstIndex(where: { $0.id == block }) {
@@ -8989,13 +9475,16 @@ public enum ArtifactRuleComparison {
             }
           }
         }
-        return StructurePairing.lastLinesLeft(StructurePairing.rows(lines))
+        let grouped = axis.isVertical
+          ? StructurePairing.columns(lines, rightToLeft: axis.isRightToLeftColumns)
+          : StructurePairing.rows(lines)
+        return StructurePairing.lastLinesStart(grouped, rightToLeft: isRTL, vertical: axis.isVertical)
       }
-      let editionMain = editionRows(of: [textBlockElement ?? layer])
+      let editionMain = editionRows(of: [mainRoot])
       // The edition's notes (each child of a margin area: a note's section
       // or its printed box), each its rows, its box and its place's sides
       // (`TEIRenderer.marginalAreas`: "top-left" is top and margin-left).
-      var notes: [(box: StructureRow, rows: [StructureRow], sides: [String])] = []
+      var notes: [(box: StructureRow, rows: [StructureRow], sides: [String], axis: InkExtent.WritingAxis)] = []
       for margin in layer.querySelectorAll(".tei-margin") {
         let place = margin.getAttribute(data("place")) ?? ""
         var sides: [String] = []
@@ -9007,7 +9496,7 @@ public enum ArtifactRuleComparison {
           let rows = editionRows(of: [note])
           guard var box = rows.first else { continue }
           for row in rows { box = box.joined(row) }
-          notes.append((box, rows, sides))
+          notes.append((box, rows, sides, writingAxis(of: note)))
         }
       }
       // A page whose only rendered text sits in `.tei-text-block` (no `.tei-margin` notes, e.g. a
@@ -9017,7 +9506,7 @@ public enum ArtifactRuleComparison {
       if scanMain.isEmpty, !editionMain.isEmpty, notes.isEmpty, !marginBlocks.isEmpty {
         var promoted: [ScanRow] = []
         for block in marginBlocks { promoted += block.lines }
-        scanMain = scanRows(promoted.filter { !isGapOnly($0.box) })
+        scanMain = OverlayRegistration.scanRows(promoted.filter { !isGapOnly($0.box) }, axis: pageAxis)
         marginBlocks = []
       }
       // Each scan block of marginalia goes to the edition's note nearest it
@@ -9026,7 +9515,7 @@ public enum ArtifactRuleComparison {
       // edge), the type area the edition's, the scan laid in it: a note may
       // gather several (a bookplate the measurement cuts in blocks).
       let typeAreaBox: StructureRow = {
-        guard let edges = (textBlockElement ?? layer).getBoundingClientRect() else { return StructureRow(left: 0, top: 0, right: 0, bottom: 0) }
+        guard let edges = mainRoot.getBoundingClientRect() else { return StructureRow(left: 0, top: 0, right: 0, bottom: 0) }
         return StructureRow(
           left: (edges.left - box.x) / scale, top: (edges.top - box.y) / scale, right: (edges.right - box.x) / scale,
           bottom: (edges.bottom - box.y) / scale)
@@ -9067,55 +9556,48 @@ public enum ArtifactRuleComparison {
       // Paired, main text and marginalia apart; their states.
       var editionStates: [String] = []
       var scanStates: [String] = []
-      // The main text's rows paired where they stand; each note's with the
-      // scan's it gathered, each side from its own box's top-left (its
-      // lines within it: gnorium-python `layout_measure.compare`'s
-      // marginalia), so a note set elsewhere still pairs line for line.
-      // A note's lines are judged by its own leading (user, 2026-10-14):
-      // an owner's mark (a hand, a stamp, a label) is none of the type
-      // scale, so its own measured line pitch—the median distance between
-      // its scan lines' tops, else its edition lines', else the body's
-      // leading for a line alone—is its L.
-      func pitch(_ rows: [StructureRow]) -> Double? {
+      func pitch(_ rows: [StructureRow], axis: InkExtent.WritingAxis) -> Double? {
         guard rows.count > 1 else { return nil }
+        let logical = rows.map { OverlayRegistration.logicalRow($0, axis: axis) }
         var steps: [Double] = []
-        for index in 1..<rows.count { steps.append(rows[index].top - rows[index - 1].top) }
+        for index in 1..<logical.count { steps.append(abs(logical[index].top - logical[index - 1].top)) }
         steps.sort()
         return steps[steps.count / 2]
       }
       var groups:
-        [(edition: [StructureRow], scan: [ScanRow], from: (x: Double, y: Double), to: (x: Double, y: Double), leading: Double)] = [
-          (editionMain, scanMain, (0, 0), (0, 0), leading)
+        [(edition: [StructureRow], scan: [ScanRow], from: (x: Double, y: Double), to: (x: Double, y: Double), leading: Double, axis: InkExtent.WritingAxis)] = [
+          (editionMain, scanMain, (0, 0), (0, 0), leading, pageAxis)
         ]
       for (index, note) in notes.enumerated() {
-        let rows = scanRows(gathered[index])
+        let rows = OverlayRegistration.scanRows(gathered[index], axis: note.axis)
         var reach = rows.first?.box ?? note.box
         for row in rows { reach = reach.joined(row.box) }
-        let own = pitch(rows.map { $0.box }) ?? pitch(note.rows) ?? leading
-        groups.append((note.rows, rows, (note.box.left, note.box.top), (reach.left, reach.top), own))
+        let own = pitch(rows.map { $0.box }, axis: note.axis) ?? pitch(note.rows, axis: note.axis) ?? leading
+        groups.append((note.rows, rows, (note.box.left, note.box.top), (reach.left, reach.top), own, note.axis))
       }
-      groups.append(([], scanRows(alone), (0, 0), (0, 0), leading))
+      groups.append(([], OverlayRegistration.scanRows(alone, axis: pageAxis), (0, 0), (0, 0), leading, pageAxis))
       var editionRowsAll: [StructureRow] = []
       var scanRowsAll: [ScanRow] = []
-      func moved(_ row: StructureRow, by shift: (x: Double, y: Double)) -> StructureRow {
+      func moved(_ row: StructureRow, by shift: (x: Double, y: Double), vertical: Bool) -> StructureRow {
         StructureRow(
           left: row.left - shift.x, top: row.top - shift.y, right: row.right - shift.x, bottom: row.bottom - shift.y,
-          baseline: row.baseline.map { $0 - shift.y }, baselineEm: row.baselineEm)
+          alignment: row.alignment, em: row.em, block: row.block,
+          baseline: row.baseline.map { $0 - (vertical ? shift.x : shift.y) },
+          baselineEm: row.baselineEm, scanBlock: row.scanBlock)
       }
-      // Laid down the page by the main text's lines (`registrationShift` /
-      // `compareRegistrationShift`): read on the text block's registration once,
-      // then the structure measured again with it.
+      // Laid along the page's block and inline axes by the main text's lines
+      // (`registrationShift` / `compareRegistrationShift`): read on the text
+      // block's registration once, then the structure measured again with it.
       let scannedMain = scanMain.map { $0.box }
       let currentShiftKey = compare ? compareRegistrationShift.key : registrationShift.key
       if !stringEquals(currentShiftKey, key) {
-        // Down where the rows pair at least cost, never a row off (`OverlayRegistration.registrationDown`).
-        guard let laid = OverlayRegistration.registrationDown(edition: editionMain, scan: scannedMain, leading: leading) else {
+        guard let laid = OverlayRegistration.registrationLogical(
+          edition: editionMain, scan: scannedMain, leading: leading, axis: pageAxis)
+        else {
           setComparisonUnavailable(true, compare: compare, key: key)
           return nil
         }
-        let computed = (
-          key, OverlayRegistration.edgeShift(laid.matches, edition: editionMain, scan: scannedMain), laid.down
-        )
+        let computed = (key, laid.dx, laid.dy)
         if compare {
           compareRegistrationShift = computed
         } else {
@@ -9125,24 +9607,38 @@ public enum ArtifactRuleComparison {
           return currentStructure(compare: compare)
         }
       }
-      // The page's ratio of the edition's line widths to the print's, by
-      // its main text: what each line's size is judged by (`sized`).
-      guard let mainMatches = StructurePairing.pair(edition: editionMain, scan: scannedMain, leading: leading) else {
+      // The page's ratio of the edition's inline extents to the print's, by
+      // its main text in logical coordinates: what each line's size is judged by.
+      let logicalEditionMain = editionMain.map { OverlayRegistration.logicalRow($0, axis: pageAxis) }
+      let logicalScanMain = scannedMain.map { OverlayRegistration.logicalRow($0, axis: pageAxis) }
+      guard let mainMatches = StructurePairing.pair(edition: logicalEditionMain, scan: logicalScanMain, leading: leading) else {
         setComparisonUnavailable(true, compare: compare, key: key)
         return nil
       }
-      let ratio = StructurePairing.widthRatio(mainMatches, edition: editionMain, scan: scannedMain)
-      for (groupIndex, (edition, scan, from, to, leading)) in groups.enumerated() {
+      let ratio = StructurePairing.widthRatio(mainMatches, edition: logicalEditionMain, scan: logicalScanMain)
+      for (groupIndex, (edition, scan, from, to, leading, groupAxis)) in groups.enumerated() {
         editionRowsAll += edition
         scanRowsAll += scan
         var editionState = [String](repeating: "within", count: edition.count)
         var scanState = [String](repeating: "within", count: scan.count)
+        let logicalEdition = groupIndex == 0
+          ? logicalEditionMain
+          : edition.map { OverlayRegistration.logicalRow($0, axis: groupAxis) }
+        let logicalScan = groupIndex == 0
+          ? logicalScanMain
+          : scan.map { OverlayRegistration.logicalRow($0.box, axis: groupAxis) }
         let groupMatches: [StructurePairing.Match]
         if groupIndex == 0 {
           groupMatches = mainMatches
         } else {
+          let shiftedEdition = edition.map {
+            OverlayRegistration.logicalRow(moved($0, by: from, vertical: groupAxis.isVertical), axis: groupAxis)
+          }
+          let shiftedScan = scan.map {
+            OverlayRegistration.logicalRow(moved($0.box, by: to, vertical: groupAxis.isVertical), axis: groupAxis)
+          }
           guard let paired = StructurePairing.pair(
-            edition: edition.map { moved($0, by: from) }, scan: scan.map { moved($0.box, by: to) }, leading: leading)
+            edition: shiftedEdition, scan: shiftedScan, leading: leading)
           else {
             setComparisonUnavailable(true, compare: compare, key: key)
             return nil
@@ -9157,8 +9653,8 @@ public enum ArtifactRuleComparison {
             // centered) is orange where its measured place differs past
             // its own tolerance (user, 2026-10-14).
             let within =
-              StructurePairing.within(edition[e], scan[s].box, leading: leading)
-              && StructurePairing.sized(edition[e], scan[s].box, ratio: ratio)
+              StructurePairing.within(logicalEdition[e], logicalScan[s], leading: leading)
+              && StructurePairing.sized(logicalEdition[e], logicalScan[s], ratio: ratio)
             editionState[e] = within ? "within" : "off"
             scanState[s] = within ? "within" : "off"
           case .extra(let e):
@@ -9174,8 +9670,8 @@ public enum ArtifactRuleComparison {
       // a dropped initial parted from its word by a space that the scan does
       // not set beside the same initial block (Hamlet Q1 p. 3: `1. S Tand:`
       // over `2. Tis I.`) marks the initial's row off.
-      let drops = (textBlockElement ?? layer).querySelectorAll(".tei-drop-initial")
-      if !drops.isEmpty, !editionMain.isEmpty, !scanMain.isEmpty {
+      let drops = mainRoot.querySelectorAll(".tei-drop-initial")
+      if !pageAxis.isVertical, !drops.isEmpty, !editionMain.isEmpty, !scanMain.isEmpty {
         var mainPaired = [Int](repeating: -1, count: editionMain.count)
         for match in mainMatches {
           if case .pair(let e, let s, _) = match { mainPaired[e] = s }
@@ -9331,8 +9827,7 @@ public enum ArtifactRuleComparison {
       let generation = compare ? compareStructureGeneration : structureGeneration
       let key = stringJoin(
         [
-          page.getAttribute(data("service-id")) ?? "",
-          layer.getAttribute(data("layer")) ?? "",
+          pageCacheKey(page: page, layer: layer),
           intToString(figures.count),
           intToString(generation),
         ],
@@ -9432,9 +9927,10 @@ public enum ArtifactRuleComparison {
       let key = stringJoin(
         [
           "parse-diff",
-          page.getAttribute(data("service-id")) ?? "",
-          layer.getAttribute(data("layer")) ?? "",
+          pageCacheKey(page: page, layer: layer),
           comparePage?.getAttribute(data("service-id")) ?? "",
+          comparePage?.getAttribute(data("page-snapshot")) ?? "",
+          comparePage?.getAttribute(data("pane-gen")) ?? "",
           compareLayer != nil ? "1" : "0",
           intToString(structureGeneration),
         ],
@@ -9448,12 +9944,10 @@ public enum ArtifactRuleComparison {
       for container in [layer, compareLayer].compactMap({ $0 }) {
         for image in container.querySelectorAll(".tei-figure-image:not([data-parse-diff-load])") {
           image.setAttribute(data("parse-diff-load"), "true")
-          let handle = image.addEventListener("load", { [self] _ in
-            guard self.isInDocument else { return }
+          watchFigureLoadOnce(image) { [self] in
             self.invalidateStructure()
             self.drawStructure()
-          }, capture: false, passive: true)
-          figureLoadListeners.append((image, handle))
+          }
         }
       }
       guard let propBox = layer.getBoundingClientRect(), propBox.width > 0, propBox.height > 0,
@@ -9489,7 +9983,7 @@ public enum ArtifactRuleComparison {
       }()
       let propNatW = propBox.width / propScale
       let propNatH = propBox.height / propScale
-      func mapPrev(_ row: StructureRow) -> StructureRow {
+      func mapPrev(_ row: StructureRow, vertical: Bool = false) -> StructureRow {
         guard let pb = prevBoxOpt, let pl = prevLeaf else { return row }
         if !propHas {
           let prevNatW = pb.width / prevScale
@@ -9501,7 +9995,8 @@ public enum ArtifactRuleComparison {
             left: offX + row.left * fitRatio, top: offY + row.top * fitRatio,
             right: offX + row.right * fitRatio, bottom: offY + row.bottom * fitRatio,
             alignment: row.alignment, em: row.em * fitRatio, block: row.block,
-            baseline: row.baseline.map { offY + $0 * fitRatio }, baselineEm: row.baselineEm * fitRatio)
+            baseline: row.baseline.map { (vertical ? offX : offY) + $0 * fitRatio },
+            baselineEm: row.baselineEm * fitRatio)
         }
         let ratio = (propLeaf.hasExplicitWidth && pl.hasExplicitWidth && pl.width > 0 && propLeaf.width > 0)
           ? (propLeaf.width / pl.width) : 1.0
@@ -9511,7 +10006,9 @@ public enum ArtifactRuleComparison {
           right: propLeaf.x + (row.right - pl.x) * ratio,
           bottom: propLeaf.y + (row.bottom - pl.y) * ratio,
           alignment: row.alignment, em: row.em * ratio, block: row.block,
-          baseline: row.baseline.map { propLeaf.y + ($0 - pl.y) * ratio },
+          baseline: row.baseline.map {
+            vertical ? (propLeaf.x + ($0 - pl.x) * ratio) : (propLeaf.y + ($0 - pl.y) * ratio)
+          },
           baselineEm: row.baselineEm * ratio)
       }
 
@@ -9546,9 +10043,12 @@ public enum ArtifactRuleComparison {
         }
         return String(decoding: out, as: UTF8.self)
       }
-      func extractGroup(in rootEl: DOM.Element, box: DOM.Rect, scale: Double) -> (rows: [StructureRow], sigs: [String]) {
+      func extractGroup(in rootEl: DOM.Element, box: DOM.Rect, scale: Double) -> (
+        rows: [StructureRow], sigs: [String], isVertical: Bool
+      ) {
+        let axis = writingAxis(of: rootEl)
         struct Piece {
-          let x: Double
+          let inlinePos: Double
           let text: String
           let style: String
         }
@@ -9566,8 +10066,10 @@ public enum ArtifactRuleComparison {
         for spacer in rootEl.querySelectorAll(".tei-run-space") {
           if case .some = spacer.closest(".tei-drop-initial") { continue }
           if let r = spacer.getBoundingClientRect(), r.width > 0.5, r.height > 0.5 {
-            let wPx = Int(((r.width / scale) * 2).rounded())
-            spaces.append(((r.left - box.x) / scale, ((r.top + r.bottom) / 2 - box.y) / scale, stringJoin(["\u{1D}sp:", intToString(wPx)], separator: ""), ""))
+            let extent = axis.isVertical ? r.height : r.width
+            let wPx = Int(((extent / scale) * 2).rounded())
+            let spX = axis.isVertical ? ((r.left + r.right) / 2 - box.x) / scale : (r.left - box.x) / scale
+            spaces.append((spX, ((r.top + r.bottom) / 2 - box.y) / scale, stringJoin(["\u{1D}sp:", intToString(wPx)], separator: ""), ""))
           }
         }
         let walker = document.createTreeWalker(rootEl, DOM.NodeFilter.SHOW_TEXT)
@@ -9592,12 +10094,16 @@ public enum ArtifactRuleComparison {
               range.setEnd(node, node.length)
               if let r = range.getBoundingClientRect(), r.width > 0.5, r.height > 0.5 {
                 let token = info.preserve ? node.data : " "
-                spaces.append(((r.left - box.x) / scale, ((r.top + r.bottom) / 2 - box.y) / scale, token, info.sig))
+                let spX = axis.isVertical ? ((r.left + r.right) / 2 - box.x) / scale : (r.left - box.x) / scale
+                spaces.append((spX, ((r.top + r.bottom) / 2 - box.y) / scale, token, info.sig))
               }
             }
             continue
           }
-          let em = pixels(window.getComputedStyle(parent).getPropertyValue("font-size"))
+          let parentStyle = window.getComputedStyle(parent)
+          let em = pixels(parentStyle.getPropertyValue("font-size"))
+          let nodeAxis = InkExtent.WritingAxis.from(
+            cssWritingMode: parentStyle.getPropertyValue("writing-mode"))
           let rawData = node.data
           let rawBytes = Array(rawData.utf8)
           let hasLeadSpace: Bool = {
@@ -9614,21 +10120,40 @@ public enum ArtifactRuleComparison {
             let row = StructureRow(
               left: (line.left - box.x) / scale, top: (line.top - box.y) / scale,
               right: (line.right - box.x) / scale, bottom: (line.bottom - box.y) / scale,
-              em: em, baseline: line.baseline.map { ($0 - box.y) / scale }, baselineEm: em)
+              em: em,
+              baseline: line.baseline.map { (nodeAxis.isVertical ? ($0 - box.x) : ($0 - box.y)) / scale },
+              baselineEm: em)
             var slice = pair.text
             if idx == 0 && hasLeadSpace { slice = stringJoin([" ", slice], separator: "") }
             if idx == extracted.count - 1 && hasTrailSpace { slice = stringJoin([slice, " "], separator: "") }
             let cleaned = normalizeRunText(slice, preserveSpaces: info.preserve)
-            items.append((row, Piece(x: row.left, text: cleaned, style: info.sig)))
+            let inlinePos = axis.isVertical ? row.top : row.left
+            items.append((row, Piece(inlinePos: inlinePos, text: cleaned, style: info.sig)))
           }
         }
-        items.sort { a, b in
-          if abs(a.row.top - b.row.top) > 0.5 { return a.row.top < b.row.top }
-          return a.row.left < b.row.left
+        if axis.isVertical {
+          let rtl = axis.isRightToLeftColumns
+          items.sort { a, b in
+            let midA = (a.row.left + a.row.right) / 2
+            let midB = (b.row.left + b.row.right) / 2
+            if midA != midB {
+              return rtl ? (midA > midB) : (midA < midB)
+            }
+            return a.row.top < b.row.top
+          }
+        } else {
+          items.sort { a, b in
+            if abs(a.row.top - b.row.top) > 0.5 { return a.row.top < b.row.top }
+            return a.row.left < b.row.left
+          }
         }
         var grouped: [(box: StructureRow, pieces: [Piece])] = []
         for item in items {
-          if let last = grouped.last, StructurePairing.beside(last.box, item.row) {
+          if let last = grouped.last,
+            axis.isVertical
+              ? StructurePairing.besideVertical(last.box, item.row)
+              : StructurePairing.beside(last.box, item.row)
+          {
             grouped[grouped.count - 1].box = last.box.joined(item.row)
             grouped[grouped.count - 1].pieces.append(item.piece)
           } else {
@@ -9639,7 +10164,8 @@ public enum ArtifactRuleComparison {
           for i in grouped.indices {
             let b = grouped[i].box
             if sp.midY >= b.top && sp.midY <= b.bottom && sp.x >= b.left && sp.x <= b.right {
-              grouped[i].pieces.append(Piece(x: sp.x, text: sp.token, style: sp.style))
+              let inlinePos = axis.isVertical ? sp.midY : sp.x
+              grouped[i].pieces.append(Piece(inlinePos: inlinePos, text: sp.token, style: sp.style))
               break
             }
           }
@@ -9677,7 +10203,7 @@ public enum ArtifactRuleComparison {
           rows.append(entry.box)
           // Coalesce adjacent pieces with identical computed style so splitting
           // one identically styled word across DOM runs never causes false positives.
-          let ordered = entry.pieces.sorted { $0.x < $1.x }
+          let ordered = entry.pieces.sorted { $0.inlinePos < $1.inlinePos }
           var runs: [(text: String, style: String)] = []
           for p in ordered {
             if let last = runs.last, stringEquals(last.style, p.style) {
@@ -9697,7 +10223,7 @@ public enum ArtifactRuleComparison {
           }
           sigs.append(stringJoin(parts, separator: "\u{1E}"))
         }
-        return (rows, sigs)
+        return (rows, sigs, axis.isVertical)
       }
 
       struct VisualBox {
@@ -9786,14 +10312,14 @@ public enum ArtifactRuleComparison {
 
       func compareGroup(propRoot: DOM.Element?, prevRoot: DOM.Element?) {
         guard !parseDiffUnavailable else { return }
-        let prop: (rows: [StructureRow], sigs: [String]) = propRoot.map {
+        let prop: (rows: [StructureRow], sigs: [String], isVertical: Bool) = propRoot.map {
           extractGroup(in: $0, box: propBox, scale: propScale)
-        } ?? ([], [])
-        let prevRaw: (rows: [StructureRow], sigs: [String]) = {
-          guard let prevRoot, let pb = prevBoxOpt else { return ([], []) }
+        } ?? ([], [], false)
+        let prevRaw: (rows: [StructureRow], sigs: [String], isVertical: Bool) = {
+          guard let prevRoot, let pb = prevBoxOpt else { return ([], [], false) }
           return extractGroup(in: prevRoot, box: pb, scale: prevScale)
         }()
-        let prevMapped = prevRaw.rows.map { mapPrev($0) }
+        let prevMapped = prevRaw.rows.map { mapPrev($0, vertical: prevRaw.isVertical) }
         guard let matches = StructurePairing.pair(edition: prop.rows, scan: prevMapped, leading: leading) else {
           parseDiffUnavailable = true
           return
@@ -9999,52 +10525,57 @@ public enum ArtifactRuleComparison {
     /// worked out again in the reader.
     private struct WordLinks {
       let key: String
+      let isVertical: Bool
       /// Each linked word: its `"line:word"` place, its parts in the shown layer
-      /// (a word broken over lines has one a line) and its boxes on the scan
-      /// (left, top, right, bottom in the 0–1000 space): its zones' union a scan
-      /// line, so a word the print spaces apart is one box (user, 2026-10-18);
-      /// words whose space the print closes share one.
-      let words: [(place: String, parts: [DOM.Element], boxes: [[Double]])]
+      /// (a word broken over lines has one a line), its grouped scan fragments
+      /// (retaining physical block, line, baseline, union box, and exact
+      /// constituent polygons), and its visual highlight boxes (`fragments.map(\.box)`).
+      let words: [(place: String, parts: [DOM.Element], fragments: [OverlayRegistration.WordFragment], boxes: [[Double]])]
+      /// Flattened polygon hit candidates shared across click, hover, overlay
+      /// hover, and compare-overlay hover (`F18`, `F21`).
+      let wordCandidates: [OverlayRegistration.WordHitCandidate]
       /// Each encoded zone on the image (copy evidence, notes, figures): its
       /// index in `TEIRenderer.elements(of:)`, any spans it renders in the
-      /// parse layer (`[data-gloss-element]`), and its box on the scan (left,
-      /// top, right, bottom in the 0–1000 space).
-      let elements: [(index: Int, parts: [DOM.Element], box: [Double])]
+      /// parse layer (`[data-gloss-element]`), and its independent per-fragment
+      /// polygons and bounding boxes (never unioned across disjoint zones, `F19`).
+      let elements: [(index: Int, parts: [DOM.Element], parsed: OverlayRegistration.ParsedElementZone)]
+      let parsedElements: [OverlayRegistration.ParsedElementZone]
     }
 
     private var wordLinks: WordLinks?
     private var compareWordLinks: WordLinks?
 
     /// The shown page's word links (`WordLinks`); nil where Raw is shown or
-    /// no page is.
+    /// no page is. Keyed by `(service, layer, page-snapshot, pane-gen)` (`F20`).
     private func currentWordLinks(compare: Bool = false) -> WordLinks? {
       guard !rawVisible,
         let layer = compare ? shownCompareLayer() : shownLayer(),
         let page = layer.closest(".tei-page"),
         !stringEquals(page.dataset["zones-lazy"] ?? "false", "true")
       else { return nil }
-      let key = stringJoin([page.getAttribute(data("service-id")) ?? "", layer.getAttribute(data("layer")) ?? ""], separator: " ")
+      let key = pageCacheKey(page: page, layer: layer)
       let cached = compare ? compareWordLinks : wordLinks
       if let cached, stringEquals(cached.key, key) { return cached }
-      // The word zones' boxes, by their ids and lines, indexed once in O(1) lookup table.
-      let zones = OverlayRegistration.wordZones(scanLayout(of: page))
+      let isVertical = writingAxis(of: layer).isVertical
+      // The word zones with exact polygons, physical block/line indices, and
+      // owning line baselines, indexed once in an O(1) UTF-8 hash table.
+      let zones = OverlayRegistration.wordPolygons(scanLayout(of: page))
       var zoneIndex = OverlayRegistration.StringIndexTable(capacity: zones.count)
       for i in zones.indices { zoneIndex.insert(zones[i].id, value: i) }
-      // Each word's boxes, by its place ("line:word"): its zones' union a
-      // scan line (`OverlayRegistration.wordBoxes`).
-      var named: [(place: String, boxes: [[Double]])] = []
+      // Each word's fragments, by its place ("line:word").
+      var named: [(place: String, fragments: [OverlayRegistration.WordFragment])] = []
       var namedIndex = OverlayRegistration.StringIndexTable(capacity: zones.count)
       for entry in stringSplit(page.getAttribute(data("word-zones")) ?? "", separator: ";") {
         let parts = stringSplit(entry, separator: " ")
         guard parts.count > 1 else { continue }
-        let boxes = OverlayRegistration.wordBoxes(Array(parts[1...]), in: zones, index: zoneIndex)
-        if !boxes.isEmpty {
+        let fragments = OverlayRegistration.wordFragments(Array(parts[1...]), in: zones, index: zoneIndex)
+        if !fragments.isEmpty {
           namedIndex.insert(parts[0], value: named.count)
-          named.append((parts[0], boxes))
+          named.append((parts[0], fragments))
         }
       }
-      // Its parts in the layer, in order.
-      var words: [(place: String, parts: [DOM.Element], boxes: [[Double]])] = []
+      // Its parts in the layer, in reading order.
+      var words: [(place: String, parts: [DOM.Element], fragments: [OverlayRegistration.WordFragment], boxes: [[Double]])] = []
       var placesIndex = OverlayRegistration.StringIndexTable(capacity: named.count)
       for element in layer.querySelectorAll(".tei-word") {
         let place = stringJoin([element.getAttribute(data("line")) ?? "", element.getAttribute(data("word")) ?? ""], separator: ":")
@@ -10052,25 +10583,36 @@ public enum ArtifactRuleComparison {
           words[index].parts.append(element)
         } else if let namedAt = namedIndex.value(for: place) {
           placesIndex.insert(place, value: words.count)
-          words.append((place, [element], named[namedAt].boxes))
+          let fragments = named[namedAt].fragments
+          words.append((place, [element], fragments, fragments.map { $0.box }))
         }
       }
-      var elements: [(index: Int, parts: [DOM.Element], box: [Double])] = []
-      for entry in stringSplit(page.getAttribute(data("element-zones")) ?? "", separator: ";") {
-        let headAndRest = stringSplit(entry, separator: ":")
-        guard headAndRest.count == 2, let index = parseInt(headAndRest[0]) else { continue }
-        let coords = stringSplit(headAndRest[1], separator: " ")
-        guard coords.count == 4,
-          let x = parseDouble(coords[0]),
-          let y = parseDouble(coords[1]),
-          let w = parseDouble(coords[2]),
-          let h = parseDouble(coords[3]),
-          w > 0, h > 0
-        else { continue }
-        let parts = layer.querySelectorAll(stringJoin(["[data-gloss-element='", intToString(index), "']"], separator: ""))
-        elements.append((index, parts, [x, y, x + w, y + h]))
+      var wordCandidates: [OverlayRegistration.WordHitCandidate] = []
+      for (wordIdx, word) in words.enumerated() {
+        for fragment in word.fragments {
+          for poly in fragment.polygons {
+            wordCandidates.append(
+              OverlayRegistration.WordHitCandidate(
+                wordIndex: wordIdx,
+                fragmentIndex: fragment.fragmentIndex,
+                zoneIndex: poly.zoneIndex,
+                polygon: poly.polygon,
+                box: poly.box,
+                lineIndex: fragment.line,
+                baseline: fragment.baseline))
+          }
+        }
       }
-      let made = WordLinks(key: key, words: words, elements: elements)
+      let parsedElements = OverlayRegistration.parseElementZones(page.getAttribute(data("element-zones")) ?? "")
+      var elements: [(index: Int, parts: [DOM.Element], parsed: OverlayRegistration.ParsedElementZone)] = []
+      for parsed in parsedElements {
+        let parts = layer.querySelectorAll(
+          stringJoin(["[data-gloss-element='", intToString(parsed.elementIndex), "']"], separator: ""))
+        elements.append((parsed.elementIndex, parts, parsed))
+      }
+      let made = WordLinks(
+        key: key, isVertical: isVertical, words: words, wordCandidates: wordCandidates,
+        elements: elements, parsedElements: parsedElements)
       if compare { compareWordLinks = made } else { wordLinks = made }
       return made
     }
@@ -10224,33 +10766,55 @@ public enum ArtifactRuleComparison {
     /// pan, as the text pane's (`panMoved`).
     private var scanPress: (x: Double, y: Double)?
 
-    /// The smallest encoded element zone containing `point` (0–1000).
-    private func elementAt(
-      _ point: (x: Double, y: Double), in links: WordLinks
-    ) -> (index: Int, parts: [DOM.Element], box: [Double])? {
-      var best: (index: Int, parts: [DOM.Element], box: [Double], area: Double)?
-      for element in links.elements {
-        let box = element.box
-        guard point.x >= box[0], point.x <= box[2], point.y >= box[1], point.y <= box[3] else { continue }
-        let area = (box[2] - box[0]) * (box[3] - box[1])
-        if best.map({ area < $0.area }) ?? true {
-          best = (element.index, element.parts, box, area)
+    /// Resolves the winning word hit at scan `point` (0–1000) via strict
+    /// polygon membership (`OverlayRegistration.resolveWordHit`).
+    private func wordHitAt(_ point: (x: Double, y: Double), in links: WordLinks) -> OverlayRegistration.WordHit? {
+      OverlayRegistration.resolveWordHit(point: point, candidates: links.wordCandidates)
+    }
+
+    /// Returns the winning word plus any sibling word sharing the EXACT same
+    /// physical word zone (`zoneIndex >= 0`, e.g., closed-space multi-word
+    /// zones), never neighboring words whose AABBs merely overlap (`F18`).
+    private func hoveredWords(
+      for hit: OverlayRegistration.WordHit, in links: WordLinks
+    ) -> (parts: [DOM.Element], boxes: [[Double]], scrollTarget: DOM.Element?) {
+      guard hit.wordIndex >= 0, hit.wordIndex < links.words.count else { return ([], [], nil) }
+      let primary = links.words[hit.wordIndex]
+      let hitPart: DOM.Element? = primary.parts.isEmpty
+        ? nil
+        : primary.parts[min(max(0, hit.fragmentIndex), primary.parts.count - 1)]
+      var matchedIndices: [Int] = [hit.wordIndex]
+      if hit.zoneIndex >= 0 {
+        for candidate in links.wordCandidates
+        where candidate.zoneIndex == hit.zoneIndex && !matchedIndices.contains(candidate.wordIndex) {
+          matchedIndices.append(candidate.wordIndex)
         }
       }
-      return best.map { ($0.index, $0.parts, $0.box) }
+      var parts: [DOM.Element] = []
+      var boxes: [[Double]] = []
+      for idx in matchedIndices {
+        parts.append(contentsOf: links.words[idx].parts)
+        boxes.append(contentsOf: links.words[idx].boxes)
+      }
+      return (parts, boxes, hitPart)
+    }
+
+    /// Resolves an encoded element hit at scan `point` (0–1000) by testing each
+    /// fragment polygon independently (never unioning disjoint zones, `F19`).
+    private func elementAt(
+      _ point: (x: Double, y: Double), in links: WordLinks
+    ) -> (index: Int, parts: [DOM.Element], boxes: [[Double]])? {
+      guard let hit = OverlayRegistration.resolveElementHit(point: point, elements: links.parsedElements),
+        let element = links.elements.first(where: { $0.index == hit.elementIndex })
+      else { return nil }
+      return (element.index, element.parts, element.parsed.boxes)
     }
 
     /// The edition's word of the scan's word at a point of the window: the
-    /// text pane brought to it the least it takes, its parts marked, and
-    /// its gloss opened on the image side (user, 2026-10-30), as a click on
-    /// a copy-evidence / encoded zone on the image opens that zone's gloss
-    /// sheet there—never in the text pane, where a click on the word itself
-    /// opens it. Each is told as an event that bubbles to the document,
-    /// where the gloss's dialog listens (gnorium-web `GlossHydration`):
-    /// `artifact-frame-word` on the edition's word (its page, line and
-    /// place are its own attributes; the image's service its detail),
-    /// `artifact-frame-element` on the image pane with the image's service
-    /// and the element's index. A press that moved panned the image:
+    /// text pane brought to the hit fragment the least it takes, all parts of
+    /// the logical word marked, and its gloss opened on the image side from
+    /// the hit fragment (`F18`, `F21`), or an encoded element zone opened from
+    /// an actual fragment polygon (`F19`). A press that moved panned the image:
     /// nothing opens.
     private func openFrameWord(x: Double, y: Double) {
       guard let press = scanPress, press.x == x, press.y == y else { return }
@@ -10258,11 +10822,12 @@ public enum ArtifactRuleComparison {
       guard corresponds, let canvas = shownFrame, let point = canvas.spacePoint(clientX: x, clientY: y),
         let links = currentWordLinks()
       else { return }
-      if let word = links.words.first(where: { linked in
-        linked.boxes.contains { point.x >= $0[0] && point.x <= $0[2] && point.y >= $0[1] && point.y <= $0[3] }
-      }), let part = word.parts.first {
-        markParse(word.parts)
-        part.dispatchEvent(CustomEvent(type: "artifact-frame-word", detail: canvas.serviceID, bubbles: true))
+      if let hit = wordHitAt(point, in: links), hit.wordIndex < links.words.count {
+        let word = links.words[hit.wordIndex]
+        guard !word.parts.isEmpty else { return }
+        let hitPart = word.parts[min(max(0, hit.fragmentIndex), word.parts.count - 1)]
+        markParse(word.parts, scrollTarget: hitPart)
+        hitPart.dispatchEvent(CustomEvent(type: "artifact-frame-word", detail: canvas.serviceID, bubbles: true))
         return
       }
       if let element = elementAt(point, in: links), let object {
@@ -10276,21 +10841,19 @@ public enum ArtifactRuleComparison {
     /// The quote the reader is opened on, on the scan (user, 2026-10-31):
     /// the zones of the words its markup marks as the quote's
     /// (`.tei-highlight`, `TEIView`), and of those it marks as its lemma
-    /// (`data-highlight="title"`), a band a line, tinted as the text pane tints them
-    /// (`FrameView.showQuote`) for as long as its page is shown; none where
-    /// Raw is shown or the tools linked none of its words.
+    /// (`data-highlight="title"`), a band a line partitioned by physical block
+    /// (`F27`), tinted as the text pane tints them (`FrameView.showQuote`).
     private func showQuote() {
       guard let canvas = shownFrame else { return }
-      var quote: [[Double]] = []
-      // The lemma's runs (user, 2026-11-03): its words side by side, of one
-      // form where a form names them (`data-quote-form`), each run its own
-      // bands, so a form apart ("look … up") is a band a part, never one
-      // over the words between; whether the run's form is selected.
-      var runs: [(form: String, selected: Bool, boxes: [[Double]])] = []
+      var quote: [(block: Int, box: [Double])] = []
+      var runs: [(form: String, selected: Bool, boxes: [(block: Int, box: [Double])])] = []
       var open = false
+      var isVertical = false
       if let links = currentWordLinks() {
+        isVertical = links.isVertical
         for word in links.words {
-          if word.parts.contains(where: { Self.isQuoted($0) }) { quote.append(contentsOf: word.boxes) }
+          let wordItems = word.fragments.map { (block: $0.block, box: $0.box) }
+          if word.parts.contains(where: { Self.isQuoted($0) }) { quote.append(contentsOf: wordItems) }
           guard let part = word.parts.first(where: { Self.isLemma($0) }) else {
             open = false
             continue
@@ -10299,24 +10862,21 @@ public enum ArtifactRuleComparison {
           let selected = stringEquals(
             part.closest("[data-quote-form]")?.getAttribute("data-quote-form-selected") ?? "", "true")
           if open, let last = runs.last, stringEquals(last.form, form) {
-            runs[runs.count - 1].boxes.append(contentsOf: word.boxes)
+            runs[runs.count - 1].boxes.append(contentsOf: wordItems)
           } else {
-            runs.append((form, selected, word.boxes))
+            runs.append((form, selected, wordItems))
           }
           open = true
         }
       }
-      // One band a line (user, 2026-10-31): its words and the gaps between
-      // them, as the text pane marks the spaces too; a selected form's
-      // bands ringed, as its strips are in the text pane.
       var lemma: [[Double]] = []
       var selected: [[Double]] = []
       for run in runs {
-        let bands = Self.lineBands(run.boxes)
+        let bands = OverlayRegistration.lineBands(run.boxes, vertical: isVertical)
         lemma += bands
         if run.selected { selected += bands }
       }
-      canvas.showQuote(Self.lineBands(quote), lemma: lemma, selected: selected)
+      canvas.showQuote(OverlayRegistration.lineBands(quote, vertical: isVertical), lemma: lemma, selected: selected)
     }
 
     /// Find-in-page match groups on the currently active page: each group is a
@@ -10345,7 +10905,7 @@ public enum ArtifactRuleComparison {
     }
 
     /// Projects active Find-in-page match groups onto the scan frame using the
-    /// page's linked word zones.
+    /// page's linked word zones, partitioned by physical block (`F27`).
     private func showFind() {
       guard let canvas = shownFrame else { return }
       guard !rawVisible, !headerVisible, !overlayOn, !findAllGroups.isEmpty || !findCurrentGroup.isEmpty,
@@ -10355,13 +10915,15 @@ public enum ArtifactRuleComparison {
         return
       }
       func boxes(for group: [String]) -> [[Double]] {
-        var collected: [[Double]] = []
+        var collected: [(block: Int, box: [Double])] = []
         for place in group {
           if let linked = links.words.first(where: { stringEquals($0.place, place) }) {
-            collected.append(contentsOf: linked.boxes)
+            for fragment in linked.fragments {
+              collected.append((block: fragment.block, box: fragment.box))
+            }
           }
         }
-        return Self.lineBands(collected)
+        return OverlayRegistration.lineBands(collected, vertical: links.isVertical)
       }
       var allBoxes: [[Double]] = []
       for group in findAllGroups {
@@ -10369,24 +10931,6 @@ public enum ArtifactRuleComparison {
       }
       let currentBoxes = findCurrentGroup.isEmpty ? [] : boxes(for: findCurrentGroup)
       canvas.showFind(allBoxes, current: currentBoxes)
-    }
-
-    /// Word boxes (left, top, right, bottom) joined a line into one: boxes
-    /// that overlap down by half the shorter one's height stand on a line.
-    private static func lineBands(_ boxes: [[Double]]) -> [[Double]] {
-      var bands: [[Double]] = []
-      for box in boxes.sorted(by: { $0[0] < $1[0] }) {
-        let found = bands.firstIndex(where: { band in
-          min(band[3], box[3]) - max(band[1], box[1]) > min(band[3] - band[1], box[3] - box[1]) / 2
-        })
-        if let index = found {
-          let band = bands[index]
-          bands[index] = [min(band[0], box[0]), min(band[1], box[1]), max(band[2], box[2]), max(band[3], box[3])]
-        } else {
-          bands.append(box)
-        }
-      }
-      return bands
     }
 
     /// Whether a word of the edition is in the quote: in (or itself) its
@@ -10429,7 +10973,7 @@ public enum ArtifactRuleComparison {
         if let element = links.elements.first(where: { $0.parts.contains { $0.id == item.id } }) {
           canvas.clearElement()
           mark(element.parts)
-          canvas.showWord([element.box], scrollIntoView: panIntoView)
+          canvas.showWord(element.parsed.boxes, scrollIntoView: panIntoView)
           return
         }
         canvas.showWord([], scrollIntoView: false)
@@ -10439,12 +10983,7 @@ public enum ArtifactRuleComparison {
     }
 
     /// Overlay hover on the main Frame+Parse overlay (full-width or right pane
-    /// of `frameDiffOverlayActive`): hovering a Parse word highlights both its
-    /// overlying Parse parts (full-opacity blue) and its scan band on the 0.25
-    /// scan underneath (without auto-panning); hovering a protruding scan word
-    /// underneath where no Parse word sits also highlights both scan band and
-    /// corresponding Parse word on top. Clicking stays strictly on the top
-    /// Parse layer (`openFrameWord` remains gated off by `corresponds`).
+    /// of `frameDiffOverlayActive`): uses the shared polygon resolver (`F18`, `F19`).
     private func pointOverlay(target: DOM.Element?, clientX: Double, clientY: Double) {
       guard frameOverlayHoverActive, !parseSelecting, panStart == nil else {
         pointParse(at: nil)
@@ -10457,19 +10996,17 @@ public enum ArtifactRuleComparison {
       if let canvas = shownFrame, let point = canvas.spacePoint(clientX: clientX, clientY: clientY),
         let links = currentWordLinks()
       {
-        let found = links.words.filter { word in
-          word.boxes.contains { point.x >= $0[0] && point.x <= $0[2] && point.y >= $0[1] && point.y <= $0[3] }
-        }
-        if !found.isEmpty {
+        if let hit = wordHitAt(point, in: links) {
+          let hovered = hoveredWords(for: hit, in: links)
           canvas.clearElement()
-          mark(found.flatMap { $0.parts })
-          canvas.showWord(found.flatMap { $0.boxes }, scrollIntoView: false)
+          mark(hovered.parts)
+          canvas.showWord(hovered.boxes, scrollIntoView: false)
           return
         }
         if let element = elementAt(point, in: links), !element.parts.isEmpty {
           canvas.clearElement()
           mark(element.parts)
-          canvas.showWord([element.box], scrollIntoView: false)
+          canvas.showWord(element.boxes, scrollIntoView: false)
           return
         }
       }
@@ -10495,7 +11032,7 @@ public enum ArtifactRuleComparison {
         if let element = links.elements.first(where: { $0.parts.contains { $0.id == item.id } }) {
           canvas.clearElement()
           markCompare(element.parts)
-          canvas.showWord([element.box], scrollIntoView: false)
+          canvas.showWord(element.parsed.boxes, scrollIntoView: false)
           return
         }
         canvas.showWord([], scrollIntoView: false)
@@ -10516,19 +11053,17 @@ public enum ArtifactRuleComparison {
       if let canvas = shownCompareFrame, let point = canvas.spacePoint(clientX: clientX, clientY: clientY),
         let links = currentWordLinks(compare: true)
       {
-        let found = links.words.filter { word in
-          word.boxes.contains { point.x >= $0[0] && point.x <= $0[2] && point.y >= $0[1] && point.y <= $0[3] }
-        }
-        if !found.isEmpty {
+        if let hit = wordHitAt(point, in: links) {
+          let hovered = hoveredWords(for: hit, in: links)
           canvas.clearElement()
-          markCompare(found.flatMap { $0.parts })
-          canvas.showWord(found.flatMap { $0.boxes }, scrollIntoView: false)
+          markCompare(hovered.parts)
+          canvas.showWord(hovered.boxes, scrollIntoView: false)
           return
         }
         if let element = elementAt(point, in: links), !element.parts.isEmpty {
           canvas.clearElement()
           markCompare(element.parts)
-          canvas.showWord([element.box], scrollIntoView: false)
+          canvas.showWord(element.boxes, scrollIntoView: false)
           return
         }
       }
@@ -10537,11 +11072,9 @@ public enum ArtifactRuleComparison {
       shownCompareFrame?.clearElement()
     }
 
-    /// The edition's words of the scan's word under a point of the window
-    /// (each word whose zones hold it: words whose space the print closes
-    /// share one), marked, and their zones banded; or an encoded zone on the
-    /// image (banded with its rendered spans where it has any, else outlined
-    /// in neutral borderColorBase); none clears them.
+    /// The edition's word of the scan's word under a point of the window
+    /// resolved via strict polygon membership (`F18`, `F21`), or an encoded
+    /// element zone outlined strictly on its constituent fragments (`F19`).
     private func pointFrame(x: Double, y: Double) {
       guard corresponds, let canvas = shownFrame, let point = canvas.spacePoint(clientX: x, clientY: y),
         let links = currentWordLinks()
@@ -10551,14 +11084,12 @@ public enum ArtifactRuleComparison {
         shownFrame?.setClickable(false)
         return
       }
-      let found = links.words.filter { word in
-        word.boxes.contains { point.x >= $0[0] && point.x <= $0[2] && point.y >= $0[1] && point.y <= $0[3] }
-      }
-      if !found.isEmpty {
+      if let hit = wordHitAt(point, in: links) {
+        let hovered = hoveredWords(for: hit, in: links)
         canvas.clearElement()
         canvas.setClickable(true)
-        markParse(found.flatMap { $0.parts })
-        canvas.showWord(found.flatMap { $0.boxes })
+        markParse(hovered.parts, scrollTarget: hovered.scrollTarget)
+        canvas.showWord(hovered.boxes)
         return
       }
       if let element = elementAt(point, in: links) {
@@ -10566,12 +11097,11 @@ public enum ArtifactRuleComparison {
           canvas.clearElement()
           canvas.setClickable(true)
           markParse(element.parts)
-          canvas.showWord([element.box])
+          canvas.showWord(element.boxes)
         } else {
           markParse([])
-          let box = element.box
           canvas.setClickable(true)
-          canvas.showElement(x: box[0], y: box[1], width: box[2] - box[0], height: box[3] - box[1])
+          canvas.showElementBoxes(element.boxes)
         }
       } else {
         markParse([])
@@ -10603,12 +11133,12 @@ public enum ArtifactRuleComparison {
       compareCorrespondingWords = words
     }
 
-    /// Edition words marked as corresponding, the first brought into the
-    /// pane's view the least it takes; none unmarks them (and the scan's
-    /// bands).
-    private func markParse(_ words: [DOM.Element]) {
+    /// Edition words marked as corresponding, scrolling the targeted fragment
+    /// (`scrollTarget`, defaulting to the first part) into the pane's view the
+    /// least it takes (`F21`); none unmarks them (and the scan's bands).
+    private func markParse(_ words: [DOM.Element], scrollTarget: DOM.Element? = nil) {
       mark(words)
-      guard let word = words.first else {
+      guard let word = scrollTarget ?? words.first else {
         shownFrame?.showWord([])
         return
       }

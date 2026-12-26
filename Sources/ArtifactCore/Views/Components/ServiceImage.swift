@@ -124,6 +124,55 @@ struct HostHealthCache: Sendable {
   }
 }
 
+/// Extracts the authority/host portion of an image service URL for `HostHealth`
+/// keying. Returns `""` for relative addresses (same-origin copies) and
+/// terminates host extraction at the earliest `/`, `?`, or `#` delimiter.
+func imageServiceHost(of url: String) -> String {
+  // A relative address (the copy Gnorium kept, under the page's own
+  // origin) is the page's own host, one for all of them.
+  let bytes = Array(url.utf8)
+  guard !bytes.isEmpty else { return "" }
+  if bytes[0] == 0x2F && (bytes.count == 1 || bytes[1] != 0x2F) {
+    return ""
+  }
+  var authorityStart: Int?
+  var i = 0
+  while i < bytes.count {
+    let b = bytes[i]
+    if b == 0x3F || b == 0x23 {  // '?' or '#'
+      return ""
+    }
+    if b == 0x2F {  // '/'
+      if i + 1 < bytes.count && bytes[i + 1] == 0x2F {
+        authorityStart = i + 2
+        break
+      }
+      return ""
+    }
+    i += 1
+  }
+  guard let start = authorityStart else { return "" }
+  var end = start
+  while end < bytes.count {
+    let b = bytes[end]
+    if b == 0x2F || b == 0x3F || b == 0x23 {  // '/', '?', or '#'
+      break
+    }
+    end += 1
+  }
+  return String(decoding: bytes[start..<end], as: UTF8.self)
+}
+
+extension ServiceInfo {
+  /// Parses IIIF `info.json` strictly from a 2xx HTTP response; non-success
+  /// responses return `nil` so callers neither cache them nor record a
+  /// healthy host outcome.
+  static func parseResponse(ok: Bool, body: String) -> ServiceInfo? {
+    guard ok else { return nil }
+    return parse(body)
+  }
+}
+
 #if CLIENT
   import DOMBuilder
   import WebAPIs
@@ -144,12 +193,7 @@ struct HostHealthCache: Sendable {
 
     /// The host of a URL, which keys what a host serves.
     static func host(of url: String) -> String {
-      // A relative address (the copy Gnorium kept, under the page's own
-      // origin) is the page's own host, one for all of them.
-      guard let slashSlash = stringIndexOf(url, "//") else { return "" }
-      let remaining = stringSubstring(url, from: slashSlash + 2, to: url.utf8.count)
-      guard let nextSlash = stringIndexOf(remaining, "/") else { return remaining }
-      return stringSubstring(remaining, from: 0, to: nextSlash)
+      imageServiceHost(of: url)
     }
 
     private static func hasActiveReading(forHost hostName: String) -> Bool {
@@ -233,7 +277,7 @@ struct HostHealthCache: Sendable {
         finish(nil)
       }
       window.fetch(TileURL.infoURL(from: base)) { response in
-        finish(ServiceInfo.parse(response.jsonString))
+        finish(ServiceInfo.parseResponse(ok: response.ok, body: response.jsonString))
       }
     }
   }
@@ -394,7 +438,9 @@ struct HostHealthCache: Sendable {
       let format = ImageServices.info(of: base)?.format ?? ServiceInfo.defaultFormat
       image.setAttribute(
         "src",
-        stringJoin([base, "/full/", intToString(candidates[index]), ",/0/default.", format], separator: ""))
+        TileURL.appendingPath(
+          stringJoin(["full/", intToString(candidates[index]), ",/0/default.", format], separator: ""),
+          to: base))
     }
 
     private func unlisten() {

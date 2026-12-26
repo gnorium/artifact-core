@@ -30,6 +30,9 @@ struct StructureRow: Equatable {
   /// (`seated`). `baselineEm`: the em of the line it is the baseline of.
   var baseline: Double? = nil
   var baselineEm: Double = 0
+  /// Physical block/column partition ordinal (`>= 0`); `-1` means unpartitioned.
+  /// Rows from distinct non-negative partitions never merge across column gutters.
+  var scanBlock: Int = -1
 
   /// Where its letters sit: its baseline, else its ink's bottom
   /// (gnorium-python `layout_measure.baseline`).
@@ -49,6 +52,7 @@ struct StructureRow: Equatable {
       joined.alignment = .justified
       joined.block = -1
     }
+    if joined.scanBlock < 0 { joined.scanBlock = other.scanBlock }
     joined.left = min(left, other.left)
     joined.top = min(top, other.top)
     joined.right = max(right, other.right)
@@ -90,19 +94,48 @@ enum StructurePairing {
     case missing(scan: Int)
   }
 
-  /// Lines side by side (columns the other structure does not split) taken
-  /// as one row: boxes `beside` each other joined, top to bottom
-  /// (gnorium-python `layout_measure._rows`).
+  /// Lines side by side (within the same physical block/column partition when
+  /// `scanBlock >= 0`) taken as one row: boxes `beside` each other joined, top
+  /// to bottom (gnorium-python `layout_measure._rows`). Rows in distinct
+  /// non-negative `scanBlock` partitions never merge across column gutters.
   static func rows(_ boxes: [StructureRow]) -> [StructureRow] {
-    var rows: [StructureRow] = []
-    for box in boxes.sorted(by: { $0.top < $1.top }) {
-      if let last = rows.last, beside(last, box) {
-        rows[rows.count - 1] = last.joined(box)
-      } else {
-        rows.append(box)
-      }
+    var hasPartitions = false
+    for box in boxes where box.scanBlock >= 0 {
+      hasPartitions = true
+      break
     }
-    return rows
+    if !hasPartitions {
+      var rows: [StructureRow] = []
+      for box in boxes.sorted(by: { $0.top < $1.top }) {
+        if let last = rows.last, beside(last, box) {
+          rows[rows.count - 1] = last.joined(box)
+        } else {
+          rows.append(box)
+        }
+      }
+      return rows
+    }
+    var partitions: [Int] = []
+    for box in boxes {
+      if !partitions.contains(box.scanBlock) { partitions.append(box.scanBlock) }
+    }
+    partitions.sort { a, b in
+      if a >= 0 && b >= 0 { return a < b }
+      return a >= 0
+    }
+    var out: [StructureRow] = []
+    for part in partitions {
+      var partRows: [StructureRow] = []
+      for box in boxes.filter({ $0.scanBlock == part }).sorted(by: { $0.top < $1.top }) {
+        if let last = partRows.last, beside(last, box) {
+          partRows[partRows.count - 1] = last.joined(box)
+        } else {
+          partRows.append(box)
+        }
+      }
+      out.append(contentsOf: partRows)
+    }
+    return out
   }
 
   /// Whether a line stands beside a row: on its baseline where both have
@@ -126,6 +159,62 @@ enum StructurePairing {
         && apart < min(row.bottom - row.top, line.bottom - line.top)
     }
     return min(row.bottom, line.bottom) - max(row.top, line.top) > min(row.bottom - row.top, line.bottom - line.top) / 2
+  }
+
+  /// Whether a vertical piece belongs to the same column as `column`: their
+  /// horizontal projections overlap by more than half the narrower's width
+  /// (cross-axis counterpart to ``beside(_:_:)``).
+  static func besideVertical(_ column: StructureRow, _ piece: StructureRow) -> Bool {
+    let minWidth = min(column.right - column.left, piece.right - piece.left)
+    guard minWidth > 0 else { return false }
+    return min(column.right, piece.right) - max(column.left, piece.left) > minWidth / 2
+  }
+
+  /// Vertical pieces stacked in the same column (and same physical `scanBlock`
+  /// partition when `scanBlock >= 0`) joined into one column box, ordered
+  /// right-to-left (`vertical-rl`) or left-to-right (`vertical-lr`) by column
+  /// center (`midX`), breaking ties top-to-bottom.
+  static func columns(_ boxes: [StructureRow], rightToLeft: Bool) -> [StructureRow] {
+    func mergeColumnGroup(_ group: [StructureRow]) -> [StructureRow] {
+      let sorted = group.sorted { a, b in
+        let midA = (a.left + a.right) / 2
+        let midB = (b.left + b.right) / 2
+        if midA != midB {
+          return rightToLeft ? (midA > midB) : (midA < midB)
+        }
+        return a.top < b.top
+      }
+      var cols: [StructureRow] = []
+      for box in sorted {
+        if let last = cols.last, besideVertical(last, box) {
+          cols[cols.count - 1] = last.joined(box)
+        } else {
+          cols.append(box)
+        }
+      }
+      return cols
+    }
+    var hasPartitions = false
+    for box in boxes where box.scanBlock >= 0 {
+      hasPartitions = true
+      break
+    }
+    if !hasPartitions {
+      return mergeColumnGroup(boxes)
+    }
+    var partitions: [Int] = []
+    for box in boxes {
+      if !partitions.contains(box.scanBlock) { partitions.append(box.scanBlock) }
+    }
+    partitions.sort { a, b in
+      if a >= 0 && b >= 0 { return a < b }
+      return a >= 0
+    }
+    var out: [StructureRow] = []
+    for part in partitions {
+      out.append(contentsOf: mergeColumnGroup(boxes.filter { $0.scanBlock == part }))
+    }
+    return out
   }
 
   /// Whether a pair is within the tolerance: its baselines (`seated`)
@@ -207,17 +296,29 @@ enum StructurePairing {
     return ratios.count % 2 == 1 ? ratios[middle] : (ratios[middle - 1] + ratios[middle]) / 2
   }
 
-  /// A justified block's last line set from its start alone (a paragraph's
-  /// ragged end): each row whose block no later row is of.
-  static func lastLinesLeft(_ rows: [StructureRow]) -> [StructureRow] {
-    rows.enumerated().map { index, row in
+  /// A justified block's last line set from its logical start alone (a
+  /// paragraph's ragged end): each row whose block no later row is of.
+  /// - Horizontal LTR (`!rightToLeft && !vertical`): `.left`
+  /// - Horizontal RTL (`rightToLeft && !vertical`): `.right`
+  /// - Vertical (`vertical`): `.left` (logical inline start = top in projected
+  ///   logical coordinates).
+  static func lastLinesStart(
+    _ rows: [StructureRow], rightToLeft: Bool = false, vertical: Bool = false
+  ) -> [StructureRow] {
+    let startAlignment: StructureAlignment = (!vertical && rightToLeft) ? .right : .left
+    return rows.enumerated().map { index, row in
       guard row.alignment == .justified, row.block >= 0,
         !rows[(index + 1)...].contains(where: { $0.block == row.block })
       else { return row }
       var last = row
-      last.alignment = .left
+      last.alignment = startAlignment
       return last
     }
+  }
+
+  /// Horizontal-LTR shorthand forwarding to ``lastLinesStart(_:rightToLeft:vertical:)``.
+  static func lastLinesLeft(_ rows: [StructureRow]) -> [StructureRow] {
+    lastLinesStart(rows, rightToLeft: false, vertical: false)
   }
 
   /// Upper bound on Needleman–Wunsch DP table cells (`(n + 1) * (m + 1)`).

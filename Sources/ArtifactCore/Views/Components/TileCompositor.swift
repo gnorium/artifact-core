@@ -513,13 +513,20 @@
           rank = whole
         }
       } else if tileGate == .open {
-        let scale = pyramid.tileScale(needed: neededWidth)
-        rank = TilePyramid.scaled(frameW, by: scale)
-        for tile in pyramid.visibleTiles(
-          scale: scale, panX: pendingPanX, panY: pendingPanY, zoom: zoom, viewportWidth: pendingVW,
-          viewportHeight: pendingVH)
+        let idealScale = pyramid.tileScale(needed: neededWidth)
+        if let fitted = pyramid.fittedVisibleTiles(
+          needed: neededWidth, panX: pendingPanX, panY: pendingPanY, zoom: zoom,
+          viewportWidth: pendingVW, viewportHeight: pendingVH)
         {
-          wanted.append(requestTile(scale: scale, column: tile.column, row: tile.row, health: health))
+          rank = TilePyramid.scaled(frameW, by: fitted.scale)
+          degraded = fitted.scale > idealScale
+          for tile in fitted.tiles {
+            wanted.append(requestTile(scale: fitted.scale, column: tile.column, row: tile.row, health: health))
+          }
+        } else if let whole, health.gate(.whole, now: now) != .closed {
+          degraded = true
+          wanted.append(requestWhole(width: whole, health: health, isCopy: false))
+          rank = whole
         }
       } else {
         // Tiles are not answered (or not yet proven): the whole image the
@@ -531,12 +538,13 @@
           rank = whole
         }
         if tileGate == .probe {
-          let scale = pyramid.tileScale(needed: neededWidth)
-          if let first = pyramid.visibleTiles(
-            scale: scale, panX: pendingPanX, panY: pendingPanY, zoom: zoom, viewportWidth: pendingVW,
-            viewportHeight: pendingVH
-          ).first {
-            alongside.append(requestTile(scale: scale, column: first.column, row: first.row, health: health))
+          if let fitted = pyramid.fittedVisibleTiles(
+            needed: neededWidth, panX: pendingPanX, panY: pendingPanY, zoom: zoom,
+            viewportWidth: pendingVW, viewportHeight: pendingVH),
+            let first = fitted.tiles.first
+          {
+            alongside.append(
+              requestTile(scale: fitted.scale, column: first.column, row: first.row, health: health))
           }
         }
       }

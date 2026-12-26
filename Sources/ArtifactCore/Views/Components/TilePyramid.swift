@@ -417,11 +417,13 @@ struct TilePyramid: Sendable {
   func tileURL(
     service: String, scale: Int, box: (x: Int, y: Int, width: Int, height: Int), format: String
   ) -> String {
-    stringJoin(
-      [
-        Self.base(service), "/", intToString(box.x), ",", intToString(box.y), ",", intToString(box.width), ",",
-        intToString(box.height), "/", intToString(Self.scaled(box.width, by: scale)), ",/0/default.", format,
-      ], separator: "")
+    TileURL.appendingPath(
+      stringJoin(
+        [
+          intToString(box.x), ",", intToString(box.y), ",", intToString(box.width), ",",
+          intToString(box.height), "/", intToString(Self.scaled(box.width, by: scale)), ",/0/default.", format,
+        ], separator: ""),
+      to: service)
   }
 
   /// A tile's URL: its region in full-image pixels, its width at its scale.
@@ -431,7 +433,9 @@ struct TilePyramid: Sendable {
 
   /// The whole image at a width, in one request.
   func wholeURL(service: String, width: Int, format: String) -> String {
-    stringJoin([Self.base(service), "/full/", intToString(width), ",/0/default.", format], separator: "")
+    TileURL.appendingPath(
+      stringJoin(["full/", intToString(width), ",/0/default.", format], separator: ""),
+      to: service)
   }
 
   private static func clampedFloorInt(_ value: Double, min lower: Int, max upper: Int) -> Int {
@@ -450,31 +454,33 @@ struct TilePyramid: Sendable {
     return Int(rounded)
   }
 
-  /// The tiles at a scale factor the view shows (`panX`, `panY`: where the
-  /// image's corner is in the viewport; `zoom`: viewport pixels to one image
-  /// pixel), nearest its middle first: the order they are asked for, so
-  /// what the reader looks at arrives first.
-  func visibleTiles(
+  private enum VisibleTilesResult {
+    case empty
+    case exceedsCap
+    case tiles([(column: Int, row: Int)])
+  }
+
+  private func computeVisibleTiles(
     scale: Int, panX: Double, panY: Double, zoom: Double, viewportWidth: Double, viewportHeight: Double
-  ) -> [(column: Int, row: Int)] {
+  ) -> VisibleTilesResult {
     guard hasTiles, scale > 0, zoom > 0, zoom.isFinite, panX.isFinite, panY.isFinite,
       viewportWidth > 0, viewportWidth.isFinite, viewportHeight > 0, viewportHeight.isFinite
-    else { return [] }
+    else { return .empty }
     let spanX = Double(tileWidth) * Double(scale) * zoom
     let spanY = Double(tileHeight) * Double(scale) * zoom
-    guard spanX > 0, spanX.isFinite, spanY > 0, spanY.isFinite else { return [] }
+    guard spanX > 0, spanX.isFinite, spanY > 0, spanY.isFinite else { return .empty }
     let columns = columns(scale: scale)
     let rows = rows(scale: scale)
-    guard columns > 0, rows > 0 else { return [] }
+    guard columns > 0, rows > 0 else { return .empty }
     let firstColumn = Self.clampedFloorInt((0 - panX) / spanX, min: 0, max: columns)
     let lastColumn = Self.clampedCeilInt((viewportWidth - panX) / spanX, min: 0, max: columns) - 1
     let firstRow = Self.clampedFloorInt((0 - panY) / spanY, min: 0, max: rows)
     let lastRow = Self.clampedCeilInt((viewportHeight - panY) / spanY, min: 0, max: rows) - 1
-    guard firstColumn <= lastColumn, firstRow <= lastRow else { return [] }
+    guard firstColumn <= lastColumn, firstRow <= lastRow else { return .empty }
     let colCount = lastColumn - firstColumn + 1
     let rowCount = lastRow - firstRow + 1
     let (tileCount, overflow) = colCount.multipliedReportingOverflow(by: rowCount)
-    guard !overflow, tileCount <= ServiceInfo.maxVisibleTiles else { return [] }
+    guard !overflow, tileCount <= ServiceInfo.maxVisibleTiles else { return .exceedsCap }
     let middleX = viewportWidth / 2 - panX
     let middleY = viewportHeight / 2 - panY
     var found: [(column: Int, row: Int, distance: Double)] = []
@@ -487,11 +493,55 @@ struct TilePyramid: Sendable {
       }
     }
     found.sort { $0.distance < $1.distance }
-    return found.map { ($0.column, $0.row) }
+    return .tiles(found.map { ($0.column, $0.row) })
   }
 
-  /// The service's base: its id without a trailing slash.
+  /// The tiles at a scale factor the view shows (`panX`, `panY`: where the
+  /// image's corner is in the viewport; `zoom`: viewport pixels to one image
+  /// pixel), nearest its middle first: the order they are asked for, so
+  /// what the reader looks at arrives first.
+  func visibleTiles(
+    scale: Int, panX: Double, panY: Double, zoom: Double, viewportWidth: Double, viewportHeight: Double
+  ) -> [(column: Int, row: Int)] {
+    switch computeVisibleTiles(
+      scale: scale, panX: panX, panY: panY, zoom: zoom,
+      viewportWidth: viewportWidth, viewportHeight: viewportHeight)
+    {
+    case .tiles(let tiles): return tiles
+    case .empty, .exceedsCap: return []
+    }
+  }
+
+  /// Selects visible tiles starting at `tileScale(needed:)` and stepping
+  /// through progressively coarser advertised `scaleFactors` whenever the
+  /// visible grid exceeds `ServiceInfo.maxVisibleTiles`, preserving the
+  /// allocation cap while avoiding blank viewports on high-res displays.
+  func fittedVisibleTiles(
+    needed: Int,
+    panX: Double, panY: Double, zoom: Double,
+    viewportWidth: Double, viewportHeight: Double
+  ) -> (scale: Int, tiles: [(column: Int, row: Int)])? {
+    guard hasTiles else { return nil }
+    let ideal = tileScale(needed: needed)
+    for factor in scaleFactors where factor >= ideal {
+      switch computeVisibleTiles(
+        scale: factor, panX: panX, panY: panY, zoom: zoom,
+        viewportWidth: viewportWidth, viewportHeight: viewportHeight)
+      {
+      case .tiles(let tiles):
+        return (factor, tiles)
+      case .exceedsCap:
+        continue
+      case .empty:
+        return nil
+      }
+    }
+    return nil
+  }
+
+  /// The service's base: its id with a trailing path slash removed while
+  /// preserving any query string or fragment.
   static func base(_ service: String) -> String {
-    stringEndsWith(service, "/") ? stringSubstring(service, from: 0, to: service.utf8.count - 1) : service
+    TileURL.normalizedServiceBase(service)
   }
 }

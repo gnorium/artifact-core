@@ -76,6 +76,20 @@ struct ArtifactManifest {
       || hasScheme([104, 116, 116, 112, 115, 58, 47, 47])
   }
 
+  /// Gates raw HTTP responses for `ManifestReads`: non-2xx responses yield
+  /// `nil` so callers treat them as unread/retryable and never populate the
+  /// shared manifest cache with transient 5xx/error JSON bodies.
+  static func responsePayload(ok: Bool, body: String) -> String? {
+    ok ? body : nil
+  }
+
+  /// Whether a manifest payload may enter the shared cache: strictly 2xx
+  /// and settled (`canvasSwitch != .pending`).
+  static func shouldCacheResponse(ok: Bool, body: String) -> Bool {
+    guard let payload = responsePayload(ok: ok, body: body) else { return false }
+    return parse(payload).canvasSwitch != .pending
+  }
+
   /// No answer at all (`nil`) reads as unread.
   static func parse(_ json: String?) -> ArtifactManifest {
     var manifest = ArtifactManifest()

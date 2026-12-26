@@ -13,7 +13,26 @@ struct ScanZone {
   let points: [Double]
   /// A line's baseline's two ends, the same way; empty where it has none.
   var baseline: [Double] = []
+  /// 0-based physical block ordinal assigned as `block` zones appear in
+  /// reading order (`-1` before any block zone).
+  var block: Int = -1
 }
+
+/// A scan layout word zone retaining its exact 4-corner polygon, fast-filter
+/// AABB, owning physical block/line indices, and owning line baseline segment
+/// (`[x0, y0, x1, y1]` in 0–1000 space, or empty if the line has no baseline).
+struct ScanWordZone {
+  let id: String
+  let block: Int
+  let line: Int
+  let polygon: [Double]
+  let box: [Double]
+  let baseline: [Double]
+}
+
+#if SERVER
+  extension ScanWordZone: Equatable {}
+#endif
 
 /// The edge registration lays the scan's text block on across
 /// (`OverlayRegistration.laid`).
@@ -253,24 +272,85 @@ enum OverlayRegistration {
     guard !stringIsEmpty(text) else { return [] }
     var zones: [ScanZone] = []
     var main = true
+    var block = -1
     for entry in stringSplit(text, separator: ";") {
       let parts = stringSplit(entry, separator: " ")
       guard parts.count == 11 || parts.count == 15 else { continue }
       var points: [Double] = []
       for index in 3..<parts.count {
-        guard let value = parseDouble(parts[index]) else { break }
+        guard let value = parseDouble(parts[index]), value.isFinite else { break }
         points.append(value)
       }
       guard points.count == parts.count - 3 else { continue }
       let baseline = points.count == 12 ? Array(points[8..<12]) : []
       points = Array(points[0..<8])
       let kind = stringEquals(parts[0], "block") ? 0 : stringEquals(parts[0], "line") ? 1 : 2
-      if kind == 0 { main = !stringEquals(parts[1], "marginalia") }
+      if kind == 0 {
+        main = !stringEquals(parts[1], "marginalia")
+        block += 1
+      }
       zones.append(
         ScanZone(
-          kind: kind, main: main, id: stringEquals(parts[2], "-") ? "" : parts[2], points: points, baseline: baseline))
+          kind: kind, main: main, id: stringEquals(parts[2], "-") ? "" : parts[2], points: points,
+          baseline: baseline, block: block))
     }
     return zones
+  }
+
+  /// Axis-aligned bounding box `[minX, minY, maxX, maxY]` for a flat polygon
+  /// `[x0, y0, x1, y1, ...]` with at least 3 finite vertices; `nil` otherwise.
+  static func polygonBox(_ polygon: [Double]) -> [Double]? {
+    guard polygon.count >= 6, polygon.count % 2 == 0 else { return nil }
+    var minX = Double.infinity
+    var minY = Double.infinity
+    var maxX = -Double.infinity
+    var maxY = -Double.infinity
+    var i = 0
+    while i < polygon.count {
+      let x = polygon[i]
+      let y = polygon[i + 1]
+      guard x.isFinite, y.isFinite else { return nil }
+      if x < minX { minX = x }
+      if x > maxX { maxX = x }
+      if y < minY { minY = y }
+      if y > maxY { maxY = y }
+      i += 2
+    }
+    guard minX.isFinite, maxX.isFinite, minY.isFinite, maxY.isFinite, maxX >= minX, maxY >= minY else {
+      return nil
+    }
+    return [minX, minY, maxX, maxY]
+  }
+
+  /// The scan layout's word zones retaining exact 4-corner polygons, AABBs,
+  /// owning physical block/line indices, and owning line baseline segments.
+  static func wordPolygons(_ zones: [ScanZone]) -> [ScanWordZone] {
+    var out: [ScanWordZone] = []
+    var line = -1
+    var currentBaseline: [Double] = []
+    var currentBlock = -1
+    for zone in zones {
+      if zone.kind == 0 {
+        currentBlock = zone.block
+        currentBaseline = []
+        continue
+      }
+      if zone.kind == 1 {
+        line += 1
+        currentBaseline = zone.baseline.count == 4 ? zone.baseline : []
+        if zone.block >= 0 { currentBlock = zone.block }
+        continue
+      }
+      guard zone.kind == 2, !stringIsEmpty(zone.id), zone.points.count == 8,
+        let box = polygonBox(zone.points)
+      else { continue }
+      let block = zone.block >= 0 ? zone.block : currentBlock
+      out.append(
+        ScanWordZone(
+          id: zone.id, block: block, line: line, polygon: zone.points, box: box,
+          baseline: currentBaseline))
+    }
+    return out
   }
 
   /// The scan layout's word zones, each with the line it is on (the line
@@ -378,5 +458,602 @@ enum OverlayRegistration {
   static func scanEm(_ text: String, width: Double) -> Double {
     guard !stringIsEmpty(text), let fraction = parseDouble(text), fraction > 0, width > 0 else { return 0 }
     return fraction / zoneExtent * width
+  }
+
+  // MARK: - Snapshot/generation cache key (`F20`)
+
+  /// Deterministic snapshot- and generation-pinned cache key for `WordLinks`,
+  /// `Structure`, `OverlayTarget`, and `registrationShift`.
+  static func cacheKey(serviceID: String, layer: String, snapshot: String, paneGen: String) -> String {
+    stringJoin([serviceID, layer, snapshot, paneGen], separator: "\u{1F}")
+  }
+
+  // MARK: - Polygon hit testing & multi-polygon element resolution (`F18`, `F19`, `F21`)
+
+  /// A word's grouped visual fragment on the scan, retaining physical block,
+  /// scan line, baseline, union box (for highlight bands), exact constituent
+  /// polygons (for hit testing), and constituent zone indices (for closed-space
+  /// multi-word hover).
+  struct WordFragment {
+    /// 0-based distinct-line fragment index matching split `.tei-word` DOM parts.
+    let fragmentIndex: Int
+    let block: Int
+    let line: Int
+    /// Visual bounding box `[minX, minY, maxX, maxY]` in 0–1000 space.
+    var box: [Double]
+    let baseline: [Double]
+    /// Constituent scan word polygons (each 8 doubles) and their index in `zones`.
+    var polygons: [(zoneIndex: Int, polygon: [Double], box: [Double])]
+  }
+
+  /// Groups a word's scan zone IDs into visual fragments (matching `wordBoxes`'s
+  /// height-compatible same-line grouping) while retaining each constituent
+  /// zone's exact polygon, physical block, scan line, baseline, and 0-based
+  /// distinct-line `fragmentIndex` for split-word fragment navigation (`F21`).
+  static func wordFragments(
+    _ ids: [String], in zones: [ScanWordZone], index: StringIndexTable? = nil
+  ) -> [WordFragment] {
+    let table: StringIndexTable
+    if let index {
+      table = index
+    } else {
+      var built = StringIndexTable(capacity: zones.count)
+      for i in zones.indices { built.insert(zones[i].id, value: i) }
+      table = built
+    }
+    var fragments: [WordFragment] = []
+    var seenLines: [Int] = []
+    for id in ids {
+      guard let zoneIndex = table.value(for: id) else { continue }
+      let zone = zones[zoneIndex]
+      let zh = zone.box[3] - zone.box[1]
+      let lineOrdinal: Int
+      if let existingLine = seenLines.firstIndex(of: zone.line) {
+        lineOrdinal = existingLine
+      } else {
+        lineOrdinal = seenLines.count
+        seenLines.append(zone.line)
+      }
+      if let fragIndex = fragments.indices.first(where: { i in
+        guard fragments[i].line == zone.line && fragments[i].block == zone.block else { return false }
+        let bh = fragments[i].box[3] - fragments[i].box[1]
+        let shorter = min(bh, zh)
+        let taller = max(bh, zh)
+        return shorter > 0 && taller <= 1.5 * shorter
+      }) {
+        let box = fragments[fragIndex].box
+        fragments[fragIndex].box = [
+          min(box[0], zone.box[0]), min(box[1], zone.box[1]),
+          max(box[2], zone.box[2]), max(box[3], zone.box[3]),
+        ]
+        fragments[fragIndex].polygons.append((zoneIndex, zone.polygon, zone.box))
+      } else {
+        fragments.append(
+          WordFragment(
+            fragmentIndex: lineOrdinal,
+            block: zone.block,
+            line: zone.line,
+            box: zone.box,
+            baseline: zone.baseline,
+            polygons: [(zoneIndex, zone.polygon, zone.box)]))
+      }
+    }
+    return fragments
+  }
+
+  /// Candidate polygon for `resolveWordHit`.
+  struct WordHitCandidate {
+    let wordIndex: Int
+    let fragmentIndex: Int
+    let zoneIndex: Int
+    let polygon: [Double]
+    let box: [Double]
+    let lineIndex: Int
+    let baseline: [Double]
+
+    init(
+      wordIndex: Int, fragmentIndex: Int, zoneIndex: Int = -1, polygon: [Double],
+      box: [Double], lineIndex: Int, baseline: [Double]
+    ) {
+      self.wordIndex = wordIndex
+      self.fragmentIndex = fragmentIndex
+      self.zoneIndex = zoneIndex
+      self.polygon = polygon
+      self.box = box
+      self.lineIndex = lineIndex
+      self.baseline = baseline
+    }
+  }
+
+  /// Winning word hit returned by `resolveWordHit`.
+  struct WordHit: Equatable {
+    let wordIndex: Int
+    let fragmentIndex: Int
+    let zoneIndex: Int
+  }
+
+  /// Multi-polygon element zone parsed from `data-element-zones` (`F19`).
+  struct ParsedElementZone: Equatable {
+    let elementIndex: Int
+    let polygons: [[Double]]
+    let boxes: [[Double]]
+  }
+
+  /// Winning element hit returned by `resolveElementHit`.
+  struct ElementHit: Equatable {
+    let elementIndex: Int
+    let polygonIndex: Int
+  }
+
+  /// Pure 2D point-in-polygon test using ray casting with an on-edge/on-vertex
+  /// inclusion epsilon of `1e-6`. Returns `false` for non-finite inputs or
+  /// polygons with fewer than 3 vertices.
+  static func pointInPolygon(x: Double, y: Double, polygon: [Double]) -> Bool {
+    guard x.isFinite, y.isFinite, polygon.count >= 6, polygon.count % 2 == 0 else { return false }
+    let n = polygon.count / 2
+    let eps = 1e-6
+    let epsSq = eps * eps
+    var inside = false
+    var j = n - 1
+    for i in 0..<n {
+      let xi = polygon[2 * i]
+      let yi = polygon[2 * i + 1]
+      let xj = polygon[2 * j]
+      let yj = polygon[2 * j + 1]
+      guard xi.isFinite, yi.isFinite, xj.isFinite, yj.isFinite else { return false }
+      let dx = xi - xj
+      let dy = yi - yj
+      let lenSq = dx * dx + dy * dy
+      if lenSq <= 1e-24 {
+        let vx = x - xj
+        let vy = y - yj
+        if vx * vx + vy * vy <= epsSq { return true }
+      } else {
+        let t = max(0.0, min(1.0, ((x - xj) * dx + (y - yj) * dy) / lenSq))
+        let px = xj + t * dx
+        let py = yj + t * dy
+        let rx = x - px
+        let ry = y - py
+        if rx * rx + ry * ry <= epsSq { return true }
+      }
+      if (yi > y) != (yj > y) {
+        let intersectX = xj + (y - yj) * (xi - xj) / (yi - yj)
+        if x < intersectX { inside = !inside }
+      }
+      j = i
+    }
+    return inside
+  }
+
+  /// Area of a simple polygon via the shoelace formula; `Double.infinity` if
+  /// malformed or non-finite.
+  static func polygonArea(_ polygon: [Double]) -> Double {
+    guard polygon.count >= 6, polygon.count % 2 == 0 else { return Double.infinity }
+    let n = polygon.count / 2
+    var sum = 0.0
+    var j = n - 1
+    for i in 0..<n {
+      let xi = polygon[2 * i]
+      let yi = polygon[2 * i + 1]
+      let xj = polygon[2 * j]
+      let yj = polygon[2 * j + 1]
+      guard xi.isFinite, yi.isFinite, xj.isFinite, yj.isFinite else { return Double.infinity }
+      sum += (xj + xi) * (yj - yi)
+      j = i
+    }
+    return abs(sum) / 2.0
+  }
+
+  /// Distance from `(x, y)` to a line's baseline segment `[x0, y0, x1, y1]`,
+  /// falling back to the center of `fallbackBox` when no valid baseline exists.
+  static func distanceToBaseline(x: Double, y: Double, baseline: [Double], fallbackBox: [Double]) -> Double {
+    guard x.isFinite, y.isFinite else { return Double.infinity }
+    if baseline.count == 4 {
+      let x0 = baseline[0]
+      let y0 = baseline[1]
+      let x1 = baseline[2]
+      let y1 = baseline[3]
+      if x0.isFinite && y0.isFinite && x1.isFinite && y1.isFinite {
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let lenSq = dx * dx + dy * dy
+        if lenSq > 1e-12 {
+          let t = max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / lenSq))
+          let px = x0 + t * dx
+          let py = y0 + t * dy
+          return ((x - px) * (x - px) + (y - py) * (y - py)).squareRoot()
+        }
+        return ((x - x0) * (x - x0) + (y - y0) * (y - y0)).squareRoot()
+      }
+    }
+    if fallbackBox.count == 4,
+      fallbackBox[0].isFinite, fallbackBox[1].isFinite, fallbackBox[2].isFinite, fallbackBox[3].isFinite
+    {
+      let cx = (fallbackBox[0] + fallbackBox[2]) / 2
+      let cy = (fallbackBox[1] + fallbackBox[3]) / 2
+      return ((x - cx) * (x - cx) + (y - cy) * (y - cy)).squareRoot()
+    }
+    return Double.infinity
+  }
+
+  /// Shared deterministic word hit resolver used identically by scan click,
+  /// scan hover, overlay hover, and compare-overlay hover (`F18`, `F21`):
+  /// 1. Fast AABB pre-filter (`box`).
+  /// 2. Strict `pointInPolygon` check against exact `polygon`.
+  /// 3. Deterministic tie-break among containing polygons:
+  ///    (a) smallest distance to owning line's baseline,
+  ///    (b) smallest polygon area,
+  ///    (c) reading order `(wordIndex, fragmentIndex)`.
+  static func resolveWordHit(
+    point: (x: Double, y: Double),
+    candidates: [WordHitCandidate]
+  ) -> WordHit? {
+    guard point.x.isFinite, point.y.isFinite else { return nil }
+    var best: (hit: WordHit, dist: Double, area: Double)?
+    for c in candidates {
+      guard c.box.count == 4,
+        point.x >= c.box[0] - 1e-6, point.x <= c.box[2] + 1e-6,
+        point.y >= c.box[1] - 1e-6, point.y <= c.box[3] + 1e-6
+      else { continue }
+      guard pointInPolygon(x: point.x, y: point.y, polygon: c.polygon) else { continue }
+      let dist = distanceToBaseline(x: point.x, y: point.y, baseline: c.baseline, fallbackBox: c.box)
+      let area = polygonArea(c.polygon)
+      let hit = WordHit(wordIndex: c.wordIndex, fragmentIndex: c.fragmentIndex, zoneIndex: c.zoneIndex)
+      if let current = best {
+        let better: Bool
+        if abs(dist - current.dist) > 1e-9 {
+          better = dist < current.dist
+        } else if abs(area - current.area) > 1e-9 {
+          better = area < current.area
+        } else if hit.wordIndex != current.hit.wordIndex {
+          better = hit.wordIndex < current.hit.wordIndex
+        } else {
+          better = hit.fragmentIndex < current.hit.fragmentIndex
+        }
+        if better { best = (hit, dist, area) }
+      } else {
+        best = (hit, dist, area)
+      }
+    }
+    return best?.hit
+  }
+
+  /// Parses multi-polygon `data-element-zones`
+  /// (`<index>:<x0>,<y0> <x1>,<y1> ...|<x0>,<y0> ...;...`) into independent
+  /// per-fragment polygons and AABBs in 0–1000 space (`F19`). Never unions
+  /// disjoint zones into one bounding rectangle.
+  static func parseElementZones(_ text: String) -> [ParsedElementZone] {
+    guard !stringIsEmpty(text) else { return [] }
+    var result: [ParsedElementZone] = []
+    for entry in stringSplit(text, separator: ";") {
+      let headAndRest = stringSplit(entry, separator: ":")
+      guard headAndRest.count == 2, let elementIndex = parseInt(headAndRest[0]) else { continue }
+      var polygons: [[Double]] = []
+      var boxes: [[Double]] = []
+      for rawPolygon in stringSplit(headAndRest[1], separator: "|") {
+        var vertices: [Double] = []
+        var valid = true
+        for rawVertex in stringSplit(rawPolygon, separator: " ") {
+          guard !stringIsEmpty(rawVertex) else { continue }
+          let pair = stringSplit(rawVertex, separator: ",")
+          guard pair.count == 2,
+            let x = parseDouble(pair[0]), let y = parseDouble(pair[1]),
+            x.isFinite, y.isFinite
+          else {
+            valid = false
+            break
+          }
+          vertices.append(x)
+          vertices.append(y)
+        }
+        guard valid, vertices.count >= 6, let box = polygonBox(vertices) else { continue }
+        polygons.append(vertices)
+        boxes.append(box)
+      }
+      if !polygons.isEmpty {
+        result.append(ParsedElementZone(elementIndex: elementIndex, polygons: polygons, boxes: boxes))
+      }
+    }
+    return result
+  }
+
+  /// Resolves an element hit by testing each fragment polygon independently
+  /// (AABB pre-filter + strict `pointInPolygon`), never unioning disjoint zones
+  /// (`F19`). Ties break by smallest fragment polygon area, then `elementIndex`,
+  /// then `polygonIndex`.
+  static func resolveElementHit(
+    point: (x: Double, y: Double),
+    elements: [ParsedElementZone]
+  ) -> ElementHit? {
+    guard point.x.isFinite, point.y.isFinite else { return nil }
+    var best: (hit: ElementHit, area: Double)?
+    for element in elements {
+      let count = min(element.polygons.count, element.boxes.count)
+      for polyIndex in 0..<count {
+        let box = element.boxes[polyIndex]
+        guard box.count == 4,
+          point.x >= box[0] - 1e-6, point.x <= box[2] + 1e-6,
+          point.y >= box[1] - 1e-6, point.y <= box[3] + 1e-6
+        else { continue }
+        let polygon = element.polygons[polyIndex]
+        guard pointInPolygon(x: point.x, y: point.y, polygon: polygon) else { continue }
+        let area = polygonArea(polygon)
+        let hit = ElementHit(elementIndex: element.elementIndex, polygonIndex: polyIndex)
+        if let current = best {
+          let better: Bool
+          if abs(area - current.area) > 1e-9 {
+            better = area < current.area
+          } else if hit.elementIndex != current.hit.elementIndex {
+            better = hit.elementIndex < current.hit.elementIndex
+          } else {
+            better = hit.polygonIndex < current.hit.polygonIndex
+          }
+          if better { best = (hit, area) }
+        } else {
+          best = (hit, area)
+        }
+      }
+    }
+    return best?.hit
+  }
+
+  // MARK: - Projective pane-sync & overlay-exit homography (`F24`)
+
+  /// Bidirectional projective transform between the rendered text layer's
+  /// unzoomed coordinates and the photographed scan's pixel coordinates,
+  /// built from the 4 corners of the rendered text block and the 4 photographed
+  /// corners of the scan's text block zone (`F24`).
+  struct SyncTransform {
+    let textToScan: Homography
+    let scanToText: Homography
+
+    init?(textBlock: [Double], scanZone: [Double], scanSize: (width: Double, height: Double)) {
+      guard textBlock.count == 4, scanZone.count >= 8,
+        textBlock[0].isFinite, textBlock[1].isFinite, textBlock[2].isFinite, textBlock[3].isFinite,
+        textBlock[2] > textBlock[0], textBlock[3] > textBlock[1],
+        scanSize.width.isFinite, scanSize.height.isFinite, scanSize.width > 0, scanSize.height > 0
+      else { return nil }
+      var scanCorners: [Double] = []
+      scanCorners.reserveCapacity(8)
+      for i in 0..<8 {
+        let v = scanZone[i]
+        guard v.isFinite else { return nil }
+        scanCorners.append(v / OverlayRegistration.zoneExtent * (i % 2 == 0 ? scanSize.width : scanSize.height))
+      }
+      let textCorners = [
+        textBlock[0], textBlock[1],
+        textBlock[2], textBlock[1],
+        textBlock[2], textBlock[3],
+        textBlock[0], textBlock[3],
+      ]
+      guard let forward = Homography(from: textCorners, to: scanCorners),
+        let inverse = Homography(from: scanCorners, to: textCorners)
+      else { return nil }
+      self.textToScan = forward
+      self.scanToText = inverse
+    }
+
+    private static func map(_ h: Homography, x: Double, y: Double) -> (x: Double, y: Double)? {
+      guard x.isFinite, y.isFinite else { return nil }
+      let v = h.values
+      let w = v[6] * x + v[7] * y + v[8]
+      guard w.isFinite, abs(w) > 1e-6 else { return nil }
+      let ox = (v[0] * x + v[1] * y + v[2]) / w
+      let oy = (v[3] * x + v[4] * y + v[5]) / w
+      guard ox.isFinite, oy.isFinite else { return nil }
+      return (ox, oy)
+    }
+
+    /// Analytical horizontal Jacobian norm `||∂(textToScan)/∂x||` at unzoomed
+    /// text point `(tx, ty)`: local scan pixels per text-layer pixel along the
+    /// horizontal text axis.
+    func localScanPerTextScale(atTextX tx: Double, y ty: Double) -> Double? {
+      guard let mapped = Self.map(textToScan, x: tx, y: ty) else { return nil }
+      let v = textToScan.values
+      let w = v[6] * tx + v[7] * ty + v[8]
+      let dXdx = (v[0] - v[6] * mapped.x) / w
+      let dYdx = (v[3] - v[6] * mapped.y) / w
+      let scale = (dXdx * dXdx + dYdx * dYdx).squareRoot()
+      guard scale.isFinite, scale > 1e-6 else { return nil }
+      return scale
+    }
+
+    /// Maps unzoomed text-layer `(tx, ty)` into photographed scan pixels plus
+    /// local `scanPixels / textPixel` stretch at that anchor.
+    func mapTextToScan(x tx: Double, y ty: Double) -> (x: Double, y: Double, scale: Double)? {
+      guard let pt = Self.map(textToScan, x: tx, y: ty),
+        let scale = localScanPerTextScale(atTextX: tx, y: ty)
+      else { return nil }
+      return (pt.x, pt.y, scale)
+    }
+
+    /// Maps photographed scan pixels `(sx, sy)` into unzoomed text-layer
+    /// coordinates plus the exact matching local `scanPixels / textPixel`
+    /// stretch at the mapped text anchor (exact inverse of `mapTextToScan`).
+    func mapScanToText(x sx: Double, y sy: Double) -> (x: Double, y: Double, scale: Double)? {
+      guard let pt = Self.map(scanToText, x: sx, y: sy),
+        let scale = localScanPerTextScale(atTextX: pt.x, y: pt.y)
+      else { return nil }
+      return (pt.x, pt.y, scale)
+    }
+  }
+
+  // MARK: - Logical-axis projection, vertical scan rows & partitioned highlight bands (`F26`, `F27`)
+
+  /// A row of the scan's structure laid in the shown layer's own pixels: its
+  /// box, its lines' laid corners, and its sorted word boxes.
+  struct ScanRow {
+    var box: StructureRow
+    var lines: [[Double]]
+    var words: [StructureRow] = []
+  }
+
+  /// Groups laid scan lines into reading-order rows (horizontal) or columns
+  /// (`vertical-rl` / `vertical-lr`), partitioned by `box.scanBlock` when
+  /// `scanBlock >= 0` so multi-column rows never merge across column gutters
+  /// (`F26`, `F27`). Sorts word boxes along the inline axis (X for horizontal,
+  /// Y for vertical).
+  static func scanRows(_ lines: [ScanRow], axis: InkExtent.WritingAxis = .horizontal) -> [ScanRow] {
+    func mergeGroup(_ group: [ScanRow]) -> [ScanRow] {
+      let sorted: [ScanRow]
+      if axis.isVertical {
+        let rtl = axis.isRightToLeftColumns
+        sorted = group.sorted { a, b in
+          let midA = (a.box.left + a.box.right) / 2
+          let midB = (b.box.left + b.box.right) / 2
+          if midA != midB { return rtl ? (midA > midB) : (midA < midB) }
+          return a.box.top < b.box.top
+        }
+      } else {
+        sorted = group.sorted { $0.box.top < $1.box.top }
+      }
+      var rows: [ScanRow] = []
+      for var line in sorted {
+        if axis.isVertical {
+          line.words.sort { $0.top < $1.top }
+        } else {
+          line.words.sort { $0.left < $1.left }
+        }
+        let merges: Bool
+        if let last = rows.last {
+          merges = axis.isVertical
+            ? StructurePairing.besideVertical(last.box, line.box)
+            : StructurePairing.beside(last.box, line.box)
+        } else {
+          merges = false
+        }
+        if merges {
+          let last = rows[rows.count - 1]
+          rows[rows.count - 1].box = last.box.joined(line.box)
+          rows[rows.count - 1].lines += line.lines
+          rows[rows.count - 1].words += line.words
+          if axis.isVertical {
+            rows[rows.count - 1].words.sort { $0.top < $1.top }
+          } else {
+            rows[rows.count - 1].words.sort { $0.left < $1.left }
+          }
+        } else {
+          rows.append(line)
+        }
+      }
+      return rows
+    }
+
+    var hasPartitions = false
+    for line in lines where line.box.scanBlock >= 0 {
+      hasPartitions = true
+      break
+    }
+    if !hasPartitions {
+      return mergeGroup(lines)
+    }
+    var partitions: [Int] = []
+    for line in lines {
+      if !partitions.contains(line.box.scanBlock) { partitions.append(line.box.scanBlock) }
+    }
+    partitions.sort { a, b in
+      if a >= 0 && b >= 0 { return a < b }
+      return a >= 0
+    }
+    var out: [ScanRow] = []
+    for part in partitions {
+      out.append(contentsOf: mergeGroup(lines.filter { $0.box.scanBlock == part }))
+    }
+    return out
+  }
+
+  /// Projects a physical `StructureRow` into logical `(inline, block)` space so
+  /// horizontal, `vertical-lr`, and `vertical-rl` share one pairing and
+  /// registration implementation (`F26`):
+  /// - `.horizontal`: identity (`inline = X`, `block = Y`).
+  /// - `.verticalLR`: `inline = Y`, `block = X` (columns progress left-to-right).
+  /// - `.verticalRL`: `inline = Y`, `block = -X` (columns progress right-to-left).
+  static func logicalRow(_ row: StructureRow, axis: InkExtent.WritingAxis) -> StructureRow {
+    switch axis {
+    case .horizontal:
+      return row
+    case .verticalLR:
+      let colBase = row.baseline ?? ((row.left + row.right) / 2)
+      return StructureRow(
+        left: row.top, top: row.left, right: row.bottom, bottom: row.right,
+        alignment: row.alignment, em: row.em, block: row.block,
+        baseline: colBase, baselineEm: row.baselineEm, scanBlock: row.scanBlock)
+    case .verticalRL:
+      let colBase = row.baseline ?? ((row.left + row.right) / 2)
+      return StructureRow(
+        left: row.top, top: -row.right, right: row.bottom, bottom: -row.left,
+        alignment: row.alignment, em: row.em, block: row.block,
+        baseline: -colBase, baselineEm: row.baselineEm, scanBlock: row.scanBlock)
+    }
+  }
+
+  /// Computes physical `(dx, dy)` registration shifts and row matches across
+  /// horizontal, `vertical-lr`, and `vertical-rl` writing axes (`F26`, `F27`).
+  static func registrationLogical(
+    edition: [StructureRow], scan: [StructureRow], leading: Double,
+    axis: InkExtent.WritingAxis,
+    maxCells: Int = StructurePairing.maxComparisonCells
+  ) -> (dx: Double, dy: Double, matches: [StructurePairing.Match])? {
+    let logicalEdition = edition.map { logicalRow($0, axis: axis) }
+    let logicalScan = scan.map { logicalRow($0, axis: axis) }
+    guard let laid = registrationDown(
+      edition: logicalEdition, scan: logicalScan, leading: leading, maxCells: maxCells)
+    else { return nil }
+    let inlineShift = edgeShift(laid.matches, edition: logicalEdition, scan: logicalScan)
+    let blockShift = laid.down
+    switch axis {
+    case .horizontal:
+      return (dx: inlineShift, dy: blockShift, matches: laid.matches)
+    case .verticalLR:
+      return (dx: blockShift, dy: inlineShift, matches: laid.matches)
+    case .verticalRL:
+      return (dx: -blockShift, dy: inlineShift, matches: laid.matches)
+    }
+  }
+
+  /// Inline-axis registration shift in logical coordinates (`dx` for horizontal,
+  /// `dy` for vertical) (`F26`, `F27`).
+  static func edgeShiftLogical(
+    _ matches: [StructurePairing.Match], edition: [StructureRow], scan: [StructureRow],
+    axis: InkExtent.WritingAxis
+  ) -> Double {
+    let logicalEdition = edition.map { logicalRow($0, axis: axis) }
+    let logicalScan = scan.map { logicalRow($0, axis: axis) }
+    return edgeShift(matches, edition: logicalEdition, scan: logicalScan)
+  }
+
+  /// Word boxes merged into per-line (horizontal) or per-column (vertical)
+  /// highlight bands, strictly partitioned by physical `block` so multi-column
+  /// quote and find highlights never bridge column gutters (`F27`, `F26`).
+  static func lineBands(_ items: [(block: Int, box: [Double])], vertical: Bool = false) -> [[Double]] {
+    let valid = items.filter { $0.box.count == 4 }
+    let sorted = valid.sorted { a, b in
+      if a.block != b.block {
+        if a.block >= 0 && b.block >= 0 { return a.block < b.block }
+        return a.block >= 0
+      }
+      return vertical ? (a.box[1] < b.box[1]) : (a.box[0] < b.box[0])
+    }
+    var bands: [(block: Int, box: [Double])] = []
+    for item in sorted {
+      let box = item.box
+      let found = bands.firstIndex { existing in
+        guard existing.block == item.block else { return false }
+        let band = existing.box
+        if vertical {
+          return min(band[2], box[2]) - max(band[0], box[0]) > min(band[2] - band[0], box[2] - box[0]) / 2
+        }
+        return min(band[3], box[3]) - max(band[1], box[1]) > min(band[3] - band[1], box[3] - box[1]) / 2
+      }
+      if let index = found {
+        let band = bands[index].box
+        bands[index].box = [
+          min(band[0], box[0]), min(band[1], box[1]), max(band[2], box[2]), max(band[3], box[3]),
+        ]
+      } else {
+        bands.append(item)
+      }
+    }
+    return bands.map { $0.box }
   }
 }

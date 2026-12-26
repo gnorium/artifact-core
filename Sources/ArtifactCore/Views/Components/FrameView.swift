@@ -158,6 +158,83 @@ internal struct CropInteractionState: Sendable {
   }
 }
 
+/// Pure, platform-independent coordinate conversions and extent guards for
+/// ``FrameView`` (`F23`): rejects non-finite coordinates, degenerate viewport
+/// or frame dimensions, and degenerate `<surface ulx uly lrx lry>` extents.
+internal enum FrameCoordinates {
+  static let zoneExtent = 1000.0
+
+  /// Converts a viewport client point into normalized `0–1000` scan coordinates;
+  /// returns `nil` when any input is non-finite, frame/viewport/zoom dimensions
+  /// are non-positive, or the point lies outside the image bounds.
+  static func spacePoint(
+    clientX: Double, clientY: Double,
+    viewportX: Double, viewportY: Double, viewportWidth: Double, viewportHeight: Double,
+    panX: Double, panY: Double, zoom: Double,
+    frameWidth: Double, frameHeight: Double
+  ) -> (x: Double, y: Double)? {
+    guard clientX.isFinite, clientY.isFinite,
+      viewportX.isFinite, viewportY.isFinite, viewportWidth.isFinite, viewportHeight.isFinite,
+      viewportWidth > 0, viewportHeight > 0,
+      panX.isFinite, panY.isFinite, zoom.isFinite, zoom > 0,
+      frameWidth.isFinite, frameHeight.isFinite, frameWidth > 0, frameHeight > 0
+    else { return nil }
+    let x = (clientX - viewportX - panX) / zoom
+    let y = (clientY - viewportY - panY) / zoom
+    guard x.isFinite, y.isFinite, x >= 0, y >= 0, x <= frameWidth, y <= frameHeight else { return nil }
+    let sx = x / frameWidth * zoneExtent
+    let sy = y / frameHeight * zoneExtent
+    guard sx.isFinite, sy.isFinite else { return nil }
+    return (sx, sy)
+  }
+
+  /// Normalizes a raw `<surface>` point `(x, y)` using its declared origin and
+  /// extent `(ulx, uly, lrx, lry)` into canonical `0–1000` scan coordinates;
+  /// returns `nil` on non-finite values or degenerate extents (`lrx <= ulx` or
+  /// `lry <= uly`).
+  static func normalizeSurfacePoint(
+    x: Double, y: Double, ulx: Double, uly: Double, lrx: Double, lry: Double
+  ) -> (x: Double, y: Double)? {
+    guard x.isFinite, y.isFinite, ulx.isFinite, uly.isFinite, lrx.isFinite, lry.isFinite else {
+      return nil
+    }
+    let spanX = lrx - ulx
+    let spanY = lry - uly
+    guard spanX.isFinite, spanY.isFinite, spanX > 0, spanY > 0 else { return nil }
+    let nx = (x - ulx) / spanX * zoneExtent
+    let ny = (y - uly) / spanY * zoneExtent
+    guard nx.isFinite, ny.isFinite else { return nil }
+    return (nx, ny)
+  }
+}
+
+/// Pure, platform-independent interactivity predicate for ``FrameView`` (`F04`):
+/// passive comparison slots, inert/aria-hidden containers, overlay-locked
+/// viewers, and inactive canvases never claim a keyboard tab stop.
+internal enum FrameInteractivity {
+  static func isInteractive(
+    passive: Bool,
+    locked: Bool,
+    active: Bool,
+    inPassiveContainer: Bool
+  ) -> Bool {
+    !passive && !locked && active && !inPassiveContainer
+  }
+
+  /// Target `tabindex` attribute for `.frame-viewport`: `"0"` when interactive,
+  /// or `nil` (omitted) when passive, locked, inactive, or in a passive container.
+  static func viewportTabIndex(
+    passive: Bool,
+    locked: Bool,
+    active: Bool,
+    inPassiveContainer: Bool
+  ) -> String? {
+    isInteractive(
+      passive: passive, locked: locked, active: active, inPassiveContainer: inPassiveContainer)
+      ? "0" : nil
+  }
+}
+
 #if SERVER
   import CSSBuilder
   import DesignTokens
@@ -276,6 +353,23 @@ internal struct CropInteractionState: Sendable {
         }
         descendant(".frame-viewport[data-clickable='true']") { cursor(.pointer) }
         descendant(".frame-viewport[data-dragging='true']") { cursor(.grabbing) }
+        // Unclipped dual-tone inset focus indicator inside `overflow: hidden`
+        // (`F05`): blue outer ring at -2px offset plus contrasting inverted
+        // inner border at 2px inset so focus stays clear on both pale
+        // manuscript margins and dark imagery with zero box-shadow.
+        descendant(".frame-viewport:focus-visible") {
+          outline(borderWidthThick, .solid, borderColorBlueFocus).important()
+          outlineOffset(px(-2)).important()
+        }
+        descendant(".frame-viewport:focus-visible::after") {
+          content("\"\"")
+          position(.absolute)
+          inset(px(2))
+          border(borderWidthThick, .solid, colorInverted)
+          boxSizing(.borderBox)
+          pointerEvents(.none)
+          zIndex(20)
+        }
         descendant(".frame-spinner") {
           display(.none)
           position(.absolute)
@@ -486,6 +580,8 @@ internal struct CropInteractionState: Sendable {
   final class FrameView: @unchecked Sendable {
     let root: DOM.Element
     let serviceID: String
+    private let passive: Bool
+    private var hiddenByHost = false
     private var viewport: DOM.Element?
     private var compositor: TileCompositor?
     private var accessibleLabel: String = "Frame image"
@@ -659,13 +755,11 @@ internal struct CropInteractionState: Sendable {
     /// viewport shows.
     private var gridLines: DOM.Element?
     private var readout: DOM.Element?
-    /// An encoded zone on the image hovered by the pointer, in the 0–1000
-    /// space (width 0: none), and its neutral outline element over the image.
-    private var elementX: Double = 0
-    private var elementY: Double = 0
-    private var elementW: Double = 0
-    private var elementH: Double = 0
-    private var elementBox: DOM.Element?
+    /// Encoded element zone fragments hovered by the pointer, each
+    /// `[minX, minY, maxX, maxY]` in the 0–1000 space; empty for none.
+    private var elementBoxes: [[Double]] = []
+    /// Neutral outline elements for hovered element fragments, created on demand.
+    private var elementBands: [DOM.Element] = []
     /// The grid levels drawn, as last set ("" none), so a pan sets nothing.
     private var gridLevels = ""
     /// Whether the crop box is the region, edited where its markup is
@@ -691,8 +785,9 @@ internal struct CropInteractionState: Sendable {
     private var anchorX: Double = 0
     private var anchorY: Double = 0
 
-    init(root: DOM.Element) {
+    init(root: DOM.Element, passive: Bool = false) {
       self.root = root
+      self.passive = passive || root.closest("[inert], [aria-hidden='true'], .artifact-compare-frame") != nil
       serviceID = root.dataset["service-id"] ?? ""
       let vp = root.querySelector(".frame-viewport")
       viewport = vp
@@ -721,7 +816,10 @@ internal struct CropInteractionState: Sendable {
         updateTransform()
         onResize?()
       } ?? -1
-      setupGestures()
+      if !self.passive {
+        setupGestures()
+      }
+      syncInteractivity()
     }
 
     /// An image drawn here rather than by the page: one the manifest has
@@ -751,6 +849,7 @@ internal struct CropInteractionState: Sendable {
     /// was sent)—the service where none loads only as
     /// `live` lets it, else no image (`onNoImage`).
     func show(width: Int, height: Int, images: [String] = [], live: Bool = true) {
+      hiddenByHost = false
       frameW = width
       frameH = height
       lastImages = images
@@ -758,6 +857,7 @@ internal struct CropInteractionState: Sendable {
       fitToViewport()
       compositor?.setCanvas(serviceID: serviceID, width: width, height: height, images: images, live: live)
       updateTransform()
+      syncInteractivity()
     }
 
     /// Retries loading this canvas after clearing host cooldowns, preserving
@@ -777,6 +877,8 @@ internal struct CropInteractionState: Sendable {
     /// Put away: its tiles go, so only the image on screen holds images.
     /// The browser keeps what it fetched, and showing it again is quick.
     func hide() {
+      hiddenByHost = true
+      syncInteractivity()
       compositor?.clear()
       endDrag()
       clearRegion()
@@ -882,6 +984,83 @@ internal struct CropInteractionState: Sendable {
       stringEquals(root.closest(".artifact-view")?.getAttribute(data("overlay-active")) ?? "", "true")
     }
 
+    private var inPassiveContainer: Bool {
+      root.closest("[inert], [aria-hidden='true'], .artifact-compare-frame") != nil
+    }
+
+    private var isInteractive: Bool {
+      FrameInteractivity.isInteractive(
+        passive: passive,
+        locked: locked,
+        active: !hiddenByHost && stringEquals(root.dataset["active"] ?? "", "true"),
+        inPassiveContainer: inPassiveContainer)
+    }
+
+    /// The `.frame-viewport` element when this frame is currently interactive
+    /// and focusable, or `nil` when passive, locked, inactive, or hidden.
+    var focusableViewport: DOM.Element? {
+      syncInteractivity()
+      guard isInteractive, let vp = viewport, vp.isConnected else { return nil }
+      if let rect = vp.getBoundingClientRect(), rect.width == 0 && rect.height == 0 { return nil }
+      return vp
+    }
+
+    /// Synchronizes `.frame-viewport` keyboard interactivity with passive,
+    /// overlay-locked, active, and inert container state (`F04`), transferring
+    /// focus to the active viewer pane before removing focusability.
+    func syncInteractivity() {
+      guard let vp = viewport else { return }
+      if let tabIndex = FrameInteractivity.viewportTabIndex(
+        passive: passive,
+        locked: locked,
+        active: !hiddenByHost && stringEquals(root.dataset["active"] ?? "", "true"),
+        inPassiveContainer: inPassiveContainer)
+      {
+        vp.setAttribute("tabindex", tabIndex)
+      } else {
+        transferFocusFromViewport(vp)
+        vp.removeAttribute("tabindex")
+      }
+    }
+
+    private func isElementFocusable(_ el: DOM.Element) -> Bool {
+      guard el.isConnected else { return false }
+      if el.hasAttribute("disabled") { return false }
+      if el.closest("[hidden], [inert]") != nil { return false }
+      if let tab = el.getAttribute("tabindex"), stringEquals(tab, "-1") { return false }
+      if let rect = el.getBoundingClientRect(), rect.width == 0 && rect.height == 0 { return false }
+      return true
+    }
+
+    private func transferFocusFromViewport(_ vp: DOM.Element) {
+      guard let active = document.activeElement, active.id == vp.id || vp.contains(active) else { return }
+      guard let viewer = root.closest(".artifact-view") else {
+        vp.blur()
+        return
+      }
+      if let markup = viewer.querySelector(".artifact-markup"),
+        markup.hasAttribute("tabindex"),
+        isElementFocusable(markup)
+      {
+        markup.focus(DOM.FocusOptions(preventScroll: true))
+        return
+      }
+      if let compare = viewer.querySelector(".artifact-compare-parse"),
+        compare.hasAttribute("tabindex"),
+        isElementFocusable(compare)
+      {
+        compare.focus(DOM.FocusOptions(preventScroll: true))
+        return
+      }
+      if let fullscreen = viewer.querySelector(".artifact-fullscreen-button"),
+        isElementFocusable(fullscreen)
+      {
+        fullscreen.focus(DOM.FocusOptions(preventScroll: true))
+        return
+      }
+      vp.blur()
+    }
+
     /// Smaller than the viewport: centered, no panning. Larger: no empty
     /// gap at any edge.
     private func clampPan() {
@@ -892,7 +1071,7 @@ internal struct CropInteractionState: Sendable {
       compositor?.update(panX: panX, panY: panY, zoom: zoom, viewportW: viewportW, viewportH: viewportH)
       if cropW > 0 && cropH > 0 { drawCrop() }
       if regionW > 0 && regionH > 0 { drawRegion() }
-      if elementW > 0 && elementH > 0 { drawElement() }
+      if !elementBoxes.isEmpty { drawElement() }
       if editing { drawVertices() }
       if !wordBoxes.isEmpty { drawWord() }
       if !quoteBoxes.isEmpty || !lemmaBoxes.isEmpty || !selectedBoxes.isEmpty { drawQuote() }
@@ -1178,34 +1357,50 @@ internal struct CropInteractionState: Sendable {
     }
 
     /// A point of the viewport in the 0–1000 space over the image; nil off
-    /// it or before the image has a size.
+    /// it, on non-finite inputs, or before the image has a positive size.
     func spacePoint(clientX: Double, clientY: Double) -> (x: Double, y: Double)? {
-      guard frameW > 0, frameH > 0, zoom > 0, let rect = viewport?.getBoundingClientRect() else { return nil }
-      let x = (clientX - rect.x - panX) / zoom
-      let y = (clientY - rect.y - panY) / zoom
-      guard x >= 0, y >= 0, x <= Double(frameW), y <= Double(frameH) else { return nil }
-      return (x / Double(frameW) * Self.zoneExtent, y / Double(frameH) * Self.zoneExtent)
+      guard frameW > 0, frameH > 0, let rect = viewport?.getBoundingClientRect() else { return nil }
+      return FrameCoordinates.spacePoint(
+        clientX: clientX, clientY: clientY,
+        viewportX: rect.x, viewportY: rect.y, viewportWidth: rect.width, viewportHeight: rect.height,
+        panX: panX, panY: panY, zoom: zoom,
+        frameWidth: Double(frameW), frameHeight: Double(frameH))
     }
 
     /// The space a zone's corners are in, over the whole image.
-    private static let zoneExtent = 1000.0
+    private static let zoneExtent = FrameCoordinates.zoneExtent
 
     // MARK: - Hovered element zone
 
-    /// An encoded zone on the image (0–1000) outlined in neutral
-    /// `borderColorBase` while the pointer hovers it on the image.
-    func showElement(x: Double, y: Double, width: Double, height: Double) {
-      elementX = x
-      elementY = y
-      elementW = width
-      elementH = height
+    /// Encoded zone fragments on the image (each `[minX, minY, maxX, maxY]` in
+    /// 0–1000 space) outlined independently in neutral `borderColorBase` while
+    /// the pointer hovers the element on the image—never unioned across
+    /// disjoint fragments (`F19`).
+    func showElementBoxes(_ boxes: [[Double]]) {
+      let valid = boxes.filter { box in
+        box.count == 4 && box[0].isFinite && box[1].isFinite && box[2].isFinite && box[3].isFinite
+          && box[2] > box[0] && box[3] > box[1]
+      }
+      guard !valid.isEmpty else {
+        clearElement()
+        return
+      }
+      elementBoxes = valid
       drawElement()
     }
 
+    /// Single-rectangle convenience overload forwarding to ``showElementBoxes(_:)``.
+    func showElement(x: Double, y: Double, width: Double, height: Double) {
+      guard x.isFinite, y.isFinite, width.isFinite, height.isFinite, width > 0, height > 0 else {
+        clearElement()
+        return
+      }
+      showElementBoxes([[x, y, x + width, y + height]])
+    }
+
     func clearElement() {
-      guard elementW > 0 || elementH > 0 else { return }
-      elementW = 0
-      elementH = 0
+      guard !elementBoxes.isEmpty else { return }
+      elementBoxes = []
       drawElement()
     }
 
@@ -1220,15 +1415,26 @@ internal struct CropInteractionState: Sendable {
     }
 
     private func drawElement() {
-      guard elementW > 0, elementH > 0, frameW > 0, frameH > 0 else {
-        elementBox?.setAttribute(.hidden, "")
+      guard !elementBoxes.isEmpty, frameW > 0, frameH > 0 else {
+        for band in elementBands { band.setAttribute(.hidden, "") }
         return
       }
-      if case .none = elementBox { elementBox = overlay("frame-element") }
-      guard let box = elementBox else { return }
-      let scaleX = Double(frameW) / 1000
-      let scaleY = Double(frameH) / 1000
-      place(box, x: elementX * scaleX, y: elementY * scaleY, width: elementW * scaleX, height: elementH * scaleY)
+      while elementBands.count < elementBoxes.count, let band = overlay("frame-element") {
+        elementBands.append(band)
+      }
+      let scaleX = Double(frameW) / Self.zoneExtent
+      let scaleY = Double(frameH) / Self.zoneExtent
+      for (index, band) in elementBands.enumerated() {
+        guard index < elementBoxes.count else {
+          band.setAttribute(.hidden, "")
+          continue
+        }
+        let box = elementBoxes[index]
+        place(
+          band,
+          x: box[0] * scaleX, y: box[1] * scaleY,
+          width: (box[2] - box[0]) * scaleX, height: (box[3] - box[1]) * scaleY)
+      }
     }
 
     // MARK: - Region
@@ -1945,7 +2151,7 @@ internal struct CropInteractionState: Sendable {
       viewportListeners.append(("mousedown", vp.addEventListener(.mousedown) { [self] e in
         guard e.button == 0 else { return }
         e.preventDefault()
-        if !editing { vp.focus(DOM.FocusOptions(preventScroll: true)) }
+        if !editing && isInteractive { vp.focus(DOM.FocusOptions(preventScroll: true)) }
         endDrag()
         if cropping, frameW > 0, frameH > 0 {
           // Focused above without a scroll; a second focus scrolled the
@@ -2027,7 +2233,7 @@ internal struct CropInteractionState: Sendable {
       // Focused, the keys move it as the text's do (user, 2026-10-12): the
       // arrows pan by a wheel's travel, + and − zoom by a wheel's step about
       // the middle, 0 fits it again; a crop box's keys come first.
-      vp.setAttribute("tabindex", "0")
+      // `tabindex` is managed centrally by `syncInteractivity()` (`F04`).
       if !vp.hasAttribute("role") { vp.setAttribute("role", "region") }
       if let existing = vp.getAttribute("aria-label"), !stringIsEmpty(existing) {
         accessibleLabel = existing
