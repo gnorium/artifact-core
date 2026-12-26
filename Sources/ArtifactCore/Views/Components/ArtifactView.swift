@@ -1336,6 +1336,20 @@
         width(.maxContent).important()
         maxWidth(.none).important()
       }
+      // Vertical-script quote and page layers expand horizontally across
+      // columns even under Reflow; keep `[data-layer]` unconstrained so
+      // `.artifact-markup` scrolls on both axes without clipping columns (`F62`).
+      selector(
+        "& .artifact-markup [data-layer][style*='writing-mode: vertical']",
+        "& .artifact-markup [data-layer][style*='writing-mode:vertical']",
+        "& .artifact-markup [data-layer][data-writing-mode^='vertical']",
+        "& .artifact-markup [data-layer]:has([style*='writing-mode: vertical'])",
+        "& .artifact-markup [data-layer]:has([style*='writing-mode:vertical'])",
+        "& .artifact-markup [data-layer]:has([data-writing-mode^='vertical'])"
+      ) {
+        width(.maxContent).important()
+        maxWidth(.none).important()
+      }
       // The rendered page takes the pane's cursor (the hand where a drag
       // pans, the I-beam over its text), whatever its view sets for itself
       // (an editable reader's, a Revise page's, sets the arrow, user,
@@ -1765,7 +1779,10 @@
       selector("&[data-compare-shown='true'][data-overlay-fading='true']:not([data-raw='true']):not([data-header='true']) .artifact-markup .tei-page-text") {
         CSS.Property("isolation", "isolate")
       }
-      selector("&[data-overlay-active='true']:not([data-compare-overlay='true']) .artifact-markup") {
+      selector(
+        "&[data-overlay-active='true']:not([data-compare-overlay='true']) .artifact-markup",
+        "&[data-overlay-registered='true']:not([data-compare-overlay='true']) .artifact-markup"
+      ) {
         overflow(.hidden).important()
       }
       selector("&[data-overlay-active='true'] .frame-viewport") { CSS.Property("touch-action", "none") }
@@ -4584,7 +4601,7 @@ public struct ArtifactNearObserver: Sendable {
         if let preserved = preservedSnapshot {
           self.overlayScrollStart = preserved.scrollStart
           self.compareOverlayScrollStart = preserved.compareScrollStart
-          self.beforeOverlay = preserved.beforeOverlay ?? self.storedZoom()
+          self.beforeOverlay = preserved.beforeOverlay ?? self.capturedZoomBeforeOverlay()
           if useCompareOverlay {
             self.editionBefore = nil
             self.compareOverlayFrom = self.compareLayerPlace()
@@ -4630,7 +4647,7 @@ public struct ArtifactNearObserver: Sendable {
           }
         } else {
           self.overlayScrollStart = (self.parsePane?.scrollLeft ?? 0, self.parsePane?.scrollTop ?? 0)
-          self.beforeOverlay = self.storedZoom()
+          self.beforeOverlay = self.capturedZoomBeforeOverlay()
           if useCompareOverlay {
             self.editionBefore = nil
             self.compareOverlayScrollStart = (self.compareParsePane?.scrollLeft ?? 0, self.compareParsePane?.scrollTop ?? 0)
@@ -4694,27 +4711,27 @@ public struct ArtifactNearObserver: Sendable {
       self.overlayMotion += 1
       let ticket = self.overlayMotion
       self.overlayPanes = (-1, -1, -1, -1)
-      @Sendable func frame() {
+      @Sendable func frame(_ stableCount: Int) {
         guard self.overlayOn == on, self.overlayMotion == ticket, self.isInDocument else { return }
         self.applyZoom(about: nil)
         // Run until the motion has, and both panes' own moves with it (their
         // CSS transition starts a frame later): its end is then exact. Use a
-        // half-pixel epsilon and a generous deadline so subpixel jitter at
-        // fractional DPR can never stall exit cleanup in `overlayLeaving`.
+        // 0.1px epsilon with two consecutive stable frames so 120Hz ease-in-out
+        // tails never finish early while a generous deadline caps fractional-DPR jitter.
         let box = self.root.querySelector(".artifact-markup-viewport")?.getBoundingClientRect()
         let frameBox = self.root.querySelector(".artifact-object")?.getBoundingClientRect()
         let size = (box?.width ?? 0, box?.height ?? 0, frameBox?.width ?? 0, frameBox?.height ?? 0)
-        let moving = abs(size.0 - self.overlayPanes.0) > 0.5 || abs(size.1 - self.overlayPanes.1) > 0.5
-          || abs(size.2 - self.overlayPanes.2) > 0.5 || abs(size.3 - self.overlayPanes.3) > 0.5
+        let moving = abs(size.0 - self.overlayPanes.0) > 0.1 || abs(size.1 - self.overlayPanes.1) > 0.1
+          || abs(size.2 - self.overlayPanes.2) > 0.1 || abs(size.3 - self.overlayPanes.3) > 0.1
         self.overlayPanes = size
+        let nextStable = (self.overlayProgress >= 1 && !moving) ? stableCount + 1 : 0
         let overdue = window.performance.now() - self.overlayZoomBegan >= OverlayMotion.milliseconds * 3
-        if (self.overlayProgress < 1 || moving) && !overdue {
-          _ = window.requestAnimationFrame { frame() }
+        if (self.overlayProgress < 1 || moving || nextStable < 2) && !overdue {
+          _ = window.requestAnimationFrame { frame(nextStable) }
         } else if !on {
-          // The panes apart at their normal sizes: when Sync is on, the text
-          // pane matches the scan's live zoom and pan (including any move
-          // made while the overlay was open); when Sync is off, the text
-          // returns to its own pre-overlay zoom and scroll.
+          // The panes apart at their normal sizes: keep `data-overlay-registered="true"`
+          // (`overflow: hidden`) while resizing `scaleBox` so classic scrollbars cannot
+          // pop in and deadlock `clientWidth`/`clientHeight` before releasing registration.
           self.overlayLeaving = false
           // The fade done with (`fadeOverlay`: none once off has run); the
           // XML's stand-in gone, the column's own code shown.
@@ -4723,7 +4740,7 @@ public struct ArtifactNearObserver: Sendable {
           // The XML that put it away shown now it has landed.
           if self.rawVisible { self.showLayers() }
           let registered = self.overlayRegistered
-          self.setOverlayRegistered(false)
+          self.clearOverlayRegistrationState()
           self.compareOverlayFrom = nil
           self.compareOverlayBefore = nil
           self.clearCompareOverlayTransform()
@@ -4751,19 +4768,34 @@ public struct ArtifactNearObserver: Sendable {
               else { return }
               self.shownFrame?.syncViewport()
               if let region = self.shownFrame?.region {
-                self.applyMatchText(frameRegion: region)
+                if region.scale <= Self.wholeScale {
+                  self.setRenderingZoom(nil, atFit: true)
+                  self.applyZoom(about: nil)
+                  if let pane = self.parsePane {
+                    pane.scrollLeft = 0
+                    pane.scrollTop = 0
+                    self.matchedScroll = (0, 0)
+                  }
+                } else {
+                  self.applyMatchText(frameRegion: region)
+                }
               }
             }
           } else if registered, !self.codeShown {
             if let before = self.leavingBefore {
-              self.setRenderingZoom(before.zoom, atFit: before.atFit)
+              self.setRenderingZoom(before.zoom, atFit: before.atFit || before.zoom == nil)
             } else {
               self.setRenderingZoom(nil, atFit: true)
             }
             self.applyZoom(about: nil)
             if let pane = self.parsePane {
-              pane.scrollLeft = self.overlayScrollStart.x
-              pane.scrollTop = self.overlayScrollStart.y
+              if self.storedZoom().atFit {
+                pane.scrollLeft = 0
+                pane.scrollTop = 0
+              } else {
+                pane.scrollLeft = self.overlayScrollStart.x
+                pane.scrollTop = self.overlayScrollStart.y
+              }
               self.matchedScroll = (pane.scrollLeft, pane.scrollTop)
             }
           } else if self.compareActive && !self.codeShown {
@@ -4784,6 +4816,7 @@ public struct ArtifactNearObserver: Sendable {
           } else {
             self.applyZoom(about: nil)
           }
+          self.root.setAttribute(data("overlay-registered"), "false")
           self.reflectSyncApplies()
           self.drawStructure()
           self.leavingBefore = nil
@@ -4800,7 +4833,7 @@ public struct ArtifactNearObserver: Sendable {
           }
         }
       }
-      _ = window.requestAnimationFrame { frame() }
+      _ = window.requestAnimationFrame { frame(0) }
     }
 
     /// The edition's place before the overlay, in its pane (its zoom, and
@@ -4948,17 +4981,24 @@ public struct ArtifactNearObserver: Sendable {
     /// The space a zone's corners are in, over the whole image.
     private static let zoneExtent = 1000.0
 
+    private func clearOverlayRegistrationState() {
+      overlayRegistered = false
+      overlayFrom = nil
+      overlayWarp = nil
+      overlayPanState = nil
+      for scaleBox in root.querySelectorAll(".artifact-markup [data-page-scale='true']") {
+        _ = scaleBox.style.removeProperty("transform")
+        _ = scaleBox.style.removeProperty("transform-origin")
+      }
+    }
+
     private func setOverlayRegistered(_ registered: Bool) {
-      overlayRegistered = registered
-      root.setAttribute(data("overlay-registered"), registered ? "true" : "false")
-      if !registered {
-        overlayFrom = nil
-        overlayWarp = nil
-        overlayPanState = nil
-        for scaleBox in root.querySelectorAll(".artifact-markup [data-page-scale='true']") {
-          _ = scaleBox.style.removeProperty("transform")
-          _ = scaleBox.style.removeProperty("transform-origin")
-        }
+      if registered {
+        overlayRegistered = true
+        root.setAttribute(data("overlay-registered"), "true")
+      } else {
+        clearOverlayRegistrationState()
+        root.setAttribute(data("overlay-registered"), "false")
       }
     }
 
@@ -6021,6 +6061,11 @@ public struct ArtifactNearObserver: Sendable {
 
     /// The shown layer's zoom: as set, else as the session left it, else
     /// its actual size; and whether it is at its fit.
+    private func capturedZoomBeforeOverlay() -> (zoom: Double?, atFit: Bool) {
+      let stored = storedZoom()
+      return (stored.zoom, stored.atFit || zoomUnset())
+    }
+
     private func storedZoom() -> (zoom: Double?, atFit: Bool) {
       let zoom = rawVisible ? parseZoom : renderingZoom
       let atFit = rawVisible ? parseAtFit : renderingAtFit
@@ -6106,7 +6151,7 @@ public struct ArtifactNearObserver: Sendable {
       paneResizeHandle = pane.observeResize { [self] _, _ in
         guard !self.overlayFlipActive else { return }
         if let box = self.parsePane?.getBoundingClientRect() {
-          if abs(box.width - self.lastPaneSize.width) < 0.5 && abs(box.height - self.lastPaneSize.height) < 0.5 {
+          if abs(box.width - self.lastPaneSize.width) < 0.1 && abs(box.height - self.lastPaneSize.height) < 0.1 {
             return
           }
           self.lastPaneSize = (box.width, box.height)
@@ -6841,6 +6886,12 @@ public struct ArtifactNearObserver: Sendable {
     }
 
     private func scrollParse(to region: ViewerZoom.Region, in pane: DOM.Element, layer: DOM.Element) {
+      if region.scale <= Self.wholeScale {
+        pane.scrollLeft = 0
+        pane.scrollTop = 0
+        matchedScroll = (0, 0)
+        return
+      }
       guard let box = layer.getBoundingClientRect(), let paneBox = pane.getBoundingClientRect() else { return }
       // The layer's place in what the pane scrolls, and the point to center.
       let left = box.x - paneBox.x + pane.scrollLeft
@@ -7249,6 +7300,9 @@ public struct ArtifactNearObserver: Sendable {
         pane.scrollLeft += newBox.x - paneBox.x + point.0 * zoom - anchor.x
         pane.scrollTop += newBox.y - paneBox.y + point.1 * zoom - anchor.y
         if !matching && !parseDiffOverlayActive { matchFrame() }
+      } else if !animatingOverlay && zoom <= fit && scaleBoxWidth <= paneWidth && scaleBoxHeight <= paneHeight {
+        pane.scrollLeft = 0
+        pane.scrollTop = 0
       } else {
         pane.scrollLeft = oldScroll.x
         pane.scrollTop = oldScroll.y

@@ -32,10 +32,17 @@ struct ServiceInfoCache: Sendable {
   var count: Int { entries.count }
 
   static func weight(of info: ServiceInfo) -> Int {
-    let (sum1, ov1) = 1.addingReportingOverflow(info.sizes.count)
+    let (sum1, ov1) = 1.addingReportingOverflow(info.advertisedSizes.count)
     if ov1 { return Int.max }
-    let (sum2, ov2) = sum1.addingReportingOverflow(info.scaleFactors.count)
-    return ov2 ? Int.max : sum2
+    var total = sum1
+    for config in info.tileConfigs {
+      let (withConfig, ovConfig) = total.addingReportingOverflow(1)
+      if ovConfig { return Int.max }
+      let (withFactors, ovFactors) = withConfig.addingReportingOverflow(config.scaleFactors.count)
+      if ovFactors { return Int.max }
+      total = withFactors
+    }
+    return total
   }
 
   mutating func get(_ base: String) -> ServiceInfo? {
@@ -293,7 +300,12 @@ extension ServiceInfo {
     /// thumbnail's, which the browser may hold back until it is seen
     /// (`loading="lazy"`).
     private let measured: Bool
-    private var candidates: [Int] = []
+    private struct RequestCandidate {
+      let width: Int
+      let path: String
+    }
+
+    private var candidates: [RequestCandidate] = []
     private var index = 0
     private var started: Double = 0
     private var probe = false
@@ -324,12 +336,27 @@ extension ServiceInfo {
       let shown = ServiceImage(image: image, service: service, measured: false, onExhausted: onExhausted)
       let wanted = max(1, deviceWidth)
       if let info = ImageServices.info(of: service) {
-        let ladder = TilePyramid(width: info.width, height: info.height, info: info).wholeLadder
-        var wide: [Int] = []
-        for width in ladder.reversed() where width >= wanted { wide.append(width) }
-        shown.candidates = wide.isEmpty ? Array(ladder.prefix(1)) : wide
+        let pyramid = TilePyramid(width: info.width, height: info.height, info: info)
+        let format = info.format
+        let ladder = pyramid.wholeSizeLadder
+        var wide: [AdvertisedSize] = []
+        for pair in ladder.reversed() where pair.width >= wanted { wide.append(pair) }
+        let chosen = wide.isEmpty ? Array(ladder.prefix(1)) : wide
+        if !chosen.isEmpty {
+          shown.candidates = chosen.map {
+            RequestCandidate(width: $0.width, path: pyramid.wholePath(size: $0, format: format))
+          }
+        } else if !info.hasInvalidMaxLimit && info.version == .v3 && !info.supportsArbitrarySizes
+          && pyramid.serves(width: info.width)
+        {
+          shown.candidates = [RequestCandidate(width: 0, path: pyramid.wholeMaxPath(format: format))]
+        }
       } else {
-        shown.candidates = [wanted]
+        shown.candidates = [
+          RequestCandidate(
+            width: wanted,
+            path: stringJoin(["full/", intToString(wanted), ",/0/default.", ServiceInfo.defaultFormat], separator: ""))
+        ]
       }
       shown.next()
       return shown
@@ -346,15 +373,30 @@ extension ServiceInfo {
       ImageServices.read(service) { info in
         guard !shown.stopped else { return }
         if let info {
-          shown.candidates = TilePyramid(width: info.width, height: info.height, info: info).wholeLadder
+          let pyramid = TilePyramid(width: info.width, height: info.height, info: info)
+          let format = info.format
+          let ladder = pyramid.wholeSizeLadder
+          if !ladder.isEmpty {
+            shown.candidates = ladder.map {
+              RequestCandidate(width: $0.width, path: pyramid.wholePath(size: $0, format: format))
+            }
+          } else if !info.hasInvalidMaxLimit && info.version == .v3 && !info.supportsArbitrarySizes
+            && pyramid.serves(width: info.width)
+          {
+            shown.candidates = [RequestCandidate(width: 0, path: pyramid.wholeMaxPath(format: format))]
+          }
         } else {
-          var widths: [Int] = []
+          var list: [RequestCandidate] = []
           var width = max(1, fallbackWidth)
           while width >= 1 {
-            widths.append(width)
+            list.append(
+              RequestCandidate(
+                width: width,
+                path: stringJoin(
+                  ["full/", intToString(width), ",/0/default.", ServiceInfo.defaultFormat], separator: "")))
             width /= 2
           }
-          shown.candidates = widths
+          shown.candidates = list
         }
         shown.next()
       }
@@ -392,7 +434,11 @@ extension ServiceInfo {
       }
       let health = ImageServices.health(forURL: base)
       let now = ImageServices.now
-      while index < candidates.count, health.isBad(width: candidates[index], now: now) { index += 1 }
+      while index < candidates.count,
+        candidates[index].width > 0 && health.isBad(width: candidates[index].width, now: now)
+      {
+        index += 1
+      }
       guard index < candidates.count else {
         // None left to try now: asked again when the host's next wait is
         // over (a thumbnail, not measured, is left empty).
@@ -435,12 +481,7 @@ extension ServiceInfo {
       }
       loadListener = image.addEventListener(.load) { [self] _ in finish(answered: true) }
       errorListener = image.addEventListener(.error) { [self] _ in finish(answered: false) }
-      let format = ImageServices.info(of: base)?.format ?? ServiceInfo.defaultFormat
-      image.setAttribute(
-        "src",
-        TileURL.appendingPath(
-          stringJoin(["full/", intToString(candidates[index]), ",/0/default.", format], separator: ""),
-          to: base))
+      image.setAttribute("src", TileURL.appendingPath(candidates[index].path, to: base))
     }
 
     private func unlisten() {
@@ -460,18 +501,18 @@ extension ServiceInfo {
       }
       let health = ImageServices.health(forURL: base)
       let now = ImageServices.now
-      let width = candidates[index]
+      let width = candidates[index].width
       let wasProbe = probe
       probe = false
       if answered {
-        health.clearBad(width: width)
+        if width > 0 { health.clearBad(width: width) }
         if measured { health.finished(.whole, outcome: .answered(latency: now - started), probe: wasProbe, now: now) }
         return
       }
       if measured {
         let elapsed = now - started
         health.finished(.whole, outcome: .failed(after: elapsed), probe: wasProbe, now: now)
-        health.markBad(width: width, now: now, after: elapsed)
+        if width > 0 { health.markBad(width: width, now: now, after: elapsed) }
       }
       index += 1
       next()

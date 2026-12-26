@@ -507,10 +507,16 @@
       let wholeEnough = whole.map { $0 >= neededWidth } ?? false
       if (inView && wholeEnough) || !pyramid.hasTiles {
         // The whole image, at the size the view shows (or the widest the
-        // host serves, where it advertises no tiles).
+        // host serves, where it advertises no tiles; `max` on IIIF v3
+        // level-0 services without advertised sizes).
         if let whole {
           wanted.append(requestWhole(width: whole, health: health, isCopy: false))
           rank = whole
+        } else if let info = pyramid.info, !info.hasInvalidMaxLimit, info.version == .v3,
+          !info.supportsArbitrarySizes, pyramid.wholeSizeLadder.isEmpty, pyramid.serves(width: frameW)
+        {
+          wanted.append(requestWholeMax(health: health, isCopy: false))
+          rank = frameW
         }
       } else if tileGate == .open {
         let idealScale = pyramid.tileScale(needed: neededWidth)
@@ -577,6 +583,16 @@
           key: key, rank: width, kind: .whole, health: health,
           url: pyramid.wholeURL(service: serviceID, width: width, format: imageFormat), x: 0, y: 0, width: frameW,
           height: frameH, wholeWidth: width, isCopy: isCopy))
+      return key
+    }
+
+    private func requestWholeMax(health: HostHealth, isCopy: Bool) -> TileKey {
+      let key = TileKey.whole(0)
+      ensure(
+        Tile(
+          key: key, rank: frameW, kind: .whole, health: health,
+          url: pyramid.wholeMaxURL(service: serviceID, format: imageFormat), x: 0, y: 0, width: frameW,
+          height: frameH, wholeWidth: 0, isCopy: isCopy))
       return key
     }
 
