@@ -889,12 +889,36 @@ enum OverlayRegistration {
   }
 
   /// Groups laid scan lines into reading-order rows (horizontal) or columns
-  /// (`vertical-rl` / `vertical-lr`), partitioned by `box.scanBlock` when
-  /// `scanBlock >= 0` so multi-column rows never merge across column gutters
-  /// (`F26`, `F27`). Sorts word boxes along the inline axis (X for horizontal,
-  /// Y for vertical).
+  /// (`vertical-rl` / `vertical-lr`), partitioned once in `O(N)` by
+  /// `box.scanBlock` when `scanBlock >= 0` so multi-column rows never merge
+  /// across column gutters (`F26`, `F27`, `F173`). Sorts word boxes along the
+  /// inline axis (X for horizontal, Y for vertical).
   static func scanRows(_ lines: [ScanRow], axis: InkExtent.WritingAxis = .horizontal) -> [ScanRow] {
-    func mergeGroup(_ group: [ScanRow]) -> [ScanRow] {
+    var budget = ComparisonBudget(limit: Int.max)
+    return scanRowsChecked(lines, axis: axis, budget: &budget) ?? []
+  }
+
+  static func scanRowsChecked(
+    _ lines: [ScanRow], axis: InkExtent.WritingAxis = .horizontal, budget: inout ComparisonBudget
+  ) -> [ScanRow]? {
+    guard budget.charge(lines.count) else { return nil }
+    var byPartition: [Int: [ScanRow]] = [:]
+    for line in lines {
+      byPartition[line.box.scanBlock, default: []].append(line)
+    }
+    let partitionCount = byPartition.count
+    guard partitionCount <= 1 || budget.charge(partitionCount * partitionCount.bitWidth) else {
+      return nil
+    }
+    let sortedKeys = byPartition.keys.sorted { a, b in
+      if a >= 0 && b >= 0 { return a < b }
+      return a >= 0
+    }
+    var out: [ScanRow] = []
+    out.reserveCapacity(lines.count)
+    for key in sortedKeys {
+      guard let group = byPartition[key] else { continue }
+      guard budget.charge(group.count) else { return nil }
       let sorted: [ScanRow]
       if axis.isVertical {
         let rtl = axis.isRightToLeftColumns
@@ -936,28 +960,7 @@ enum OverlayRegistration {
           rows.append(line)
         }
       }
-      return rows
-    }
-
-    var hasPartitions = false
-    for line in lines where line.box.scanBlock >= 0 {
-      hasPartitions = true
-      break
-    }
-    if !hasPartitions {
-      return mergeGroup(lines)
-    }
-    var partitions: [Int] = []
-    for line in lines {
-      if !partitions.contains(line.box.scanBlock) { partitions.append(line.box.scanBlock) }
-    }
-    partitions.sort { a, b in
-      if a >= 0 && b >= 0 { return a < b }
-      return a >= 0
-    }
-    var out: [ScanRow] = []
-    for part in partitions {
-      out.append(contentsOf: mergeGroup(lines.filter { $0.box.scanBlock == part }))
+      out.append(contentsOf: rows)
     }
     return out
   }

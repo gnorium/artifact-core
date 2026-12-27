@@ -83,6 +83,25 @@ enum StructureAlignment: Equatable {
   case justified
 }
 
+/// Bounded preparatory and DP work accountant shared across `StructurePairing`,
+/// `OverlayRegistration`, and visual comparison (`F173`, `F174`).
+struct ComparisonBudget {
+  private(set) var remaining: Int
+
+  init(limit: Int = StructurePairing.maxComparisonCells) {
+    remaining = max(0, limit)
+  }
+
+  mutating func charge(_ work: Int) -> Bool {
+    guard work >= 0, work <= remaining else {
+      remaining = 0
+      return false
+    }
+    remaining -= work
+    return true
+  }
+}
+
 enum StructurePairing {
   /// How a row of one structure stands to the other's.
   enum Match: Equatable {
@@ -94,39 +113,49 @@ enum StructurePairing {
     case missing(scan: Int)
   }
 
+  /// Groups `boxes` once by `scanBlock` in `O(N)` and sorts partition keys
+  /// (non-negative ascending, negative last) in `O(P log P)` (`F173`).
+  static func groupedByPartition(
+    _ boxes: [StructureRow], budget: inout ComparisonBudget
+  ) -> [[StructureRow]]? {
+    guard budget.charge(boxes.count) else { return nil }
+    var byPartition: [Int: [StructureRow]] = [:]
+    for box in boxes {
+      byPartition[box.scanBlock, default: []].append(box)
+    }
+    let partitionCount = byPartition.count
+    guard partitionCount <= 1 || budget.charge(partitionCount * partitionCount.bitWidth) else {
+      return nil
+    }
+    let sortedKeys = byPartition.keys.sorted { a, b in
+      if a >= 0 && b >= 0 { return a < b }
+      return a >= 0
+    }
+    var groups: [[StructureRow]] = []
+    groups.reserveCapacity(sortedKeys.count)
+    for key in sortedKeys {
+      if let group = byPartition[key] { groups.append(group) }
+    }
+    return groups
+  }
+
   /// Lines side by side (within the same physical block/column partition when
   /// `scanBlock >= 0`) taken as one row: boxes `beside` each other joined, top
   /// to bottom (gnorium-python `layout_measure._rows`). Rows in distinct
   /// non-negative `scanBlock` partitions never merge across column gutters.
   static func rows(_ boxes: [StructureRow]) -> [StructureRow] {
-    var hasPartitions = false
-    for box in boxes where box.scanBlock >= 0 {
-      hasPartitions = true
-      break
-    }
-    if !hasPartitions {
-      var rows: [StructureRow] = []
-      for box in boxes.sorted(by: { $0.top < $1.top }) {
-        if let last = rows.last, beside(last, box) {
-          rows[rows.count - 1] = last.joined(box)
-        } else {
-          rows.append(box)
-        }
-      }
-      return rows
-    }
-    var partitions: [Int] = []
-    for box in boxes {
-      if !partitions.contains(box.scanBlock) { partitions.append(box.scanBlock) }
-    }
-    partitions.sort { a, b in
-      if a >= 0 && b >= 0 { return a < b }
-      return a >= 0
-    }
+    var budget = ComparisonBudget(limit: Int.max)
+    return rowsChecked(boxes, budget: &budget) ?? []
+  }
+
+  static func rowsChecked(_ boxes: [StructureRow], budget: inout ComparisonBudget) -> [StructureRow]? {
+    guard let groups = groupedByPartition(boxes, budget: &budget) else { return nil }
     var out: [StructureRow] = []
-    for part in partitions {
+    out.reserveCapacity(boxes.count)
+    for group in groups {
+      guard budget.charge(group.count) else { return nil }
       var partRows: [StructureRow] = []
-      for box in boxes.filter({ $0.scanBlock == part }).sorted(by: { $0.top < $1.top }) {
+      for box in group.sorted(by: { $0.top < $1.top }) {
         if let last = partRows.last, beside(last, box) {
           partRows[partRows.count - 1] = last.joined(box)
         } else {
@@ -173,9 +202,20 @@ enum StructurePairing {
   /// Vertical pieces stacked in the same column (and same physical `scanBlock`
   /// partition when `scanBlock >= 0`) joined into one column box, ordered
   /// right-to-left (`vertical-rl`) or left-to-right (`vertical-lr`) by column
-  /// center (`midX`), breaking ties top-to-bottom.
+  /// center (`midX`), breaking ties top-to-bottom (`F173`).
   static func columns(_ boxes: [StructureRow], rightToLeft: Bool) -> [StructureRow] {
-    func mergeColumnGroup(_ group: [StructureRow]) -> [StructureRow] {
+    var budget = ComparisonBudget(limit: Int.max)
+    return columnsChecked(boxes, rightToLeft: rightToLeft, budget: &budget) ?? []
+  }
+
+  static func columnsChecked(
+    _ boxes: [StructureRow], rightToLeft: Bool, budget: inout ComparisonBudget
+  ) -> [StructureRow]? {
+    guard let groups = groupedByPartition(boxes, budget: &budget) else { return nil }
+    var out: [StructureRow] = []
+    out.reserveCapacity(boxes.count)
+    for group in groups {
+      guard budget.charge(group.count) else { return nil }
       let sorted = group.sorted { a, b in
         let midA = (a.left + a.right) / 2
         let midB = (b.left + b.right) / 2
@@ -192,27 +232,7 @@ enum StructurePairing {
           cols.append(box)
         }
       }
-      return cols
-    }
-    var hasPartitions = false
-    for box in boxes where box.scanBlock >= 0 {
-      hasPartitions = true
-      break
-    }
-    if !hasPartitions {
-      return mergeColumnGroup(boxes)
-    }
-    var partitions: [Int] = []
-    for box in boxes {
-      if !partitions.contains(box.scanBlock) { partitions.append(box.scanBlock) }
-    }
-    partitions.sort { a, b in
-      if a >= 0 && b >= 0 { return a < b }
-      return a >= 0
-    }
-    var out: [StructureRow] = []
-    for part in partitions {
-      out.append(contentsOf: mergeColumnGroup(boxes.filter { $0.scanBlock == part }))
+      out.append(contentsOf: cols)
     }
     return out
   }
@@ -306,14 +326,21 @@ enum StructurePairing {
     _ rows: [StructureRow], rightToLeft: Bool = false, vertical: Bool = false
   ) -> [StructureRow] {
     let startAlignment: StructureAlignment = (!vertical && rightToLeft) ? .right : .left
-    return rows.enumerated().map { index, row in
-      guard row.alignment == .justified, row.block >= 0,
-        !rows[(index + 1)...].contains(where: { $0.block == row.block })
-      else { return row }
-      var last = row
-      last.alignment = startAlignment
-      return last
+    // Single O(N) reverse pass tracking seen block IDs (`F173`), avoiding O(N^2) tail scans.
+    var seenBlocks: Set<Int32> = []
+    var result = rows
+    var index = result.count - 1
+    while index >= 0 {
+      let block = result[index].block
+      if block >= 0 {
+        let isLast = seenBlocks.insert(block).inserted
+        if isLast && result[index].alignment == .justified {
+          result[index].alignment = startAlignment
+        }
+      }
+      index -= 1
     }
+    return result
   }
 
   /// Horizontal-LTR shorthand forwarding to ``lastLinesStart(_:rightToLeft:vertical:)``.
@@ -346,6 +373,17 @@ enum StructurePairing {
     return cells.partialValue
   }
 
+  /// Checks preparatory input volume against `maxBudget` before grouping,
+  /// sorting, or allocating pairing matrices (`F173`).
+  static func withinPrepBudget(
+    editionCount: Int, scanCount: Int, maxBudget: Int = maxComparisonCells
+  ) -> Bool {
+    guard editionCount >= 0, scanCount >= 0, maxBudget > 0 else { return false }
+    let sum = editionCount.addingReportingOverflow(scanCount)
+    guard !sum.overflow, sum.partialValue <= maxBudget else { return false }
+    return requiredCells(editionCount: editionCount, scanCount: scanCount, maxCells: maxBudget) != nil
+  }
+
   /// The two structures' rows paired in order by dynamic programming
   /// (Needleman–Wunsch): a pair costs twice its baselines' distance
   /// (`seated`), a row left unpaired the body's leading (`leading`)—a row
@@ -359,7 +397,9 @@ enum StructurePairing {
   ) -> Alignment {
     let n = edition.count
     let m = scan.count
-    guard let totalCells = requiredCells(editionCount: n, scanCount: m, maxCells: maxCells) else {
+    guard withinPrepBudget(editionCount: n, scanCount: m, maxBudget: maxCells),
+      let totalCells = requiredCells(editionCount: n, scanCount: m, maxCells: maxCells)
+    else {
       return .unavailable
     }
     let cols = m + 1

@@ -88,20 +88,38 @@
       stringJoin([intToString(x), intToString(y), intToString(width), intToString(height)], separator: " ")
     }
 
-    /// What replaces `valueStart..<valueEnd` for a box of this region's
-    /// kind: a bbox's "x y w h", a polygon's `points` in its surface's
-    /// coordinate space, or a zone's four corners with the attribute names
-    /// between them kept, in its own quote.
-    func writing(x nx: Int, y ny: Int, width nw: Int, height nh: Int) -> String {
+    /// What replaces `valueStart..<valueEnd` after validating non-degenerate
+    /// geometry (`F165`). Returns `nil` if the requested box or scaled polygon
+    /// would collapse to zero area/extent or leave its surface bounds.
+    func validatedWriting(x nx: Int, y ny: Int, width nw: Int, height nh: Int) -> String? {
+      guard nx >= 0, ny >= 0, nw > 0, nh > 0, nx <= 1000 - nw, ny <= 1000 - nh else { return nil }
+      let surface = Surface(
+        ulx: surfaceULX, uly: surfaceULY, lrx: surfaceLRX, lry: surfaceLRY,
+        isValid: MarkupRegion.validSpan(surfaceULX, surfaceLRX) != nil
+          && MarkupRegion.validSpan(surfaceULY, surfaceLRY) != nil)
       if !points.isEmpty || !rawPoints.isEmpty {
-        return MarkupRegion.rawPointsText(scaledRawPoints(toX: nx, y: ny, width: nw, height: nh))
+        let nextRaw = scaledRawPoints(toX: nx, y: ny, width: nw, height: nh)
+        guard MarkupRegion.isValidRawPolygon(nextRaw, in: surface) else { return nil }
+        return MarkupRegion.rawPointsText(nextRaw)
       }
       guard quote != 0 else { return MarkupRegion(x: nx, y: ny, width: nw, height: nh).bbox }
+      guard surface.isValid else { return nil }
+      let (ulx, uly, lrx, lry) = resolvedCornerValues(x: nx, y: ny, width: nw, height: nh)
+      guard ulx.isFinite, uly.isFinite, lrx.isFinite, lry.isFinite,
+        ulx >= surfaceULX, lrx <= surfaceLRX, uly >= surfaceULY, lry <= surfaceLRY,
+        lrx > ulx, lry > uly
+      else { return nil }
       let q = String(decoding: [quote], as: UTF8.self)
-      let ulx: Double
-      let uly: Double
-      let lrx: Double
-      let lry: Double
+      return stringJoin(
+        [
+          MarkupRegion.formatNumber(ulx), q, " uly=", q, MarkupRegion.formatNumber(uly), q, " lrx=", q,
+          MarkupRegion.formatNumber(lrx), q, " lry=", q, MarkupRegion.formatNumber(lry),
+        ], separator: "")
+    }
+
+    private func resolvedCornerValues(x nx: Int, y ny: Int, width nw: Int, height nh: Int) -> (
+      ulx: Double, uly: Double, lrx: Double, lry: Double
+    ) {
       if let rULX = rawULX, let rULY = rawULY, let rLRX = rawLRX, let rLRY = rawLRY,
         surfaceLRX > surfaceULX, surfaceLRY > surfaceULY
       {
@@ -117,16 +135,25 @@
           rawLow: rULY, rawHigh: rLRY, deltaLow: dTop, deltaHigh: dBottom,
           surfaceLow: surfaceULY, surfaceHigh: surfaceLRY,
           round: MarkupRegion.isIntegerAxis(surfaceULY, surfaceLRY))
-        ulx = adjustedX.low
-        lrx = adjustedX.high
-        uly = adjustedY.low
-        lry = adjustedY.high
-      } else {
-        ulx = editedSurfaceX(Double(nx))
-        uly = editedSurfaceY(Double(ny))
-        lrx = editedSurfaceX(Double(nx + nw))
-        lry = editedSurfaceY(Double(ny + nh))
+        return (adjustedX.low, adjustedY.low, adjustedX.high, adjustedY.high)
       }
+      return (
+        editedSurfaceX(Double(nx)), editedSurfaceY(Double(ny)),
+        editedSurfaceX(Double(nx + nw)), editedSurfaceY(Double(ny + nh))
+      )
+    }
+
+    /// What replaces `valueStart..<valueEnd` for a box of this region's
+    /// kind: a bbox's "x y w h", a polygon's `points` in its surface's
+    /// coordinate space, or a zone's four corners with the attribute names
+    /// between them kept, in its own quote.
+    func writing(x nx: Int, y ny: Int, width nw: Int, height nh: Int) -> String {
+      if !points.isEmpty || !rawPoints.isEmpty {
+        return MarkupRegion.rawPointsText(scaledRawPoints(toX: nx, y: ny, width: nw, height: nh))
+      }
+      guard quote != 0 else { return MarkupRegion(x: nx, y: ny, width: nw, height: nh).bbox }
+      let q = String(decoding: [quote], as: UTF8.self)
+      let (ulx, uly, lrx, lry) = resolvedCornerValues(x: nx, y: ny, width: nw, height: nh)
       return stringJoin(
         [
           MarkupRegion.formatNumber(ulx), q, " uly=", q, MarkupRegion.formatNumber(uly), q, " lrx=", q,
@@ -280,10 +307,20 @@
     }
 
     /// What replaces the points value when vertex `vertex` is dragged to
-    /// `px`, `py` (in normalized 0–1000 space); untouched vertices and any
-    /// unmoved coordinate axis of the dragged vertex keep their exact raw
-    /// surface coordinates.
-    func writing(vertex: Int, toX px: Int, y py: Int) -> String {
+    /// `px`, `py` (in normalized 0–1000 space), returning `nil` if the result
+    /// collapses to zero area/extent or leaves the enclosing surface (`F165`).
+    func validatedWriting(vertex: Int, toX px: Int, y py: Int) -> String? {
+      let moved = movedRawPoints(vertex: vertex, toX: px, y: py)
+      guard vertex >= 0, vertex * 2 + 1 < moved.count else { return nil }
+      let surface = Surface(
+        ulx: surfaceULX, uly: surfaceULY, lrx: surfaceLRX, lry: surfaceLRY,
+        isValid: MarkupRegion.validSpan(surfaceULX, surfaceLRX) != nil
+          && MarkupRegion.validSpan(surfaceULY, surfaceLRY) != nil)
+      guard MarkupRegion.isValidRawPolygon(moved, in: surface) else { return nil }
+      return MarkupRegion.rawPointsText(moved)
+    }
+
+    private func movedRawPoints(vertex: Int, toX px: Int, y py: Int) -> [Double] {
       var moved: [Double]
       if !rawPoints.isEmpty {
         moved = rawPoints
@@ -306,7 +343,15 @@
           moved[vertex * 2 + 1] = editedSurfaceY(Double(py))
         }
       }
-      return MarkupRegion.rawPointsText(moved)
+      return moved
+    }
+
+    /// What replaces the points value when vertex `vertex` is dragged to
+    /// `px`, `py` (in normalized 0–1000 space); untouched vertices and any
+    /// unmoved coordinate axis of the dragged vertex keep their exact raw
+    /// surface coordinates.
+    func writing(vertex: Int, toX px: Int, y py: Int) -> String {
+      MarkupRegion.rawPointsText(movedRawPoints(vertex: vertex, toX: px, y: py))
     }
 
     private func rawSurfaceX(_ normalizedX: Double) -> Double {
@@ -360,10 +405,71 @@
       return stringJoin(pairs, separator: " ")
     }
 
+    /// Twice the signed area (shoelace formula) of a flat `[x0, y0, ...]`
+    /// polygon; returns `0` for malformed or non-finite coordinate arrays.
+    static func doubledPolygonArea(_ values: [Double]) -> Double {
+      guard values.count >= 6, values.count % 2 == 0 else { return 0 }
+      let n = values.count / 2
+      var sum = 0.0
+      var j = n - 1
+      for i in 0..<n {
+        let xi = values[2 * i]
+        let yi = values[2 * i + 1]
+        let xj = values[2 * j]
+        let yj = values[2 * j + 1]
+        guard xi.isFinite, yi.isFinite, xj.isFinite, yj.isFinite else { return 0 }
+        sum += (xj * yi) - (xi * yj)
+        j = i
+      }
+      return sum.isFinite ? abs(sum) : 0
+    }
+
+    /// Validates that a flat raw-space polygon has at least 3 finite vertices
+    /// inside `surface`, positive bounding extent, and strictly positive area
+    /// (rejecting collinear and collapsed polygons, `F165`).
+    static func isValidRawPolygon(_ values: [Double], in surface: Surface = .standard) -> Bool {
+      guard surface.isValid, values.count >= 6, values.count % 2 == 0,
+        validSpan(surface.ulx, surface.lrx) != nil, validSpan(surface.uly, surface.lry) != nil
+      else { return false }
+      var minX = values[0], maxX = values[0], minY = values[1], maxY = values[1]
+      var i = 0
+      while i + 1 < values.count {
+        let px = values[i]
+        let py = values[i + 1]
+        guard px.isFinite, py.isFinite,
+          px >= surface.ulx, px <= surface.lrx, py >= surface.uly, py <= surface.lry
+        else { return false }
+        minX = min(minX, px)
+        maxX = max(maxX, px)
+        minY = min(minY, py)
+        maxY = max(maxY, py)
+        i += 2
+      }
+      let spanX = maxX - minX
+      let spanY = maxY - minY
+      guard spanX.isFinite, spanY.isFinite, spanX > 0, spanY > 0 else { return false }
+      let area = doubledPolygonArea(values)
+      let minArea = max(1e-12, spanX * spanY * 1e-9)
+      return area.isFinite && area > minArea
+    }
+
+    /// Validates a normalized `0...1000` integer polygon (`x y x y ...`, `F165`).
+    static func isValidPolygon(_ values: [Int]) -> Bool {
+      guard values.count >= 6, values.count % 2 == 0 else { return false }
+      var doubles: [Double] = []
+      doubles.reserveCapacity(values.count)
+      for value in values {
+        guard value >= 0, value <= 1000 else { return false }
+        doubles.append(Double(value))
+      }
+      return isValidRawPolygon(doubles, in: .standard)
+    }
+
     /// The box around vertices (x y x y …), as a region; nil for fewer
-    /// than three, out-of-bounds vertices, or a box of no size.
+    /// than three, out-of-bounds vertices, collinear/collapsed polygons, or a
+    /// box of no size (`F165`).
     static func box(around values: [Int]) -> MarkupRegion? {
-      guard values.count >= 6, values.count % 2 == 0 else { return nil }
+      guard isValidPolygon(values) else { return nil }
       var left = values[0], top = values[1], right = values[0], bottom = values[1]
       var index = 2
       while index < values.count {
@@ -391,8 +497,11 @@
       return stringJoin(pairs, separator: " ")
     }
 
+    /// Geometry, editability, and source-span equality so switching between
+    /// geometrically identical regions updates edit handles accurately (`F167`).
     func isSame(as other: MarkupRegion) -> Bool {
       x == other.x && y == other.y && width == other.width && height == other.height
+        && valueStart == other.valueStart && valueEnd == other.valueEnd && quote == other.quote
         && points == other.points
         && rawULX == other.rawULX && rawULY == other.rawULY
         && rawLRX == other.rawLRX && rawLRY == other.rawLRY
@@ -401,73 +510,404 @@
         && surfaceLRX == other.surfaceLRX && surfaceLRY == other.surfaceLRY
     }
 
+    // MARK: - Embedded-safe UTF-8 byte maps & sets (`F168`)
+
+    static func bytesEqual(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+      guard a.count == b.count else { return false }
+      var i = 0
+      while i < a.count {
+        if a[i] != b[i] { return false }
+        i += 1
+      }
+      return true
+    }
+
+    static func fnv1a(_ bytes: [UInt8]) -> UInt64 {
+      var hash: UInt64 = 14_695_981_039_346_656_037
+      for byte in bytes {
+        hash ^= UInt64(byte)
+        hash = hash &* 1_099_511_628_211
+      }
+      return hash
+    }
+
+    struct ByteMap<V> {
+      private var buckets: [[(key: [UInt8], value: V)]]
+      private(set) var count: Int = 0
+
+      init(capacity: Int = 16) {
+        var size = 16
+        while size < capacity * 2 { size *= 2 }
+        buckets = Array(repeating: [], count: size)
+      }
+
+      private mutating func rehashIfNeeded() {
+        guard (count + 1) * 4 >= buckets.count * 3 else { return }
+        let old = buckets
+        buckets = Array(repeating: [], count: old.count * 2)
+        let mask = UInt64(buckets.count - 1)
+        for bucket in old {
+          for entry in bucket {
+            let slot = Int(MarkupRegion.fnv1a(entry.key) & mask)
+            buckets[slot].append(entry)
+          }
+        }
+      }
+
+      mutating func insertIfAbsent(_ key: [UInt8], value: V) {
+        let slot = Int(MarkupRegion.fnv1a(key) & UInt64(buckets.count - 1))
+        for entry in buckets[slot] where MarkupRegion.bytesEqual(entry.key, key) {
+          return
+        }
+        rehashIfNeeded()
+        let nextSlot = Int(MarkupRegion.fnv1a(key) & UInt64(buckets.count - 1))
+        buckets[nextSlot].append((key, value))
+        count += 1
+      }
+
+      func value(for key: [UInt8]) -> V? {
+        let slot = Int(MarkupRegion.fnv1a(key) & UInt64(buckets.count - 1))
+        for entry in buckets[slot] where MarkupRegion.bytesEqual(entry.key, key) {
+          return entry.value
+        }
+        return nil
+      }
+    }
+
+    struct ByteSet {
+      private var map = ByteMap<Void>()
+
+      mutating func insert(_ key: [UInt8]) -> Bool {
+        if map.value(for: key) != nil { return false }
+        map.insertIfAbsent(key, value: ())
+        return true
+      }
+
+      func contains(_ key: [UInt8]) -> Bool {
+        map.value(for: key) != nil
+      }
+    }
+
+    // MARK: - XML Namespaces 1.0 scope tracking (`F169`)
+
+    static let teiNamespaceURI: [UInt8] = Array("http://www.tei-c.org/ns/1.0".utf8)
+
+    struct NamespaceScope {
+      let depth: Int
+      let defaultURI: [UInt8]?
+      let bindings: [(prefix: [UInt8], uri: [UInt8])]
+    }
+
+    private static func namespaceScope(
+      depth: Int, attributes: [(name: [UInt8], value: Value?)]
+    ) -> NamespaceScope? {
+      let xmlnsBytes: [UInt8] = [120, 109, 108, 110, 115]  // "xmlns"
+      var defaultURI: [UInt8]? = nil
+      var bindings: [(prefix: [UInt8], uri: [UInt8])] = []
+      for attr in attributes {
+        guard let val = attr.value else { continue }
+        if bytesEqual(attr.name, xmlnsBytes) {
+          defaultURI = decodeXMLEntities(val.bytes)
+        } else if attr.name.count > 6, attr.name[5] == 58 {  // "xmlns:"
+          var matches = true
+          for i in 0..<5 where attr.name[i] != xmlnsBytes[i] { matches = false; break }
+          if matches {
+            let prefix = Array(attr.name[6...])
+            let uri = decodeXMLEntities(val.bytes)
+            bindings.append((prefix, uri))
+          }
+        }
+      }
+      if defaultURI == nil && bindings.isEmpty { return nil }
+      return NamespaceScope(depth: depth, defaultURI: defaultURI, bindings: bindings)
+    }
+
+    private static func resolveNamespace(prefix: [UInt8]?, in scopes: [NamespaceScope]) -> [UInt8]? {
+      if let prefix {
+        var i = scopes.count - 1
+        while i >= 0 {
+          let bindings = scopes[i].bindings
+          var j = bindings.count - 1
+          while j >= 0 {
+            if bytesEqual(bindings[j].prefix, prefix) {
+              return bindings[j].uri.isEmpty ? nil : bindings[j].uri
+            }
+            j -= 1
+          }
+          i -= 1
+        }
+        return nil
+      }
+      var i = scopes.count - 1
+      while i >= 0 {
+        if let uri = scopes[i].defaultURI {
+          return uri
+        }
+        i -= 1
+      }
+      // No explicit `xmlns` declared on any ancestor: standalone TEI fragment.
+      return teiNamespaceURI
+    }
+
+    static func isTEITag(
+      _ tag: Tag, localName target: StaticString, in text: [UInt8], nsScopes: [NamespaceScope]
+    ) -> Bool {
+      var colon = -1
+      var i = tag.nameStart
+      while i < tag.nameEnd {
+        if text[i] == 58 {  // ":"
+          colon = i
+          break
+        }
+        i += 1
+      }
+      let localStart = colon >= 0 ? (colon + 1) : tag.nameStart
+      let matchesLocal = target.withUTF8Buffer { buffer in
+        guard tag.nameEnd - localStart == buffer.count else { return false }
+        var offset = 0
+        while offset < buffer.count {
+          if text[localStart + offset] != buffer[offset] { return false }
+          offset += 1
+        }
+        return true
+      }
+      guard matchesLocal else { return false }
+      let prefix: [UInt8]? = colon >= 0 ? Array(text[tag.nameStart..<colon]) : nil
+      guard let uri = resolveNamespace(prefix: prefix, in: nsScopes) else { return false }
+      return bytesEqual(uri, teiNamespaceURI)
+    }
+
+    /// Precomputed per-revision UTF-8 byte-keyed zone index (`F168`, `F169`):
+    /// parses document tags and external `data-zones` once so every hover,
+    /// caret lookup, and multi-zone `facs` pointer resolves in O(1) per ID.
+    struct DocumentIndex {
+      let text: [UInt8]
+      let tags: [Tag]
+      var zonesByID: ByteMap<Named>
+      var externalZonesByID: ByteMap<Named>
+      var writtenZoneEntries: [String]
+
+      init(_ text: [UInt8], zones: String = "") {
+        self.text = text
+        let parsedTags = MarkupRegion.tags(text)
+        self.tags = parsedTags
+        var ownZones = ByteMap<Named>()
+        var extZones = ByteMap<Named>()
+        var entries: [String] = []
+        var stack: [Tag] = []
+        var surfaces: [(depth: Int, surface: Surface)] = []
+        var nsScopes: [NamespaceScope] = []
+        for tag in parsedTags {
+          if tag.kind == .close {
+            if let index = stack.lastIndex(where: { MarkupRegion.sameName($0, tag, in: text) }) {
+              stack.removeSubrange(index..<stack.count)
+              while let last = surfaces.last, last.depth >= index {
+                surfaces.removeLast()
+              }
+              while let last = nsScopes.last, last.depth >= index {
+                nsScopes.removeLast()
+              }
+            }
+            continue
+          }
+          let depth = stack.count
+          let attributes = MarkupRegion.attributes(of: tag, in: text)
+          let pushedNS = MarkupRegion.namespaceScope(depth: depth, attributes: attributes)
+          if let pushedNS { nsScopes.append(pushedNS) }
+          let currentSurface = surfaces.last?.surface ?? .standard
+          if MarkupRegion.isTEITag(tag, localName: "zone", in: text, nsScopes: nsScopes),
+            let idAttr = MarkupRegion.value(of: "xml:id", in: attributes), let idAttr, !idAttr.bytes.isEmpty,
+            case .some(let geometry) = MarkupRegion.written(attributes, surface: currentSurface)
+          {
+            let decodedID = MarkupRegion.decodeXMLEntities(idAttr.bytes)
+            ownZones.insertIfAbsent(decodedID, value: MarkupRegion.editable(geometry, attributes, in: text))
+            if case .region(let region) = geometry {
+              entries.append(
+                stringJoin(
+                  [
+                    String(decoding: decodedID, as: UTF8.self), intToString(region.x), intToString(region.y),
+                    intToString(region.width), intToString(region.height),
+                  ], separator: " "))
+            }
+          }
+          if tag.kind == .open {
+            stack.append(tag)
+            if MarkupRegion.isTEITag(tag, localName: "surface", in: text, nsScopes: nsScopes) {
+              surfaces.append((depth, MarkupRegion.parseSurface(of: attributes)))
+            }
+          } else if pushedNS != nil {
+            nsScopes.removeLast()
+          }
+        }
+        self.zonesByID = ownZones
+        self.writtenZoneEntries = entries
+        if !stringIsEmpty(zones) {
+          for entry in stringSplit(zones, separator: ";") {
+            let fields = stringSplit(entry, separator: " ").filter { !stringIsEmpty($0) }
+            guard fields.count == 5 else { continue }
+            let idBytes = Array(fields[0].utf8)
+            guard !idBytes.isEmpty else { continue }
+            if let x = parseInt(fields[1]), let y = parseInt(fields[2]),
+              let width = parseInt(fields[3]), let height = parseInt(fields[4])
+            {
+              extZones.insertIfAbsent(idBytes, value: MarkupRegion.checked(x: x, y: y, width: width, height: height))
+            } else {
+              extZones.insertIfAbsent(idBytes, value: .invalid)
+            }
+          }
+        }
+        self.externalZonesByID = extZones
+      }
+
+      func zoneLookup(_ idBytes: [UInt8]) -> Named {
+        if let own = zonesByID.value(for: idBytes) { return own }
+        if let ext = externalZonesByID.value(for: idBytes) { return ext }
+        return .invalid
+      }
+
+      func referencedPointers(_ ids: [[UInt8]]) -> Named {
+        guard !ids.isEmpty else { return .nothing }
+        if ids.count == 1 { return zoneLookup(ids[0]) }
+        var minX = 0, minY = 0, maxX = 0, maxY = 0
+        var hasAny = false
+        for id in ids {
+          guard case .region(let region) = zoneLookup(id) else { continue }
+          if !hasAny {
+            minX = region.x
+            minY = region.y
+            maxX = region.x + region.width
+            maxY = region.y + region.height
+            hasAny = true
+          } else {
+            minX = min(minX, region.x)
+            minY = min(minY, region.y)
+            maxX = max(maxX, region.x + region.width)
+            maxY = max(maxY, region.y + region.height)
+          }
+        }
+        guard hasAny else { return .invalid }
+        return MarkupRegion.checked(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+      }
+
+      func named(by tag: Tag, surface: Surface, nsScopes: [NamespaceScope]) -> Named {
+        guard tag.kind != .close else { return .nothing }
+        let attributes = MarkupRegion.attributes(of: tag, in: text)
+        if let bbox = MarkupRegion.value(of: "bbox", in: attributes) {
+          guard let bbox, let box = MarkupRegion.numbers(bbox.bytes), box.count == 4 else { return .invalid }
+          let named = MarkupRegion.checked(x: box[0], y: box[1], width: box[2], height: box[3])
+          guard case .region(let region) = named else { return named }
+          return .region(
+            MarkupRegion(
+              x: region.x, y: region.y, width: region.width, height: region.height, valueStart: bbox.start,
+              valueEnd: bbox.start + bbox.bytes.count))
+        }
+        if let facs = MarkupRegion.value(of: "facs", in: attributes) {
+          guard let facs else { return .nothing }
+          let ids = MarkupRegion.fragmentIdentifiersBytes(in: facs.bytes)
+          guard !ids.isEmpty else { return .nothing }
+          return referencedPointers(ids)
+        }
+        guard MarkupRegion.isTEITag(tag, localName: "zone", in: text, nsScopes: nsScopes) else { return .nothing }
+        if case .some(let own) = MarkupRegion.written(attributes, surface: surface) {
+          return MarkupRegion.editable(own, attributes, in: text)
+        }
+        for name in ["sameAs", "corresp"] as [StaticString] {
+          if let target = MarkupRegion.value(of: name, in: attributes), let target {
+            let ids = MarkupRegion.fragmentIdentifiersBytes(in: target.bytes)
+            if !ids.isEmpty {
+              let found = referencedPointers(ids)
+              if case .region = found { return found }
+            }
+          }
+        }
+        if let id = MarkupRegion.value(of: "xml:id", in: attributes), let id {
+          let decodedID = MarkupRegion.decodeXMLEntities(id.bytes)
+          let listed = zoneLookup(decodedID)
+          if case .region = listed { return listed }
+        }
+        return .invalid
+      }
+
+      func region(at caret: Int) -> MarkupRegion? {
+        var stack: [(tag: Tag, nsScopes: [NamespaceScope])] = []
+        var surfaces: [(depth: Int, surface: Surface)] = []
+        var nsScopes: [NamespaceScope] = []
+        var candidates: [(tag: Tag, depth: Int, nsScopes: [NamespaceScope])] = []
+        var onTag = false
+        for tag in tags {
+          if caret >= tag.start && caret <= tag.end + 1 {
+            switch tag.kind {
+            case .open, .empty:
+              var tagScopes = nsScopes
+              if let pushed = MarkupRegion.namespaceScope(
+                depth: stack.count, attributes: MarkupRegion.attributes(of: tag, in: text))
+              {
+                tagScopes.append(pushed)
+              }
+              candidates = [(tag, stack.count, tagScopes)]
+              var k = stack.count - 1
+              while k >= 0 {
+                candidates.append((stack[k].tag, k, stack[k].nsScopes))
+                k -= 1
+              }
+            case .close:
+              let top = stack.lastIndex(where: { MarkupRegion.sameName($0.tag, tag, in: text) }) ?? (stack.count - 1)
+              var k = top
+              while k >= 0 {
+                candidates.append((stack[k].tag, k, stack[k].nsScopes))
+                k -= 1
+              }
+            }
+            onTag = true
+            break
+          }
+          if tag.start >= caret { break }
+          switch tag.kind {
+          case .open:
+            let depth = stack.count
+            let attributes = MarkupRegion.attributes(of: tag, in: text)
+            let pushedNS = MarkupRegion.namespaceScope(depth: depth, attributes: attributes)
+            if let pushedNS { nsScopes.append(pushedNS) }
+            stack.append((tag, nsScopes))
+            if MarkupRegion.isTEITag(tag, localName: "surface", in: text, nsScopes: nsScopes) {
+              surfaces.append((depth, MarkupRegion.parseSurface(of: attributes)))
+            }
+          case .empty: break
+          case .close:
+            if let index = stack.lastIndex(where: { MarkupRegion.sameName($0.tag, tag, in: text) }) {
+              stack.removeSubrange(index..<stack.count)
+              while let last = surfaces.last, last.depth >= index {
+                surfaces.removeLast()
+              }
+              while let last = nsScopes.last, last.depth >= index {
+                nsScopes.removeLast()
+              }
+            }
+          }
+        }
+        if !onTag {
+          var k = stack.count - 1
+          while k >= 0 {
+            candidates.append((stack[k].tag, k, stack[k].nsScopes))
+            k -= 1
+          }
+        }
+        for candidate in candidates {
+          let surface = MarkupRegion.enclosingSurface(forDepth: candidate.depth, in: surfaces)
+          switch named(by: candidate.tag, surface: surface, nsScopes: candidate.nsScopes) {
+          case .nothing: continue
+          case .invalid: return nil
+          case .region(let region): return region
+          }
+        }
+        return nil
+      }
+    }
+
     /// `zones`: "id x y w h" in the 0–1000 space, one a ";" (`TEIView`'s
     /// `data-zones` on a page).
     static func at(_ text: [UInt8], caret: Int, zones: String) -> MarkupRegion? {
-      // The zones written in the code first, as they stand while edited
-      // (user, 2026-10-16), then the page's.
-      let written = writtenZones(text)
-      let zones = stringIsEmpty(written) ? zones : stringJoin([written, zones], separator: ";")
-      var stack: [Tag] = []
-      var surfaces: [(depth: Int, surface: Surface)] = []
-      var candidates: [(tag: Tag, depth: Int)] = []
-      var onTag = false
-      for tag in tags(text) {
-        // Touching a tag, either side of it, is being on it.
-        if caret >= tag.start && caret <= tag.end + 1 {
-          switch tag.kind {
-          case .open, .empty:
-            candidates = [(tag, stack.count)]
-            var k = stack.count - 1
-            while k >= 0 {
-              candidates.append((stack[k], k))
-              k -= 1
-            }
-          case .close:
-            let top = stack.lastIndex(where: { sameName($0, tag, in: text) }) ?? (stack.count - 1)
-            var k = top
-            while k >= 0 {
-              candidates.append((stack[k], k))
-              k -= 1
-            }
-          }
-          onTag = true
-          break
-        }
-        if tag.start >= caret { break }
-        switch tag.kind {
-        case .open:
-          let depth = stack.count
-          stack.append(tag)
-          if isTag(tag, named: "surface", in: text) {
-            surfaces.append((depth, parseSurface(of: tag, in: text)))
-          }
-        case .empty: break
-        case .close:
-          if let index = stack.lastIndex(where: { sameName($0, tag, in: text) }) {
-            stack.removeSubrange(index..<stack.count)
-            while let last = surfaces.last, last.depth >= index {
-              surfaces.removeLast()
-            }
-          }
-        }
-      }
-      if !onTag {
-        var k = stack.count - 1
-        while k >= 0 {
-          candidates.append((stack[k], k))
-          k -= 1
-        }
-      }
-      for candidate in candidates {
-        let surface = enclosingSurface(forDepth: candidate.depth, in: surfaces)
-        switch named(by: candidate.tag, in: text, zones: zones, surface: surface) {
-        case .nothing: continue
-        case .invalid: return nil
-        case .region(let region): return region
-        }
-      }
-      return nil
+      DocumentIndex(text, zones: zones).region(at: caret)
     }
 
     // MARK: - Surface coordinate system
@@ -500,7 +940,10 @@
     }
 
     static func parseSurface(of tag: Tag, in text: [UInt8]) -> Surface {
-      let attributes = self.attributes(of: tag, in: text)
+      parseSurface(of: attributes(of: tag, in: text))
+    }
+
+    static func parseSurface(of attributes: [(name: [UInt8], value: Value?)]) -> Surface {
       let ulxAttr = value(of: "ulx", in: attributes)
       let ulyAttr = value(of: "uly", in: attributes)
       let lrxAttr = value(of: "lrx", in: attributes)
@@ -871,10 +1314,11 @@
 
     /// Decodes XML entities and splits a TEI pointer list (`facs`, `sameAs`,
     /// `corresp`) on ASCII whitespace, returning unique non-empty `#id`
-    /// fragment identifiers in order.
-    static func fragmentIdentifiers(in rawBytes: [UInt8]) -> [String] {
+    /// UTF-8 byte identifiers in order using an O(1) `ByteSet` (`F168`).
+    static func fragmentIdentifiersBytes(in rawBytes: [UInt8]) -> [[UInt8]] {
       let decoded = decodeXMLEntities(rawBytes)
-      var ids: [String] = []
+      var ids: [[UInt8]] = []
+      var seen = ByteSet()
       let count = decoded.count
       var i = 0
       while i < count {
@@ -883,43 +1327,26 @@
         while i < count, !isSpace(decoded[i]) { i += 1 }
         let len = i - start
         guard len > 1, decoded[start] == 35 else { continue }  // "#"
-        let id = String(decoding: decoded[(start + 1)..<i], as: UTF8.self)
-        if !ids.contains(where: { stringEquals($0, id) }) {
+        let id = Array(decoded[(start + 1)..<i])
+        if seen.insert(id) {
           ids.append(id)
         }
       }
       return ids
     }
 
-    /// Resolves one or more `#id` pointers: a single pointer resolves to its
-    /// zone (editable when defined in the document); multiple pointers resolve
-    /// to a non-editable bounding union of all resolvable target zones.
+    /// Decodes XML entities and splits a TEI pointer list (`facs`, `sameAs`,
+    /// `corresp`) on ASCII whitespace, returning unique non-empty `#id`
+    /// fragment identifiers in order.
+    static func fragmentIdentifiers(in rawBytes: [UInt8]) -> [String] {
+      fragmentIdentifiersBytes(in: rawBytes).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// Resolves one or more `#id` pointers using a single `DocumentIndex` scan (`F168`):
+    /// a single pointer resolves to its zone (editable when defined in the document);
+    /// multiple pointers resolve to a non-editable bounding union of all resolvable targets.
     static func referencedPointers(_ ids: [String], in text: [UInt8], zones: String) -> Named {
-      guard !ids.isEmpty else { return .nothing }
-      if ids.count == 1 {
-        return referenced(ids[0], in: text, zones: zones)
-      }
-      var regions: [MarkupRegion] = []
-      for id in ids {
-        if case .region(let region) = referenced(id, in: text, zones: zones) {
-          regions.append(region)
-        }
-      }
-      guard !regions.isEmpty else { return .invalid }
-      var minX = regions[0].x
-      var minY = regions[0].y
-      var maxX = regions[0].x + regions[0].width
-      var maxY = regions[0].y + regions[0].height
-      var index = 1
-      while index < regions.count {
-        let region = regions[index]
-        minX = min(minX, region.x)
-        minY = min(minY, region.y)
-        maxX = max(maxX, region.x + region.width)
-        maxY = max(maxY, region.y + region.height)
-        index += 1
-      }
-      return checked(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+      DocumentIndex(text, zones: zones).referencedPointers(ids.map { Array($0.utf8) })
     }
 
     /// A zone written plainly is editable on the scan where its corners
@@ -952,35 +1379,7 @@
     /// where it stands (a facsimile's zone in the same document); else the
     /// page's listed one, shown.
     static func referenced(_ id: String, in text: [UInt8], zones: String) -> Named {
-      var stack: [Tag] = []
-      var surfaces: [(depth: Int, surface: Surface)] = []
-      for tag in tags(text) {
-        if tag.kind == .close {
-          if let index = stack.lastIndex(where: { sameName($0, tag, in: text) }) {
-            stack.removeSubrange(index..<stack.count)
-            while let last = surfaces.last, last.depth >= index {
-              surfaces.removeLast()
-            }
-          }
-          continue
-        }
-        let currentSurface = surfaces.last?.surface ?? .standard
-        if tag.kind == .open {
-          let depth = stack.count
-          stack.append(tag)
-          if isTag(tag, named: "surface", in: text) {
-            surfaces.append((depth, parseSurface(of: tag, in: text)))
-          }
-        }
-        guard isTag(tag, named: "zone", in: text) else { continue }
-        let attributes = self.attributes(of: tag, in: text)
-        guard let own = value(of: "xml:id", in: attributes), let own,
-          stringEquals(String(decoding: decodeXMLEntities(own.bytes), as: UTF8.self), id),
-          case .some(let geometry) = written(attributes, surface: currentSurface)
-        else { continue }
-        return editable(geometry, attributes, in: text)
-      }
-      return zone(id, in: zones)
+      DocumentIndex(text, zones: zones).zoneLookup(Array(id.utf8))
     }
 
     /// Where a zone's four corner values stand when it writes `ulx uly lrx
@@ -1059,6 +1458,7 @@
           normalizedPoints.append(ny)
           index += 2
         }
+        guard isValidRawPolygon(rawValues, in: surface) else { return .invalid }
         return checkedOnSurface(
           left: left, top: top, right: right, bottom: bottom, surface: surface, surfaceW: surfaceW,
           surfaceH: surfaceH, points: normalizedPoints, rawPoints: rawValues)
@@ -1095,39 +1495,9 @@
     }
 
     /// The zones the code writes, each with an id and a region: "id x y w h"
-    /// a ";", as a page's `data-zones` lists them.
+    /// a ";", as a page's `data-zones` lists them (`F168`, `F169`).
     static func writtenZones(_ text: [UInt8]) -> String {
-      var entries: [String] = []
-      var stack: [Tag] = []
-      var surfaces: [(depth: Int, surface: Surface)] = []
-      for tag in tags(text) {
-        if tag.kind == .close {
-          if let index = stack.lastIndex(where: { sameName($0, tag, in: text) }) {
-            stack.removeSubrange(index..<stack.count)
-            while let last = surfaces.last, last.depth >= index {
-              surfaces.removeLast()
-            }
-          }
-          continue
-        }
-        let currentSurface = surfaces.last?.surface ?? .standard
-        if tag.kind == .open {
-          let depth = stack.count
-          stack.append(tag)
-          if isTag(tag, named: "surface", in: text) {
-            surfaces.append((depth, parseSurface(of: tag, in: text)))
-          }
-        }
-        guard isTag(tag, named: "zone", in: text) else { continue }
-        let attributes = self.attributes(of: tag, in: text)
-        guard let id = value(of: "xml:id", in: attributes), let id, !id.bytes.isEmpty,
-          case .some(.region(let region)) = written(attributes, surface: currentSurface)
-        else { continue }
-        entries.append(stringJoin(
-          [String(decoding: decodeXMLEntities(id.bytes), as: UTF8.self), intToString(region.x), intToString(region.y),
-           intToString(region.width), intToString(region.height)], separator: " "))
-      }
-      return stringJoin(entries, separator: ";")
+      stringJoin(DocumentIndex(text).writtenZoneEntries, separator: ";")
     }
 
     /// A box inside the image, of some size; anything else names nothing.

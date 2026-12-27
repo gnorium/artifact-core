@@ -52,11 +52,22 @@ Then add it to your target dependencies:
 ```swift
 import ArtifactCore
 
-// Fetch and render an artifact manifest
-ArtifactView(manifestURL: "https://iiif.folger.edu/manifest/First_Folio/manifest.json")
+// Render an artifact viewer backed by a compact viewer manifest endpoint
+// (`{"label":…,"canvases":[{"id":…,"w":…,"h":…,"l":…}]}`), not a raw IIIF
+// Presentation manifest URL.
+ArtifactView(manifestURL: "/testaments/manifest?url=https://example.org/manifest.json") {
+  // Optional markup panes paired with each canvas by `data-service-id`.
+} canvas: {
+  // Optional SSR canvas views paired with each canvas by `data-service-id`.
+}
 ```
 
-For client-side WASM hydration, call `ArtifactView.hydrate()` after the server renders the container.
+Compact manifest canvas entries follow three shapes:
+- IIIF Image API service: `{"id":"https://example.org/iiif/p1","w":2000,"h":3000,"l":"1r"}`
+- Plain painting image (no `info.json` requests): `{"id":"https://example.org/files/foo.jpg","w":1200,"h":1800,"l":"Plate 1","imgs":["https://example.org/files/foo.jpg"],"live":false}`
+- Media-less / blank canvas: `{"id":"https://example.org/canvas/c3","w":1000,"h":1500,"l":"Blank","blank":true}`
+
+For client-side WASM hydration, call `ArtifactHydration.hydrateIfPresent()` (or `ArtifactHydration.hydrate(in: root)`) after the server renders the container.
 
 ## License
 

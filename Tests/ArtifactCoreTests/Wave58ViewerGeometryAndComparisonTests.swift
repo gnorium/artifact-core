@@ -1,0 +1,489 @@
+import DOMBuilder
+import HTMLBuilder
+import XCTest
+
+@testable import ArtifactCore
+
+/// Wave 58 WP-58N regression coverage for Findings F147, F156, F158, and F160–F176:
+/// - F147 / F156 / F158: Non-live/blank canvas metadata, permanent manifest schema
+///   classification, and archive-copy preservation.
+/// - F160: Overflow-safe `startCanvas: Int.max` clamping before 1-based conversion.
+/// - F161 / F162: Explicit `(pageIndex, serviceID, occurrence)` pane matching with
+///   zero cross-canvas misattribution and repeated-service disambiguation.
+/// - F163: `ArtifactNavigationTarget` parsing and resolution for pending mid-load events.
+/// - F164: `ViewerZoom.Surface.refitPreservingRegion` retains pan across fullscreen transitions.
+/// - F165: Degenerate/collinear polygon rejection before mutating or committing edits.
+/// - F167: `MarkupRegion.isSame(as:)` tracks editability and source-span identity.
+/// - F168: UTF-8 byte-keyed `DocumentIndex`, `ByteMap`, and `ByteSet` (NFC/NFD distinct, O(1)).
+/// - F169: Namespace-qualified `tei:surface` and `tei:zone` resolution & non-TEI rejection.
+/// - F170: `BidiRunMeasurement` RTL/bidi detection and visual client-rect unioning.
+/// - F171: `ArtifactComparison.columnKey` honors `data-tei-column` identity.
+/// - F172: Strict transitive visual-row comparator on `(0,2), (0.4,1), (0.8,0)`.
+/// - F173: Single-pass partition grouping, reverse-pass `lastLinesStart`, and prep budgets.
+/// - F174: Ordered interval / spatial window binary-search helpers.
+/// - F175: Rule color fingerprinting and `currentColor` resolution.
+/// - F176: Strict `< 1.5` px visual-comparison equality threshold.
+final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
+  private func elements(in node: DOM.Node) -> [DOM.Element] {
+    guard let element = node as? DOM.Element else { return [] }
+    return [element] + element.children.flatMap { elements(in: $0) }
+  }
+
+  private func attribute(_ name: String, of element: DOM.Element) -> String? {
+    element.attributes.first { $0.0 == name }?.1
+  }
+
+  // MARK: - F147 & F158: Non-live direct images & blank canvases
+
+  func testManifestDistinguishesNonLiveDirectImagesAndBlankCanvases() {
+    let manifest = ArtifactManifest.parse(
+      #"{"canvases":[{"id":"https://example.org/files/foo.jpg","w":1200,"h":1800,"l":"Plate 1","imgs":["https://example.org/files/foo.jpg"],"live":false},{"id":"https://example.org/canvas/c3","w":1000,"h":1500,"l":"Blank","blank":true},{"id":"https://example.org/a","w":800,"h":1200,"l":"Archived","imgs":["https://archive.example/a.jpg","https://archive.example/b.jpg"],"live":false}]}"#
+    )
+    XCTAssertEqual(manifest.pages.count, 3)
+    XCTAssertFalse(manifest.pages[0].live)
+    XCTAssertEqual(manifest.pages[0].images, ["https://example.org/files/foo.jpg"])
+    XCTAssertTrue(manifest.pages[1].blank)
+    XCTAssertEqual(manifest.pages[2].images, ["https://archive.example/a.jpg", "https://archive.example/b.jpg"])
+    XCTAssertFalse(manifest.pages[2].live)
+  }
+
+  // MARK: - F156: Permanent schema errors halt retries
+
+  func testManifestSchemaClassifiesPermanentErrorsApartFromTransientFailures() {
+    // Transient / retryable payloads.
+    XCTAssertFalse(ArtifactManifestSchema.isPermanentSchemaError(nil))
+    XCTAssertFalse(
+      ArtifactManifestSchema.isPermanentSchemaError(
+        #"{"canvases":[],"error":"The source URL took too long.","unread":true}"#))
+    XCTAssertFalse(ArtifactManifestSchema.isPermanentSchemaError(#"{"error":"Network error"}"#))
+    // Valid settled payloads.
+    XCTAssertFalse(ArtifactManifestSchema.isPermanentSchemaError(#"{"canvases":[]}"#))
+    XCTAssertFalse(
+      ArtifactManifestSchema.isPermanentSchemaError(
+        #"{"canvases":[{"id":"https://h/i1","w":400,"h":600}]}"#))
+    // Permanent malformed/schema errors.
+    XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError(""))
+    XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError("   "))
+    XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError("null"))
+    XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError("<html>500</html>"))
+    XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError("[]"))
+    XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError(#"{"label":"Missing canvases"}"#))
+    XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError(#"{"canvases":"oops"}"#))
+    XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError(#"{"canvases":{}}"#))
+    XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError(#"{"canvases":["#))
+  }
+
+  // MARK: - F160: Overflow-safe startCanvas clamping
+
+  func testStartCanvasIntMaxNeverOverflowsDuringRendering() throws {
+    XCTAssertEqual(ArtifactPageInput.clampedStartCanvas(Int.max, pageCount: 2), 1)
+    XCTAssertEqual(ArtifactPageInput.clampedStartCanvas(Int.max, pageCount: nil), Int.max - 1)
+    XCTAssertEqual(ArtifactPageInput.clampedStartCanvas(-5, pageCount: 2), 0)
+    XCTAssertEqual(ArtifactPageInput.clampedStartCanvas(nil, pageCount: 2), 0)
+
+    let known = try XCTUnwrap(
+      ArtifactView(
+        manifestURL: "/testaments/manifest?url=x",
+        startCanvas: Int.max,
+        pageCount: 2,
+        markupFollowsCanvas: true,
+        markupFrames: [1, 2],
+        markup: { div { "Page" }.data("service-id", "https://h/i1") },
+        canvas: { FrameView(serviceID: "https://h/i1", active: true) }
+      ).build() as? DOM.Element)
+    XCTAssertEqual(attribute("data-current-frame-index", of: known), "1")
+    XCTAssertEqual(attribute("data-markup-shown", of: known), "true")
+    let input = try XCTUnwrap(
+      elements(in: known).first { (attribute("class", of: $0) ?? "").contains("page-box") })
+    XCTAssertEqual(attribute("value", of: input), "2")
+
+    let unknown = try XCTUnwrap(
+      ArtifactView(
+        manifestURL: "/testaments/manifest?url=x",
+        startCanvas: Int.max,
+        markup: { div { "Page" }.data("service-id", "https://h/i1") },
+        canvas: { FrameView(serviceID: "https://h/i1", active: true) }
+      ).build() as? DOM.Element)
+    XCTAssertEqual(attribute("data-current-frame-index", of: unknown), String(Int.max - 1))
+  }
+
+  // MARK: - F161: Missing transcription never displays another canvas's text
+
+  func testMissingTranscriptionNeverFallsBackPositionallyToMismatchedService() {
+    let services = ["A", "B", "C"]
+    let panes = [
+      ArtifactPaneMatcher.PaneIdentity(position: 0, serviceID: "A", pageIndex: nil, occurrence: nil),
+      ArtifactPaneMatcher.PaneIdentity(position: 1, serviceID: "C", pageIndex: nil, occurrence: nil),
+    ]
+    XCTAssertEqual(
+      ArtifactPaneMatcher.matchPane(
+        targetIndex: 0, targetService: "A", serviceIDs: services, panes: panes, windowed: false),
+      0)
+    // Canvas B must remain unmatched rather than selecting pane 1 (service C).
+    XCTAssertNil(
+      ArtifactPaneMatcher.matchPane(
+        targetIndex: 1, targetService: "B", serviceIDs: services, panes: panes, windowed: false))
+    XCTAssertEqual(
+      ArtifactPaneMatcher.matchPane(
+        targetIndex: 2, targetService: "C", serviceIDs: services, panes: panes, windowed: false),
+      1)
+
+    // Positional fallback IS allowed when pane identity is genuinely absent (empty serviceID).
+    let unidentified = [
+      ArtifactPaneMatcher.PaneIdentity(position: 0, serviceID: "", pageIndex: nil, occurrence: nil),
+      ArtifactPaneMatcher.PaneIdentity(position: 1, serviceID: "", pageIndex: nil, occurrence: nil),
+    ]
+    XCTAssertEqual(
+      ArtifactPaneMatcher.matchPane(
+        targetIndex: 1, targetService: "B", serviceIDs: services, panes: unidentified, windowed: false),
+      1)
+  }
+
+  // MARK: - F162: Repeated service IDs disambiguated by occurrence and index
+
+  func testRepeatedServiceIDsMatchDistinctOccurrencesAndNeverAliasCanvasZero() {
+    let services = ["S", "X", "S"]
+    XCTAssertEqual(ArtifactPaneMatcher.occurrenceOf(service: "S", atIndex: 0, in: services), 0)
+    XCTAssertEqual(ArtifactPaneMatcher.occurrenceOf(service: "S", atIndex: 2, in: services), 1)
+    XCTAssertEqual(ArtifactPaneMatcher.frameIndex(ofService: "S", in: services, occurrence: 0), 0)
+    XCTAssertEqual(ArtifactPaneMatcher.frameIndex(ofService: "S", in: services, occurrence: 1), 2)
+    XCTAssertNil(ArtifactPaneMatcher.frameIndex(ofService: "S", in: services, occurrence: 2))
+
+    let panes = [
+      ArtifactPaneMatcher.PaneIdentity(position: 0, serviceID: "S", pageIndex: nil, occurrence: nil),
+      ArtifactPaneMatcher.PaneIdentity(position: 1, serviceID: "S", pageIndex: nil, occurrence: nil),
+    ]
+    XCTAssertEqual(
+      ArtifactPaneMatcher.matchPane(
+        targetIndex: 0, targetService: "S", serviceIDs: services, panes: panes, windowed: false),
+      0)
+    XCTAssertEqual(
+      ArtifactPaneMatcher.matchPane(
+        targetIndex: 2, targetService: "S", serviceIDs: services, panes: panes, windowed: false),
+      1)
+    XCTAssertEqual(
+      ArtifactPaneMatcher.canvasIndex(for: panes[0], occurrence: 0, in: services, windowed: false), 0)
+    XCTAssertEqual(
+      ArtifactPaneMatcher.canvasIndex(for: panes[1], occurrence: 1, in: services, windowed: false), 2)
+
+    // Only one pane for repeated service S -> second canvas (index 2) stays unmatched.
+    let singlePane = [
+      ArtifactPaneMatcher.PaneIdentity(position: 0, serviceID: "S", pageIndex: nil, occurrence: nil)
+    ]
+    XCTAssertNil(
+      ArtifactPaneMatcher.matchPane(
+        targetIndex: 2, targetService: "S", serviceIDs: services, panes: singlePane, windowed: false))
+  }
+
+  // MARK: - F163: Pending navigation target parsing & resolution
+
+  func testNavigationTargetParsesPlainServiceAndStructuredJSON() throws {
+    let plain = try XCTUnwrap(ArtifactNavigationTarget.parse("https://h/i2", requestedAtGeneration: 3))
+    XCTAssertEqual(plain.serviceID, "https://h/i2")
+    XCTAssertNil(plain.occurrence)
+    XCTAssertNil(plain.canvasIndex)
+    XCTAssertEqual(plain.requestedAtGeneration, 3)
+
+    let json = try XCTUnwrap(
+      ArtifactNavigationTarget.parse(
+        #"{"service":"S","canvasIndex":2,"occurrence":1}"#, requestedAtGeneration: 7))
+    XCTAssertEqual(json.serviceID, "S")
+    XCTAssertEqual(json.canvasIndex, 2)
+    XCTAssertEqual(json.occurrence, 1)
+    XCTAssertEqual(ArtifactPaneMatcher.resolveNavigationTarget(json, in: ["S", "X", "S"]), 2)
+
+    let occOnly = try XCTUnwrap(
+      ArtifactNavigationTarget.parse(#"{"service":"S","occurrence":1}"#))
+    XCTAssertEqual(ArtifactPaneMatcher.resolveNavigationTarget(occOnly, in: ["S", "X", "S"]), 2)
+
+    XCTAssertNil(ArtifactNavigationTarget.parse("   "))
+    XCTAssertNil(ArtifactNavigationTarget.parse("{}"))
+  }
+
+  // MARK: - F164: Fullscreen refit preserves pan position
+
+  func testRefitPreservingRegionRetainsQuarterPanWithoutRecentering() throws {
+    var surface = ViewerZoom.Surface()
+    surface.frameWidth = 2000
+    surface.frameHeight = 2000
+    let initialFit = ViewerZoom.Surface.fit(
+      frameWidth: 2000, frameHeight: 2000, viewportWidth: 400, viewportHeight: 400)
+    surface.lay(viewportWidth: 400, viewportHeight: 400, fit: initialFit, scale: 3.0)
+    let target = ViewerZoom.Region(centerX: 0.25, centerY: 0.25, scale: 3.0, maxScale: 5.0)
+    surface.show(region: target)
+    let captured = try XCTUnwrap(surface.region)
+    XCTAssertEqual(captured.centerX, 0.25, accuracy: 1e-6)
+    XCTAssertEqual(captured.centerY, 0.25, accuracy: 1e-6)
+
+    // Enter fullscreen (1200x900) preserving captured normalized viewport.
+    let fsFit = ViewerZoom.Surface.fit(
+      frameWidth: 2000, frameHeight: 2000, viewportWidth: 1200, viewportHeight: 900)
+    surface.refitPreservingRegion(
+      captured, viewportWidth: 1200, viewportHeight: 900, fit: fsFit, fallbackScale: nil)
+    let afterEnter = try XCTUnwrap(surface.region)
+    XCTAssertEqual(afterEnter.centerX, 0.25, accuracy: 1e-3)
+    XCTAssertEqual(afterEnter.centerY, 0.25, accuracy: 1e-3)
+    XCTAssertNotEqual(afterEnter.centerX, 0.5)
+
+    // Exit fullscreen back to 400x400 preserving region.
+    surface.refitPreservingRegion(
+      afterEnter, viewportWidth: 400, viewportHeight: 400, fit: initialFit, fallbackScale: nil)
+    let afterExit = try XCTUnwrap(surface.region)
+    XCTAssertEqual(afterExit.centerX, 0.25, accuracy: 1e-3)
+    XCTAssertEqual(afterExit.centerY, 0.25, accuracy: 1e-3)
+  }
+
+  // MARK: - F165: Collapsed / collinear polygon rejection
+
+  func testCollapsedAndCollinearPolygonsAreRejectedBeforeWriting() throws {
+    XCTAssertFalse(MarkupRegion.isValidPolygon([0, 0, 0, 50, 0, 100]))
+    XCTAssertFalse(MarkupRegion.isValidPolygon([0, 0, 50, 0, 100, 0]))
+    XCTAssertFalse(MarkupRegion.isValidPolygon([0, 0, 50, 50, 100, 100]))
+    XCTAssertNil(MarkupRegion.box(around: [0, 0, 0, 50, 0, 100]))
+    XCTAssertNil(MarkupRegion.box(around: [0, 0, 50, 50, 100, 100]))
+    XCTAssertTrue(MarkupRegion.isValidPolygon([0, 0, 1000, 0, 500, 1]))
+    XCTAssertNotNil(MarkupRegion.box(around: [0, 0, 1000, 0, 500, 1]))
+
+    // Parsing a diagonal collinear <zone points="..."> rejects it as invalid.
+    let collinearXML = Array(#"<zone xml:id="bad" points="0,0 50,50 100,100"/>"#.utf8)
+    XCTAssertNil(MarkupRegion.at(collinearXML, caret: 10, zones: ""))
+
+    // Dragging a vertex of a valid triangle onto the line of the other two fails validation.
+    let validXML = Array(#"<zone xml:id="tri" points="0,0 100,0 0,100"/>"#.utf8)
+    let region = try XCTUnwrap(MarkupRegion.at(validXML, caret: 10, zones: ""))
+    XCTAssertNil(region.validatedWriting(vertex: 2, toX: 50, y: 0))
+    XCTAssertNil(region.validatedWriting(vertex: 1, toX: 0, y: 50))
+    XCTAssertEqual(region.validatedWriting(vertex: 2, toX: 100, y: 100), "0,0 100,0 100,100")
+
+    // Scaling a polygon to zero width/height fails validation.
+    XCTAssertNil(region.validatedWriting(x: 10, y: 10, width: 0, height: 10))
+  }
+
+  // MARK: - F167: Editability and source-span identity in region equality
+
+  func testRegionEqualityTracksEditabilityAndSourceSpanIdentity() {
+    let editableA = MarkupRegion(x: 10, y: 20, width: 100, height: 50, valueStart: 20, valueEnd: 35, quote: 34)
+    let readOnlyA = MarkupRegion(x: 10, y: 20, width: 100, height: 50, valueStart: -1, valueEnd: -1, quote: 0)
+    let editableB = MarkupRegion(x: 10, y: 20, width: 100, height: 50, valueStart: 80, valueEnd: 95, quote: 34)
+    let singleQuoteA = MarkupRegion(x: 10, y: 20, width: 100, height: 50, valueStart: 20, valueEnd: 35, quote: 39)
+
+    XCTAssertTrue(editableA.isSame(as: editableA))
+    XCTAssertFalse(editableA.isSame(as: readOnlyA))
+    XCTAssertFalse(editableA.isSame(as: editableB))
+    XCTAssertFalse(editableA.isSame(as: singleQuoteA))
+  }
+
+  // MARK: - F168: UTF-8 byte-keyed DocumentIndex, ByteMap & ByteSet
+
+  func testDocumentIndexResolvesManyZonesInSingleScanAndPreservesUTF8Exactness() throws {
+    var parts: [String] = ["<facsimile><surface ulx=\"0\" uly=\"0\" lrx=\"1000\" lry=\"1000\">"]
+    var refs: [String] = []
+    for i in 0..<200 {
+      parts.append("<zone xml:id=\"z\(i)\" ulx=\"\(i * 2)\" uly=\"\(i * 2)\" lrx=\"\(i * 2 + 10)\" lry=\"\(i * 2 + 10)\"/>")
+      refs.append("#z\(i)")
+      if i % 4 == 0 { refs.append("#z\(i)") }  // duplicates
+    }
+    let wTag = "<w facs=\"\(refs.joined(separator: " "))\">word</w>"
+    parts.append("</surface></facsimile>")
+    parts.append(wTag)
+    let xml = Array(parts.joined().utf8)
+    let index = MarkupRegion.DocumentIndex(xml)
+    let caret = xml.count - wTag.utf8.count + 2
+    let found = try XCTUnwrap(index.region(at: caret))
+    XCTAssertEqual(found.x, 0)
+    XCTAssertEqual(found.y, 0)
+    XCTAssertEqual(found.width, 408)
+    XCTAssertEqual(found.height, 408)
+
+    // Exact UTF-8 distinction: NFC "é" vs NFD "e\u{0301}".
+    let nfc = Array("é".utf8)
+    let nfd = Array("e\u{0301}".utf8)
+    var map = MarkupRegion.ByteMap<Int>()
+    map.insertIfAbsent(nfc, value: 1)
+    map.insertIfAbsent(nfd, value: 2)
+    XCTAssertEqual(map.value(for: nfc), 1)
+    XCTAssertEqual(map.value(for: nfd), 2)
+    XCTAssertEqual(map.count, 2)
+
+    let dedup = MarkupRegion.fragmentIdentifiersBytes(in: Array("#a #b #a #c #b".utf8))
+    XCTAssertEqual(dedup.map { String(decoding: $0, as: UTF8.self) }, ["a", "b", "c"])
+  }
+
+  // MARK: - F169: Namespace-qualified tei:surface and tei:zone
+
+  func testNamespaceQualifiedTEISurfaceAndZoneAreEditableAndNonTEIIgnored() throws {
+    let teiDoc =
+      #"<tei:TEI xmlns:tei="http://www.tei-c.org/ns/1.0"><tei:facsimile><tei:surface ulx="0" uly="0" lrx="2000" lry="3000"><tei:zone xml:id="z1" ulx="200" uly="300" lrx="1000" lry="1500"/></tei:surface></tei:facsimile><tei:text><tei:body><tei:w facs="#z1">hi</tei:w></tei:body></tei:text></tei:TEI>"#
+    let bytes = Array(teiDoc.utf8)
+    let zoneCaret = try XCTUnwrap(teiDoc.range(of: "<tei:zone")).lowerBound
+    let zoneOffset = teiDoc[..<zoneCaret].utf8.count + 2
+    let zoneRegion = try XCTUnwrap(MarkupRegion.at(bytes, caret: zoneOffset, zones: ""))
+    XCTAssertEqual(zoneRegion.x, 100)
+    XCTAssertEqual(zoneRegion.y, 100)
+    XCTAssertEqual(zoneRegion.width, 400)
+    XCTAssertEqual(zoneRegion.height, 400)
+    XCTAssertTrue(zoneRegion.editable)
+    XCTAssertEqual(MarkupRegion.writtenZones(bytes), "z1 100 100 400 400")
+
+    let wordCaret = try XCTUnwrap(teiDoc.range(of: "<tei:w")).lowerBound
+    let wordOffset = teiDoc[..<wordCaret].utf8.count + 2
+    let wordRegion = try XCTUnwrap(MarkupRegion.at(bytes, caret: wordOffset, zones: ""))
+    XCTAssertEqual(wordRegion.x, 100)
+    XCTAssertEqual(wordRegion.width, 400)
+
+    // Non-TEI default namespace must NOT be treated as a TEI zone.
+    let otherDoc = #"<doc xmlns="http://other.example/ns"><zone xml:id="z2" ulx="0" uly="0" lrx="100" lry="100"/></doc>"#
+    let otherBytes = Array(otherDoc.utf8)
+    let otherCaret = try XCTUnwrap(otherDoc.range(of: "<zone")).lowerBound
+    XCTAssertNil(MarkupRegion.at(otherBytes, caret: otherDoc[..<otherCaret].utf8.count + 2, zones: ""))
+  }
+
+  // MARK: - F170: Bidirectional selection visual union
+
+  func testBidiDetectionAndVisualUnionIncludeReorderedRuns() throws {
+    XCTAssertTrue(BidiRunMeasurement.containsBidiOrRTL(Array("abc אבג".utf8)))
+    XCTAssertTrue(BidiRunMeasurement.containsBidiOrRTL(Array("hello مرحبا".utf8)))
+    XCTAssertTrue(BidiRunMeasurement.containsBidiOrRTL(Array("a\u{2067}b\u{2069}".utf8)))
+    XCTAssertFalse(BidiRunMeasurement.containsBidiOrRTL(Array("plain Latin text 123".utf8)))
+
+    let union = try XCTUnwrap(
+      BidiRunMeasurement.visualUnion(of: [
+        InkExtent.MeasuredRect(left: 10, top: 20, right: 40, bottom: 36),
+        InkExtent.MeasuredRect(left: 44, top: 19, right: 98, bottom: 37),
+      ]))
+    XCTAssertEqual(union.left, 10)
+    XCTAssertEqual(union.top, 19)
+    XCTAssertEqual(union.right, 98)
+    XCTAssertEqual(union.bottom, 37)
+  }
+
+  // MARK: - F171: Column identity
+
+  func testComparisonColumnKeyPrefersDataAttributeOverOrdinal() {
+    XCTAssertEqual(ArtifactComparison.columnKey(dataAttribute: "2", fallbackIndex: 0), "2")
+    XCTAssertEqual(ArtifactComparison.columnKey(dataAttribute: "  left ", fallbackIndex: 1), "left")
+    XCTAssertEqual(ArtifactComparison.columnKey(dataAttribute: "", fallbackIndex: 1), "1")
+    XCTAssertEqual(ArtifactComparison.columnKey(dataAttribute: nil, fallbackIndex: 3), "3")
+  }
+
+  // MARK: - F172: Strict transitive visual-row sort comparator
+
+  func testVisualRowComparatorIsStrictWeakOrderOnCyclicToleranceTriple() {
+    let pts: [(top: Double, left: Double, idx: Int)] = [
+      (0.0, 2.0, 0),
+      (0.4, 1.0, 1),
+      (0.8, 0.0, 2),
+      (0.4, 1.0, 3),
+    ]
+    func less(_ a: (top: Double, left: Double, idx: Int), _ b: (top: Double, left: Double, idx: Int)) -> Bool {
+      ArtifactComparison.strictHorizontalLess(
+        topA: a.top, leftA: a.left, indexA: a.idx,
+        topB: b.top, leftB: b.left, indexB: b.idx)
+    }
+    for a in pts {
+      XCTAssertFalse(less(a, a))
+      for b in pts {
+        XCTAssertFalse(less(a, b) && less(b, a))
+        for c in pts {
+          if less(a, b) && less(b, c) {
+            XCTAssertTrue(less(a, c), "Transitivity failed for \(a), \(b), \(c)")
+          }
+        }
+      }
+    }
+  }
+
+  // MARK: - F173: Single-pass partition grouping, reverse lastLinesStart, prep budget
+
+  func testSinglePassPartitionGroupingLastLinesAndPrepBudget() {
+    var rows: [StructureRow] = []
+    var scanLines: [OverlayRegistration.ScanRow] = []
+    for i in 0..<250 {
+      let row = StructureRow(
+        left: 10, top: Double(i * 10), right: 100, bottom: Double(i * 10 + 8),
+        alignment: .justified, em: 10, block: Int32(i), scanBlock: 249 - i)
+      rows.append(row)
+      scanLines.append(OverlayRegistration.ScanRow(box: row, lines: [[10, Double(i * 10), 100, Double(i * 10), 100, Double(i * 10 + 8), 10, Double(i * 10 + 8)]]))
+    }
+    let grouped = StructurePairing.rows(rows)
+    XCTAssertEqual(grouped.count, 250)
+    XCTAssertEqual(grouped.first?.scanBlock, 0)
+    XCTAssertEqual(grouped.last?.scanBlock, 249)
+
+    let groupedScan = OverlayRegistration.scanRows(scanLines, axis: .horizontal)
+    XCTAssertEqual(groupedScan.count, 250)
+    XCTAssertEqual(groupedScan.first?.box.scanBlock, 0)
+
+    let cols = StructurePairing.columns(rows, rightToLeft: true)
+    XCTAssertEqual(cols.count, 250)
+
+    let blockRows = [
+      StructureRow(left: 0, top: 0, right: 100, bottom: 10, alignment: .justified, block: 1),
+      StructureRow(left: 0, top: 12, right: 80, bottom: 22, alignment: .justified, block: 1),
+      StructureRow(left: 0, top: 24, right: 100, bottom: 34, alignment: .justified, block: 2),
+    ]
+    let adjustedLTR = StructurePairing.lastLinesStart(blockRows, rightToLeft: false)
+    XCTAssertEqual(adjustedLTR.map(\.alignment), [.justified, .left, .left])
+    let adjustedRTL = StructurePairing.lastLinesStart(blockRows, rightToLeft: true)
+    XCTAssertEqual(adjustedRTL.map(\.alignment), [.justified, .right, .right])
+
+    XCTAssertFalse(StructurePairing.withinPrepBudget(editionCount: 2000, scanCount: 2000, maxBudget: 1_000_000))
+    var budget = ComparisonBudget(limit: 5)
+    XCTAssertTrue(budget.charge(3))
+    XCTAssertFalse(budget.charge(3))
+    XCTAssertEqual(budget.remaining, 0)
+  }
+
+  // MARK: - F174: Binary-search interval & spatial window helpers
+
+  func testIntervalAndSpatialWindowBinarySearchHelpers() {
+    let prefixMaxBottom = [10.0, 25.0, 25.0, 50.0]
+    XCTAssertEqual(ArtifactComparison.firstCandidateRow(prefixMaxEnds: prefixMaxBottom, position: 0), 0)
+    XCTAssertEqual(ArtifactComparison.firstCandidateRow(prefixMaxEnds: prefixMaxBottom, position: 15), 1)
+    XCTAssertEqual(ArtifactComparison.firstCandidateRow(prefixMaxEnds: prefixMaxBottom, position: 25), 1)
+    XCTAssertEqual(ArtifactComparison.firstCandidateRow(prefixMaxEnds: prefixMaxBottom, position: 51), 4)
+
+    let sorted = [10.0, 20.0, 20.0, 40.0]
+    XCTAssertEqual(ArtifactComparison.lowerBound(sorted, target: 5), 0)
+    XCTAssertEqual(ArtifactComparison.lowerBound(sorted, target: 20), 1)
+    XCTAssertEqual(ArtifactComparison.lowerBound(sorted, target: 25), 3)
+    XCTAssertEqual(ArtifactComparison.lowerBound(sorted, target: 50), 4)
+  }
+
+  // MARK: - F175: Rule color & currentColor resolution
+
+  func testRuleColorFingerprintAndCurrentColorResolution() {
+    XCTAssertEqual(ArtifactRuleComparison.colorProperty, "border-block-start-color")
+    XCTAssertNotEqual(
+      ArtifactRuleComparison.fingerprint(style: "solid", width: "1px", color: "rgb(255, 0, 0)"),
+      ArtifactRuleComparison.fingerprint(style: "solid", width: "1px", color: "rgb(0, 0, 255)"))
+    XCTAssertEqual(
+      ArtifactRuleComparison.resolvePaint("currentColor", currentColor: "rgb(0, 0, 255)"),
+      "rgb(0, 0, 255)")
+    XCTAssertEqual(
+      ArtifactRuleComparison.resolvePaint("CURRENTCOLOR", currentColor: "rgb(12, 34, 56)"),
+      "rgb(12, 34, 56)")
+    XCTAssertEqual(
+      ArtifactRuleComparison.resolvePaint("rgb(1, 2, 3)", currentColor: "rgb(0, 0, 255)"),
+      "rgb(1, 2, 3)")
+  }
+
+  // MARK: - F176: Strict < 1.5 px comparison threshold
+
+  func testGeometryComparisonUsesStrictLessThanOnePointFivePixels() {
+    let base = StructureRow(left: 10, top: 20, right: 110, bottom: 40)
+    let below = StructureRow(left: 11.499, top: 20, right: 110, bottom: 40)
+    let exactLeft = StructureRow(left: 11.5, top: 20, right: 110, bottom: 40)
+    let exactTop = StructureRow(left: 10, top: 21.5, right: 110, bottom: 40)
+    let exactRight = StructureRow(left: 10, top: 20, right: 111.5, bottom: 40)
+    let exactBottom = StructureRow(left: 10, top: 20, right: 110, bottom: 41.5)
+    let nanRow = StructureRow(left: .nan, top: 20, right: 110, bottom: 40)
+
+    XCTAssertTrue(ArtifactComparison.isGeometryClose(base, below))
+    XCTAssertFalse(ArtifactComparison.isGeometryClose(base, exactLeft))
+    XCTAssertFalse(ArtifactComparison.isGeometryClose(base, exactTop))
+    XCTAssertFalse(ArtifactComparison.isGeometryClose(base, exactRight))
+    XCTAssertFalse(ArtifactComparison.isGeometryClose(base, exactBottom))
+    XCTAssertFalse(ArtifactComparison.isGeometryClose(base, nanRow))
+  }
+}

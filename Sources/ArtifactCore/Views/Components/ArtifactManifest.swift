@@ -45,6 +45,14 @@ struct ArtifactManifest {
   var pages: [Page] = []
   var error: String?
   var unread = false
+  /// True when the response payload is permanently invalid (malformed JSON or
+  /// wrong top-level shape such as a raw IIIF Presentation manifest or non-array
+  /// `canvases`), distinguishing permanent schema errors from transient unread
+  /// fetch failures so callers do not enter retry loops (`F156`).
+  var schemaError = false
+
+  /// Whether the reader should retry fetching the manifest later.
+  var isRetryable: Bool { unread && !schemaError }
 
   /// Strict Embedded-safe URL guard for canvas `id` and `imgs` entries before
   /// they reach `window.fetch` or SVG `<image href>`: allows only same-origin
@@ -83,42 +91,82 @@ struct ArtifactManifest {
     ok ? body : nil
   }
 
-  /// Whether a manifest payload may enter the shared cache: strictly 2xx
-  /// and settled (`canvasSwitch != .pending`).
+  /// Whether a manifest payload may enter the shared cache: strictly 2xx,
+  /// settled (`canvasSwitch != .pending`), and free of permanent schema errors.
   static func shouldCacheResponse(ok: Bool, body: String) -> Bool {
     guard let payload = responsePayload(ok: ok, body: body) else { return false }
-    return parse(payload).canvasSwitch != .pending
+    let parsed = parse(payload)
+    return parsed.canvasSwitch != .pending && !parsed.schemaError
   }
 
-  /// No answer at all (`nil`) reads as unread.
+  /// No answer at all (`nil`), empty string, or `"null"` reads as unread.
+  /// Error-only JSON objects (`{"error":"..."}` / `{"unread":true}`) remain
+  /// retryable `.pending`. Malformed JSON or objects missing `canvases` and
+  /// error/unread flags are classified as permanent schema errors (`schemaError = true`).
   static func parse(_ json: String?) -> ArtifactManifest {
     var manifest = ArtifactManifest()
     guard let json else {
       manifest.unread = true
       return manifest
     }
-    // The manifest's free-text label is shown nowhere: the reader has no
-    // title (the page heads it).
-    var canvasesRaw: String?
-    var errorText: String?
-    var unreadFlag = false
-    for (key, raw) in jsonObjectMembers(json) {
-      if stringEquals(key, "canvases") {
-        canvasesRaw = raw
-      } else if stringEquals(key, "error") {
-        errorText = jsonStringLiteral(raw)
-      } else if stringEquals(key, "unread") {
-        unreadFlag = stringEquals(raw, "true")
-      }
-    }
-    // The fetch bridge returns an error-only object on network or JSON
-    // failure. Only an actual canvases array can settle "no images".
-    guard let canvasesRaw, stringStartsWith(canvasesRaw, "[") else {
-      manifest.error = errorText
+    let trimmed = stringTrim(json)
+    if stringIsEmpty(trimmed) || stringEquals(trimmed, "null") {
       manifest.unread = true
       return manifest
     }
-    for entry in jsonArrayElements(canvasesRaw) {
+    guard case .success(let members) = parseJSONObjectMembers(json) else {
+      manifest.error = "Invalid manifest format."
+      manifest.unread = false
+      manifest.schemaError = true
+      return manifest
+    }
+    // The manifest's free-text label is shown nowhere: the reader has no
+    // title (the page heads it).
+    var sawCanvases = false
+    var canvasesRaw: String?
+    var errorText: String?
+    var sawError = false
+    var unreadFlag = false
+    var sawUnread = false
+    for (key, raw) in members {
+      if stringEquals(key, "canvases") {
+        if !sawCanvases {
+          sawCanvases = true
+          canvasesRaw = raw
+        }
+      } else if stringEquals(key, "error") {
+        if !sawError {
+          sawError = true
+          errorText = jsonStringLiteral(raw)
+        }
+      } else if stringEquals(key, "unread") {
+        if !sawUnread {
+          sawUnread = true
+          unreadFlag = stringEquals(raw, "true")
+        }
+      }
+    }
+    guard sawCanvases else {
+      // The fetch bridge returns an error-only object on network failure.
+      // Any other object shape (such as a raw IIIF Presentation manifest) is
+      // a permanent schema error that must not enter repeated retries.
+      if sawError || sawUnread {
+        manifest.error = errorText
+        manifest.unread = true
+      } else {
+        manifest.error = "Invalid manifest format."
+        manifest.unread = false
+        manifest.schemaError = true
+      }
+      return manifest
+    }
+    guard let canvasesRaw, case .success(let entries) = parseJSONArrayElements(canvasesRaw) else {
+      manifest.error = errorText ?? "Invalid manifest format."
+      manifest.unread = false
+      manifest.schemaError = true
+      return manifest
+    }
+    for entry in entries {
       var safeID = ""
       if let id = extractJSONString(entry, key: "id"), Self.isSafeImageURL(id) {
         safeID = id
@@ -129,34 +177,56 @@ struct ArtifactManifest {
       var pageImages: [String] = []
       var live = true
       var blank = false
+      var sawLabel = false
+      var sawImgs = false
+      var sawLive = false
+      var sawBlank = false
       for (key, raw) in jsonObjectMembers(entry) {
         if stringEquals(key, "l") {
-          label = jsonStringLiteral(raw) ?? ""
+          if !sawLabel {
+            sawLabel = true
+            label = jsonStringLiteral(raw) ?? ""
+          }
         } else if stringEquals(key, "imgs") {
-          for element in jsonArrayElements(raw) {
-            if let image = jsonStringLiteral(element), Self.isSafeImageURL(image) {
-              pageImages.append(image)
+          if !sawImgs {
+            sawImgs = true
+            if case .success(let imgElements) = parseJSONArrayElements(raw) {
+              for element in imgElements {
+                if let image = jsonStringLiteral(element), Self.isSafeImageURL(image) {
+                  pageImages.append(image)
+                }
+              }
             }
           }
         } else if stringEquals(key, "live") {
-          live = !stringEquals(raw, "false")
+          if !sawLive {
+            sawLive = true
+            live = stringEquals(raw, "true")
+          }
         } else if stringEquals(key, "blank") {
-          blank = stringEquals(raw, "true")
+          if !sawBlank {
+            sawBlank = true
+            blank = stringEquals(raw, "true")
+          }
         }
       }
       // Malformed canvases (missing or unsafe service id, or missing, zero, or
       // negative dimensions) cannot be rendered; normalize them as unavailable
       // (blank) placeholders at the same index so subsequent pages never shift.
+      // Explicit blank canvases never keep service access enabled or retain images.
       let validCanvas = !stringIsEmpty(safeID) && width > 0 && height > 0
+      let isBlank = blank || !validCanvas
+      let effectiveImages = isBlank ? [] : pageImages
+      let effectiveLive = isBlank ? false : live
       manifest.pages.append(
         Page(
           serviceID: safeID,
           width: validCanvas ? width : 0,
           height: validCanvas ? height : 0,
           label: label,
-          images: validCanvas ? pageImages : [],
-          live: validCanvas ? live : false,
-          blank: blank || !validCanvas))
+          images: effectiveImages,
+          live: effectiveLive,
+          blank: isBlank))
     }
     if manifest.pages.isEmpty {
       manifest.error = errorText

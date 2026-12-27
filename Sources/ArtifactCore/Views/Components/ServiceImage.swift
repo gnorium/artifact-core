@@ -171,12 +171,153 @@ func imageServiceHost(of url: String) -> String {
 }
 
 extension ServiceInfo {
+  /// Result of reading a service's `info.json`, separating permanent HTTP
+  /// failures (`400`, `403`, `404`, `410`) from transient errors (`F159`).
+  enum InfoReadOutcome: Sendable {
+    case success(ServiceInfo)
+    case transientFailure
+    case terminalFailure(status: Int)
+  }
+
   /// Parses IIIF `info.json` strictly from a 2xx HTTP response; non-success
   /// responses return `nil` so callers neither cache them nor record a
   /// healthy host outcome.
   static func parseResponse(ok: Bool, body: String) -> ServiceInfo? {
     guard ok else { return nil }
     return parse(body)
+  }
+
+  /// Classifies an `info.json` HTTP response for retry and exhaustion policy (`F159`).
+  static func classifyResponse(status: Int, ok: Bool, body: String) -> InfoReadOutcome {
+    if HostHealth.isTerminalHTTPStatus(status) {
+      return .terminalFailure(status: status)
+    }
+    guard ok, let info = parse(body) else {
+      return .transientFailure
+    }
+    return .success(info)
+  }
+}
+
+/// Bounded attempt and terminal-failure state machine for `ServiceImage` (`F159`).
+/// Ensures every load terminates within `maxAttemptsPerLoad` attempts, classifies
+/// permanent HTTP errors (`400`, `403`, `404`, `410`) as non-retryable terminal
+/// failures, signals exhaustion strictly once, and requires explicit retry to restart.
+struct ServiceImageLoadState: Sendable {
+  static let defaultMaxAttemptsPerLoad = 8
+
+  enum FailureKind: Sendable, Equatable {
+    case transient
+    case terminal(status: Int)
+  }
+
+  enum Step: Sendable, Equatable {
+    case loadCandidate(index: Int)
+    case wait(delayMs: Double)
+    case waitForTransition
+    case exhausted
+    case idle
+  }
+
+  let maxAttemptsPerLoad: Int
+  private(set) var candidateCount = 0
+  private(set) var nextIndex = 0
+  private(set) var attemptsUsed = 0
+  private(set) var cooldownRestarts = 0
+  private(set) var hasLoaded = false
+  private(set) var terminated = false
+  private(set) var hasExhausted = false
+
+  init(maxAttemptsPerLoad: Int = ServiceImageLoadState.defaultMaxAttemptsPerLoad) {
+    self.maxAttemptsPerLoad = max(1, maxAttemptsPerLoad)
+  }
+
+  mutating func configure(candidateCount: Int) {
+    self.candidateCount = max(0, candidateCount)
+    nextIndex = 0
+    attemptsUsed = 0
+    cooldownRestarts = 0
+    hasLoaded = false
+    terminated = false
+    hasExhausted = false
+  }
+
+  mutating func beginExplicitRetry() {
+    nextIndex = 0
+    attemptsUsed = 0
+    cooldownRestarts = 0
+    hasLoaded = false
+    terminated = false
+    hasExhausted = false
+  }
+
+  mutating func nextStep(
+    measured: Bool,
+    isBad: (Int) -> Bool,
+    gateClosed: Bool,
+    nextChangeDelay: Double?
+  ) -> Step {
+    guard !hasLoaded, !terminated, !hasExhausted else { return .idle }
+    guard attemptsUsed < maxAttemptsPerLoad else {
+      return markExhausted()
+    }
+    while nextIndex < candidateCount, isBad(nextIndex) {
+      nextIndex += 1
+    }
+    if nextIndex >= candidateCount {
+      // Allow at most one cooldown pass on measured transient failures so a
+      // permanently unavailable single-size service cannot restart forever (`F159`).
+      if measured, candidateCount > 0, cooldownRestarts == 0,
+        attemptsUsed > 0, attemptsUsed < maxAttemptsPerLoad,
+        let delay = nextChangeDelay, delay.isFinite, delay >= 0
+      {
+        cooldownRestarts += 1
+        nextIndex = 0
+        return .wait(delayMs: delay)
+      }
+      return markExhausted()
+    }
+    if measured && gateClosed {
+      if cooldownRestarts >= maxAttemptsPerLoad {
+        return markExhausted()
+      }
+      cooldownRestarts += 1
+      if let delay = nextChangeDelay, delay.isFinite, delay >= 0 {
+        return .wait(delayMs: delay)
+      }
+      return .waitForTransition
+    }
+    return .loadCandidate(index: nextIndex)
+  }
+
+  mutating func recordAttemptStarted() {
+    attemptsUsed += 1
+  }
+
+  mutating func recordSuccess() {
+    hasLoaded = true
+  }
+
+  /// Advances after a failure; returns `true` iff the load transitions to
+  /// exhausted on this call (caller emits `onExhausted` strictly once).
+  mutating func recordFailure(_ kind: FailureKind) -> Bool {
+    switch kind {
+    case .terminal:
+      terminated = true
+      return markExhausted() == .exhausted
+    case .transient:
+      nextIndex += 1
+      if attemptsUsed >= maxAttemptsPerLoad {
+        return markExhausted() == .exhausted
+      }
+      return false
+    }
+  }
+
+  private mutating func markExhausted() -> Step {
+    guard !hasExhausted else { return .idle }
+    hasExhausted = true
+    return .exhausted
   }
 }
 
@@ -193,8 +334,8 @@ extension ServiceInfo {
     private nonisolated(unsafe) static var healthCache = HostHealthCache()
     private nonisolated(unsafe) static var infoCache = ServiceInfoCache()
     /// Services whose `info.json` is being read, and who waits for it.
-    private nonisolated(unsafe) static var reading: [(service: String, waiting: [@Sendable (ServiceInfo?) -> Void])] =
-      []
+    private nonisolated(unsafe) static var reading:
+      [(service: String, waiting: [@Sendable (ServiceInfo.InfoReadOutcome) -> Void])] = []
 
     static var now: Double { window.performance.now() }
 
@@ -224,13 +365,14 @@ extension ServiceInfo {
       return infoCache.get(base)
     }
 
-    /// Reads a service's `info.json` once, as its host's breaker for that
-    /// class lets it, and tells `completion` what it advertises—nil where it
-    /// is not read (refused, failed, or held back by the breaker).
-    static func read(_ service: String, completion: @escaping @Sendable (ServiceInfo?) -> Void) {
+    /// Reads a service's `info.json` once, preserving terminal HTTP failures
+    /// (`400`, `403`, `404`, `410`) without poisoning the host-wide breaker (`F159`).
+    static func readOutcome(
+      _ service: String, completion: @escaping @Sendable (ServiceInfo.InfoReadOutcome) -> Void
+    ) {
       let base = TilePyramid.base(service)
       if let known = info(of: base) {
-        completion(known)
+        completion(.success(known))
         return
       }
       for index in reading.indices where stringEquals(reading[index].service, base) {
@@ -240,7 +382,7 @@ extension ServiceInfo {
       let health = health(forURL: base)
       let gate = health.gate(.info, now: now)
       guard gate != .closed else {
-        completion(nil)
+        completion(.transientFailure)
         return
       }
       let probe = gate == .probe
@@ -252,7 +394,7 @@ extension ServiceInfo {
         var timeoutID: Int32 = -1
       }
       let state = Settled()
-      let finish: @Sendable (ServiceInfo?) -> Void = { parsed in
+      let finish: @Sendable (ServiceInfo.InfoReadOutcome) -> Void = { outcome in
         guard !state.done else { return }
         state.done = true
         if state.timeoutID >= 0 {
@@ -260,14 +402,18 @@ extension ServiceInfo {
           state.timeoutID = -1
         }
         let elapsed = now - started
-        if let parsed {
+        switch outcome {
+        case .success(let parsed):
           infoCache.set(base, info: parsed)
           health.finished(.info, outcome: .answered(latency: elapsed), probe: probe, now: now)
-        } else {
+        case .terminalFailure:
+          // A single missing/forbidden item must not trip the host-wide breaker.
+          health.cancelled(.info, probe: probe)
+        case .transientFailure:
           health.finished(.info, outcome: .failed(after: elapsed), probe: probe, now: now)
         }
-        var waiting: [@Sendable (ServiceInfo?) -> Void] = []
-        var kept: [(service: String, waiting: [@Sendable (ServiceInfo?) -> Void])] = []
+        var waiting: [@Sendable (ServiceInfo.InfoReadOutcome) -> Void] = []
+        var kept: [(service: String, waiting: [@Sendable (ServiceInfo.InfoReadOutcome) -> Void])] = []
         for entry in reading {
           if stringEquals(entry.service, base) {
             waiting = entry.waiting
@@ -276,15 +422,27 @@ extension ServiceInfo {
           }
         }
         reading = kept
-        for callback in waiting { callback(parsed) }
+        for callback in waiting { callback(outcome) }
       }
       let timeoutMs = HostHealth.clampedDelay(health.timeout(.info) ?? 15_000)
       state.timeoutID = window.setTimeout(timeoutMs) {
         state.timeoutID = -1
-        finish(nil)
+        finish(.transientFailure)
       }
       window.fetch(TileURL.infoURL(from: base)) { response in
-        finish(ServiceInfo.parseResponse(ok: response.ok, body: response.jsonString))
+        finish(ServiceInfo.classifyResponse(status: response.status, ok: response.ok, body: response.jsonString))
+      }
+    }
+
+    /// Reads a service's `info.json` once, as its host's breaker for that
+    /// class lets it, and tells `completion` what it advertises—nil where it
+    /// is not read (refused, failed, or held back by the breaker).
+    static func read(_ service: String, completion: @escaping @Sendable (ServiceInfo?) -> Void) {
+      readOutcome(service) { outcome in
+        switch outcome {
+        case .success(let info): completion(info)
+        case .transientFailure, .terminalFailure: completion(nil)
+        }
       }
     }
   }
@@ -292,36 +450,52 @@ extension ServiceInfo {
   /// An `<img>` showing an image service's image whole, at a size the
   /// service advertises, through its host's health (`HostHealth`): never a
   /// region and never `max`, which a host such as the Internet Archive hangs
-  /// on. A width that fails is let go for the next.
+  /// on. A width that fails is let go for the next; loads terminate cleanly
+  /// after at most `maxAttemptsPerLoad` attempts or on terminal HTTP errors,
+  /// firing `onExhausted` strictly once until explicit `retry()` (`F159`).
   public final class ServiceImage: @unchecked Sendable {
+    public static let maxAttemptsPerLoad = ServiceImageLoadState.defaultMaxAttemptsPerLoad
+
     private let image: DOM.Element
     private let base: String
     /// Whether its requests are timed and counted against the host: not a
     /// thumbnail's, which the browser may hold back until it is seen
     /// (`loading="lazy"`).
     private let measured: Bool
+    private let fallbackWidth: Int
+    private let isThumbnail: Bool
     private struct RequestCandidate {
       let width: Int
       let path: String
     }
 
     private var candidates: [RequestCandidate] = []
-    private var index = 0
+    private var activeCandidateIndex = -1
+    private var loadState: ServiceImageLoadState
     private var started: Double = 0
     private var probe = false
     private var active = false
     private var stopped = false
+    private var exhaustedEmitted = false
     private var loadListener: Int32 = -1
     private var errorListener: Int32 = -1
     private var timer: Int32 = -1
+    private var healthListenerHost: HostHealth?
+    private var healthListenerToken = -1
     private let onExhausted: (@Sendable () -> Void)?
 
+    public var isExhausted: Bool { loadState.hasExhausted }
+
     private init(
-      image: DOM.Element, service: String, measured: Bool, onExhausted: (@Sendable () -> Void)? = nil
+      image: DOM.Element, service: String, measured: Bool, fallbackWidth: Int, isThumbnail: Bool,
+      maxAttempts: Int, onExhausted: (@Sendable () -> Void)? = nil
     ) {
       self.image = image
       self.base = TilePyramid.base(service)
       self.measured = measured
+      self.fallbackWidth = fallbackWidth
+      self.isThumbnail = isThumbnail
+      self.loadState = ServiceImageLoadState(maxAttemptsPerLoad: maxAttempts)
       self.onExhausted = onExhausted
     }
 
@@ -331,11 +505,23 @@ extension ServiceInfo {
     /// width itself, which any service past IIIF's level 0 answers.
     @discardableResult
     public static func showThumbnail(
-      _ image: DOM.Element, service: String, deviceWidth: Int, onExhausted: (@Sendable () -> Void)? = nil
+      _ image: DOM.Element, service: String, deviceWidth: Int,
+      maxAttempts: Int = ServiceImage.maxAttemptsPerLoad,
+      onExhausted: (@Sendable () -> Void)? = nil
     ) -> ServiceImage {
-      let shown = ServiceImage(image: image, service: service, measured: false, onExhausted: onExhausted)
       let wanted = max(1, deviceWidth)
-      if let info = ImageServices.info(of: service) {
+      let shown = ServiceImage(
+        image: image, service: service, measured: false, fallbackWidth: wanted, isThumbnail: true,
+        maxAttempts: maxAttempts, onExhausted: onExhausted)
+      shown.configureThumbnailCandidates()
+      shown.next()
+      return shown
+    }
+
+    private func configureThumbnailCandidates() {
+      let wanted = max(1, fallbackWidth)
+      var list: [RequestCandidate] = []
+      if let info = ImageServices.info(of: base) {
         let pyramid = TilePyramid(width: info.width, height: info.height, info: info)
         let format = info.format
         let ladder = pyramid.wholeSizeLadder
@@ -343,49 +529,69 @@ extension ServiceInfo {
         for pair in ladder.reversed() where pair.width >= wanted { wide.append(pair) }
         let chosen = wide.isEmpty ? Array(ladder.prefix(1)) : wide
         if !chosen.isEmpty {
-          shown.candidates = chosen.map {
+          list = chosen.map {
             RequestCandidate(width: $0.width, path: pyramid.wholePath(size: $0, format: format))
           }
-        } else if !info.hasInvalidMaxLimit && info.version == .v3 && !info.supportsArbitrarySizes
+        } else if !info.hasInvalidMaxLimit && !info.supportsArbitrarySizes
           && pyramid.serves(width: info.width)
         {
-          shown.candidates = [RequestCandidate(width: 0, path: pyramid.wholeMaxPath(format: format))]
+          list = [RequestCandidate(width: 0, path: pyramid.wholeMaxPath(format: format))]
         }
       } else {
-        shown.candidates = [
+        list = [
           RequestCandidate(
             width: wanted,
             path: stringJoin(["full/", intToString(wanted), ",/0/default.", ServiceInfo.defaultFormat], separator: ""))
         ]
       }
-      shown.next()
-      return shown
+      candidates = list
+      loadState.configure(candidateCount: list.count)
     }
 
     /// The widest size the service advertises that answers, a narrower one
     /// each time one fails; where what it advertises cannot be read,
     /// `fallbackWidth` (the device pixels it is shown across) and its halves.
+    /// Terminal HTTP errors on `info.json` (`400`, `403`, `404`, `410`) stop
+    /// immediately and invoke `onExhausted` once (`F159`).
     @discardableResult
     public static func showLargest(
-      _ image: DOM.Element, service: String, fallbackWidth: Int, onExhausted: (@Sendable () -> Void)? = nil
+      _ image: DOM.Element, service: String, fallbackWidth: Int,
+      maxAttempts: Int = ServiceImage.maxAttemptsPerLoad,
+      onExhausted: (@Sendable () -> Void)? = nil
     ) -> ServiceImage {
-      let shown = ServiceImage(image: image, service: service, measured: true, onExhausted: onExhausted)
-      ImageServices.read(service) { info in
-        guard !shown.stopped else { return }
-        if let info {
+      let shown = ServiceImage(
+        image: image, service: service, measured: true, fallbackWidth: max(1, fallbackWidth), isThumbnail: false,
+        maxAttempts: maxAttempts, onExhausted: onExhausted)
+      shown.beginLargestLoad()
+      return shown
+    }
+
+    private func beginLargestLoad() {
+      ImageServices.readOutcome(base) { [self] outcome in
+        guard !stopped else { return }
+        switch outcome {
+        case .terminalFailure(let status):
+          if loadState.recordFailure(.terminal(status: status)) {
+            emitExhausted()
+          }
+          return
+        case .success(let info):
           let pyramid = TilePyramid(width: info.width, height: info.height, info: info)
           let format = info.format
           let ladder = pyramid.wholeSizeLadder
+          var list: [RequestCandidate] = []
           if !ladder.isEmpty {
-            shown.candidates = ladder.map {
+            list = ladder.map {
               RequestCandidate(width: $0.width, path: pyramid.wholePath(size: $0, format: format))
             }
-          } else if !info.hasInvalidMaxLimit && info.version == .v3 && !info.supportsArbitrarySizes
+          } else if !info.hasInvalidMaxLimit && !info.supportsArbitrarySizes
             && pyramid.serves(width: info.width)
           {
-            shown.candidates = [RequestCandidate(width: 0, path: pyramid.wholeMaxPath(format: format))]
+            list = [RequestCandidate(width: 0, path: pyramid.wholeMaxPath(format: format))]
           }
-        } else {
+          candidates = list
+          loadState.configure(candidateCount: list.count)
+        case .transientFailure:
           var list: [RequestCandidate] = []
           var width = max(1, fallbackWidth)
           while width >= 1 {
@@ -396,11 +602,29 @@ extension ServiceInfo {
                   ["full/", intToString(width), ",/0/default.", ServiceInfo.defaultFormat], separator: "")))
             width /= 2
           }
-          shown.candidates = list
+          candidates = list
+          loadState.configure(candidateCount: list.count)
         }
-        shown.next()
+        next()
       }
-      return shown
+    }
+
+    /// Explicit retry after exhaustion or terminal failure (`F159`).
+    public func retry() {
+      stop()
+      stopped = false
+      exhaustedEmitted = false
+      loadState.beginExplicitRetry()
+      let health = ImageServices.health(forURL: base)
+      for candidate in candidates where candidate.width > 0 {
+        health.clearBad(width: candidate.width)
+      }
+      if isThumbnail {
+        configureThumbnailCandidates()
+        next()
+      } else {
+        beginLargestLoad()
+      }
     }
 
     /// Lets go of its request, its listeners and its timer.
@@ -413,10 +637,46 @@ extension ServiceInfo {
         image.removeAttribute("src")
       }
       unlisten()
+      unobserveHealth()
       if timer >= 0 {
         window.clearTimeout(timer)
         timer = -1
       }
+    }
+
+    private func observeHealth(_ target: HostHealth) {
+      if let previous = healthListenerHost, previous === target { return }
+      unobserveHealth()
+      healthListenerHost = target
+      healthListenerToken = target.registerListener { [self] in
+        guard !stopped, !active else { return }
+        if timer >= 0 {
+          window.clearTimeout(timer)
+          timer = -1
+        }
+        next()
+      }
+    }
+
+    private func unobserveHealth() {
+      if let previous = healthListenerHost, healthListenerToken >= 0 {
+        previous.unregisterListener(healthListenerToken)
+      }
+      healthListenerHost = nil
+      healthListenerToken = -1
+    }
+
+    private func emitExhausted() {
+      guard !exhaustedEmitted else { return }
+      exhaustedEmitted = true
+      stopped = true
+      unlisten()
+      unobserveHealth()
+      if timer >= 0 {
+        window.clearTimeout(timer)
+        timer = -1
+      }
+      onExhausted?()
     }
 
     private func next() {
@@ -428,43 +688,45 @@ extension ServiceInfo {
         return
       }
       unlisten()
+      unobserveHealth()
       if timer >= 0 {
         window.clearTimeout(timer)
         timer = -1
       }
       let health = ImageServices.health(forURL: base)
       let now = ImageServices.now
-      while index < candidates.count,
-        candidates[index].width > 0 && health.isBad(width: candidates[index].width, now: now)
-      {
-        index += 1
-      }
-      guard index < candidates.count else {
-        // None left to try now: asked again when the host's next wait is
-        // over (a thumbnail, not measured, is left empty).
-        if measured, let then = health.nextChange(now: now) {
-          index = 0
-          timer = window.setTimeout(HostHealth.clampedDelay(then - now)) { [self] in
-            timer = -1
-            next()
-          }
-        } else {
-          onExhausted?()
+      let gate = health.gate(.whole, now: now)
+      let nextDelay = health.nextChange(now: now).map { HostHealth.clampedDelay($0 - now) }
+      let step = loadState.nextStep(
+        measured: measured,
+        isBad: { idx in
+          let w = candidates[idx].width
+          return w > 0 && health.isBad(width: w, now: now)
+        },
+        gateClosed: gate == .closed,
+        nextChangeDelay: nextDelay)
+      let candidateIndex: Int
+      switch step {
+      case .idle:
+        return
+      case .exhausted:
+        emitExhausted()
+        return
+      case .wait(let delayMs):
+        observeHealth(health)
+        timer = window.setTimeout(HostHealth.clampedDelay(delayMs)) { [self] in
+          timer = -1
+          next()
         }
         return
+      case .waitForTransition:
+        observeHealth(health)
+        return
+      case .loadCandidate(let index):
+        candidateIndex = index
       }
       if measured {
-        switch health.gate(.whole, now: now) {
-        case .closed:
-          let delay = health.nextChange(now: now).map { HostHealth.clampedDelay($0 - now) } ?? HostHealth.minimumTimeout
-          timer = window.setTimeout(delay) { [self] in
-            timer = -1
-            next()
-          }
-          return
-        case .probe: probe = true
-        case .open: probe = false
-        }
+        probe = (gate == .probe)
         started = now
         active = true
         health.began(.whole, probe: probe)
@@ -479,9 +741,11 @@ extension ServiceInfo {
       } else {
         active = true
       }
+      loadState.recordAttemptStarted()
+      activeCandidateIndex = candidateIndex
       loadListener = image.addEventListener(.load) { [self] _ in finish(answered: true) }
       errorListener = image.addEventListener(.error) { [self] _ in finish(answered: false) }
-      image.setAttribute("src", TileURL.appendingPath(candidates[index].path, to: base))
+      image.setAttribute("src", TileURL.appendingPath(candidates[candidateIndex].path, to: base))
     }
 
     private func unlisten() {
@@ -501,10 +765,15 @@ extension ServiceInfo {
       }
       let health = ImageServices.health(forURL: base)
       let now = ImageServices.now
-      let width = candidates[index].width
+      let width =
+        (activeCandidateIndex >= 0 && activeCandidateIndex < candidates.count)
+        ? candidates[activeCandidateIndex].width
+        : 0
+      activeCandidateIndex = -1
       let wasProbe = probe
       probe = false
       if answered {
+        loadState.recordSuccess()
         if width > 0 { health.clearBad(width: width) }
         if measured { health.finished(.whole, outcome: .answered(latency: now - started), probe: wasProbe, now: now) }
         return
@@ -514,7 +783,10 @@ extension ServiceInfo {
         health.finished(.whole, outcome: .failed(after: elapsed), probe: wasProbe, now: now)
         if width > 0 { health.markBad(width: width, now: now, after: elapsed) }
       }
-      index += 1
+      if loadState.recordFailure(.transient) {
+        emitExhausted()
+        return
+      }
       next()
     }
   }

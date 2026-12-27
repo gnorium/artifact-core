@@ -43,11 +43,11 @@
       let kind: HostHealth.Kind
       let health: HostHealth
       let url: String
-      /// Its place on the image, overlap included.
-      let x: Int
-      let y: Int
-      let width: Int
-      let height: Int
+      /// Its place on the canvas, overlap included (`F148`).
+      let x: Double
+      let y: Double
+      let width: Double
+      let height: Double
       /// The width of the whole image it asks for, 0 for any other.
       let wholeWidth: Int
       /// One of the canvas's first copies (the fit's size and the one
@@ -70,8 +70,8 @@
       var timeoutTimer: Int32 = -1
 
       init(
-        key: TileKey, rank: Int, kind: HostHealth.Kind, health: HostHealth, url: String, x: Int, y: Int, width: Int,
-        height: Int, wholeWidth: Int, isCopy: Bool
+        key: TileKey, rank: Int, kind: HostHealth.Kind, health: HostHealth, url: String, x: Double, y: Double,
+        width: Double, height: Double, wholeWidth: Int, isCopy: Bool
       ) {
         self.key = key
         self.rank = rank
@@ -119,12 +119,24 @@
     /// A plain image shown whole in place of the service—the archived copy
     /// of what was sent: no tiles.
     private var plainImage: String = ""
-    /// The plain images tried after it, in order, where it fails to load.
-    private var laterImages: [String] = []
+    /// Deferred-aware queue retaining cooling archived copies until eligible (`F158`).
+    private var copyQueue = ArchiveCopyQueue()
+    /// Archived copy currently waiting on a closed host gate before starting.
+    private var waitingOnDeferredCopy: String?
     /// Whether the service's own image may stand in where no plain image
     /// loads: never for a page changed at its source, whose image now is
     /// not what was sent (`ArtifactManifest.Page.live`, user, 2026-10-17).
     private var serviceAllowed = true
+    /// Whether this canvas is explicitly media-less (`ArtifactManifest.Page.blank`).
+    private var isBlank = false
+    /// Registered `HostHealth` gate-transition listener state (`F157`).
+    private var healthListenerHost: HostHealth?
+    private var healthListenerToken = -1
+    private var deferredHealthListeners: [(host: HostHealth, token: Int)] = []
+    private var isHandlingOutcome = false
+    private var inHostTransition = false
+    /// Whether `info.json` returned a permanent terminal HTTP status (`F159`).
+    private var infoTerminal = false
     /// Told when the canvas is left with no image: every plain image failed
     /// to load, and the service's own may not stand in.
     var onNoImage: (() -> Void)?
@@ -193,40 +205,62 @@
     /// The canvas, `width` by `height`: the first of `images` that loads,
     /// shown whole in place of its service; the service's own image where
     /// there are none, or where none loads and `live` lets it stand in;
-    /// else no image (`onNoImage`).
-    func setCanvas(serviceID: String, width: Int, height: Int, images: [String] = [], live: Bool = true) {
+    /// else no image (`onNoImage`). Blank canvases never issue `info.json`
+    /// or image requests (`F147`).
+    func setCanvas(
+      serviceID: String, width: Int, height: Int, images: [String] = [], live: Bool = true, blank: Bool = false
+    ) {
       clear()
       onLoadFailure?(false)
       setSpinner(true)
       self.serviceID = serviceID
       plainImage = ""
-      laterImages = images
-      serviceAllowed = live
+      copyQueue.reset(images)
+      waitingOnDeferredCopy = nil
+      serviceAllowed = live && !blank
+      isBlank = blank
+      infoTerminal = false
       showing = true
       frameW = width
       frameH = height
       clipRect?.setAttribute("width", intToString(width))
       clipRect?.setAttribute("height", intToString(height))
+      if blank {
+        setSpinner(false)
+        settle()
+        onNoImage?()
+        return
+      }
       if !images.isEmpty || !live {
         showNextImage()
+        return
+      }
+      guard width > 0, height > 0, !stringIsEmpty(serviceID) else {
+        setSpinner(false)
+        settle()
+        onNoImage?()
         return
       }
       beginService()
     }
 
     /// Whether the canvas reads its image service: no plain image in its
-    /// place, and the service allowed to stand in.
-    private var drawsService: Bool { stringIsEmpty(plainImage) && serviceAllowed }
+    /// place, not blank, non-empty service ID, and the service allowed to stand in.
+    private var drawsService: Bool {
+      stringIsEmpty(plainImage) && serviceAllowed && !isBlank && !stringIsEmpty(serviceID)
+    }
 
     /// The service's own image: what it advertises, as far as this page has
     /// read it, and its `info.json` read for the rest; read, the view asks
     /// again on what it says.
     private func beginService() {
       let base = TilePyramid.base(serviceID)
-      health = ImageServices.health(forURL: base)
+      let host = ImageServices.health(forURL: base)
+      health = host
+      observeHealth(host)
       let known = ImageServices.info(of: base)
       imageFormat = known?.format ?? ServiceInfo.defaultFormat
-      pyramid = TilePyramid(width: frameW, height: frameH, info: known)
+      pyramid = TilePyramid(canvasWidth: frameW, canvasHeight: frameH, info: known)
       readInfo()
     }
 
@@ -237,65 +271,87 @@
 
     /// Reads the service's `info.json` where it is not yet read and no read
     /// is under way—again at a later view where its host's breaker held the
-    /// last back.
+    /// last back. Stops retrying after a terminal HTTP status (`F159`).
     private func readInfo() {
-      guard showing, drawsService, !readingInfo else { return }
+      guard showing, drawsService, !readingInfo, !infoTerminal else { return }
       if case .some = pyramid.info { return }
       let base = TilePyramid.base(serviceID)
       // Read by another canvas or view already: taken as it is.
       if let known = ImageServices.info(of: base) {
         imageFormat = known.format
-        pyramid = TilePyramid(width: frameW, height: frameH, info: known)
+        pyramid = TilePyramid(canvasWidth: frameW, canvasHeight: frameH, info: known)
         return
       }
       readingInfo = true
       let generation = infoGeneration
-      ImageServices.read(base) { [self] info in
+      ImageServices.readOutcome(base) { [self] outcome in
         guard self.infoGeneration == generation else { return }
         readingInfo = false
-        guard showing, stringEquals(TilePyramid.base(self.serviceID), base), let info else { return }
-        imageFormat = info.format
-        pyramid = TilePyramid(width: frameW, height: frameH, info: info)
-        if flushed { flush() }
+        guard showing, stringEquals(TilePyramid.base(self.serviceID), base) else { return }
+        switch outcome {
+        case .success(let info):
+          imageFormat = info.format
+          pyramid = TilePyramid(canvasWidth: frameW, canvasHeight: frameH, info: info)
+          if flushed { flush() }
+        case .terminalFailure:
+          infoTerminal = true
+        case .transientFailure:
+          break
+        }
       }
     }
 
-    /// The next plain image, where its host lets it be asked for: the first
-    /// one, or the one after a copy that could not be read. Past the last,
-    /// the service's image in their place where it may stand in (the
-    /// reader's panel says so); else none—never the image now of a page
-    /// changed at its source, which is not what was sent (user, 2026-10-17).
+    /// The next plain image, retaining temporarily cooling copies in `copyQueue`
+    /// so a later failure on an open copy never discards an earlier cooling copy
+    /// (`F158`). Past the last, uses the service's image only where `serviceAllowed`.
     private func showNextImage() {
       guard showing else { return }
+      unobserveDeferredHosts()
+      waitingOnDeferredCopy = nil
       dropTiles { _ in true }
       copyKeys = []
       queue = []
       let now = ImageServices.now
-      while !laterImages.isEmpty {
-        let image = laterImages.removeFirst()
+      let selection = copyQueue.next(
+        now: now,
+        gate: { url, t in ImageServices.health(forURL: url).gate(.whole, now: t) },
+        nextChange: { url, t in ImageServices.health(forURL: url).nextChange(now: t) })
+      switch selection {
+      case .immediate(let image):
         let host = ImageServices.health(forURL: image)
-        // Only skip a cooling-down host when a remaining copy has an open/probe
-        // host; otherwise queue this copy so `pump()` + `scheduleChange()` retry
-        // it once the breaker cools down.
-        if host.gate(.whole, now: now) == .closed,
-          laterImages.contains(where: { ImageServices.health(forURL: $0).gate(.whole, now: now) != .closed })
-        {
-          continue
-        }
         plainImage = image
         health = host
+        observeHealth(host)
         let tile = Tile(
-          key: .plain, rank: 0, kind: .whole, health: host, url: image, x: 0, y: 0, width: frameW,
-          height: frameH, wholeWidth: 0, isCopy: true)
+          key: .plain, rank: 0, kind: .whole, health: host, url: image, x: 0, y: 0, width: Double(frameW),
+          height: Double(frameH), wholeWidth: 0, isCopy: true)
         tiles[.plain] = tile
         copyKeys = [.plain]
         queue = [.plain]
         pump()
         return
+      case .deferred(let image, let observed):
+        let host = ImageServices.health(forURL: image)
+        plainImage = image
+        health = host
+        waitingOnDeferredCopy = image
+        observeHealth(host)
+        observeDeferredHosts(observed)
+        let tile = Tile(
+          key: .plain, rank: 0, kind: .whole, health: host, url: image, x: 0, y: 0, width: Double(frameW),
+          height: Double(frameH), wholeWidth: 0, isCopy: true)
+        tiles[.plain] = tile
+        copyKeys = [.plain]
+        queue = [.plain]
+        pump()
+        return
+      case .exhausted:
+        break
       }
       plainImage = ""
       health = nil
-      guard serviceAllowed else {
+      unobserveHealth()
+      guard serviceAllowed, !isBlank, frameW > 0, frameH > 0, !stringIsEmpty(serviceID) else {
         // Nothing drawn: whoever waits for the view is told it has all it
         // will, and the reader that the page has no image.
         setSpinner(false)
@@ -306,6 +362,79 @@
       flushed = false
       beginService()
       if pendingVW > 0 { flush() }
+    }
+
+    private func observeHealth(_ target: HostHealth?) {
+      if let previous = healthListenerHost, previous === target { return }
+      unobserveHealth()
+      guard let target else { return }
+      healthListenerHost = target
+      healthListenerToken = target.registerListener { [self] in
+        self.hostDidTransition()
+      }
+    }
+
+    private func unobserveHealth() {
+      if let previous = healthListenerHost, healthListenerToken >= 0 {
+        previous.unregisterListener(healthListenerToken)
+      }
+      healthListenerHost = nil
+      healthListenerToken = -1
+    }
+
+    private func observeDeferredHosts(_ urls: [String]) {
+      unobserveDeferredHosts()
+      var seen: [HostHealth] = []
+      for url in urls {
+        let host = ImageServices.health(forURL: url)
+        if let primary = healthListenerHost, primary === host { continue }
+        if seen.contains(where: { $0 === host }) { continue }
+        seen.append(host)
+        let token = host.registerListener { [self] in
+          self.hostDidTransition()
+        }
+        deferredHealthListeners.append((host: host, token: token))
+      }
+    }
+
+    private func unobserveDeferredHosts() {
+      for entry in deferredHealthListeners {
+        entry.host.unregisterListener(entry.token)
+      }
+      deferredHealthListeners = []
+    }
+
+    /// Wakes this compositor when a shared `HostHealth` gate transitions
+    /// (probe completion, failure, cancellation, or reset), preventing a second
+    /// viewer from stranding behind another viewer's probe (`F157`).
+    private func hostDidTransition() {
+      guard showing, !isHandlingOutcome, !inHostTransition else { return }
+      inHostTransition = true
+      defer { inHostTransition = false }
+      if !drawsService {
+        if let waiting = waitingOnDeferredCopy, let tile = tiles[.plain], !tile.started {
+          let now = ImageServices.now
+          if tile.health.gate(.whole, now: now) != .closed {
+            pump()
+          } else if copyQueue.hasEligibleDeferred(
+            now: now, gate: { url, t in ImageServices.health(forURL: url).gate(.whole, now: t) })
+          {
+            copyQueue.requeue(waiting)
+            waitingOnDeferredCopy = nil
+            showNextImage()
+          } else {
+            scheduleChange()
+          }
+        } else {
+          pump()
+        }
+        return
+      }
+      if flushed {
+        flush()
+      } else {
+        pump()
+      }
     }
 
     /// The view moved: the image follows at once; what it shows is asked for
@@ -352,8 +481,10 @@
       frameRequest = window.requestAnimationFrame { [self] in frameTick() }
     }
 
-    /// Resets the host's breaker cooldowns and bad widths for an explicit retry.
+    /// Resets the host's breaker cooldowns, bad widths, and terminal info flag
+    /// for an explicit retry.
     func resetHealth() {
+      infoTerminal = false
       health?.reset()
     }
 
@@ -391,6 +522,10 @@
       movingSince = -1
       readingInfo = false
       infoGeneration &+= 1
+      infoTerminal = false
+      waitingOnDeferredCopy = nil
+      unobserveHealth()
+      unobserveDeferredHosts()
       dropTiles { _ in true }
       for entry in rankGroups { container?.removeChild(entry.group); entry.group.forgetIfDetached() }
       rankGroups = []
@@ -402,26 +537,29 @@
       flushed = false
       health = nil
       plainImage = ""
-      laterImages = []
+      copyQueue.reset([])
+      isBlank = false
       settledCallbacks = []
       setSpinner(false)
     }
 
     /// The URLs showing a canvas asks for first: its first copies, at the
     /// fit of a viewport `viewportW` by `viewportH`—fetched ahead for the
-    /// canvases beside the one on screen. The same URLs the canvas then asks
-    /// for, so they come from the browser's cache; none while its host is not
-    /// answering whole images.
-    static func openingURLs(serviceID: String, width: Int, height: Int, viewportW: Double, viewportH: Double)
-      -> [String]
-    {
-      guard width > 0, height > 0, viewportW > 0, viewportH > 0 else { return [] }
+    /// canvases beside the one on screen. Returns empty for plain images,
+    /// non-live canvases, or blank canvases (`F147`).
+    static func openingURLs(
+      serviceID: String, width: Int, height: Int, viewportW: Double, viewportH: Double,
+      images: [String] = [], live: Bool = true, blank: Bool = false
+    ) -> [String] {
+      guard !blank, live, images.isEmpty, !stringIsEmpty(serviceID),
+        width > 0, height > 0, viewportW > 0, viewportH > 0
+      else { return [] }
       let base = TilePyramid.base(serviceID)
       let health = ImageServices.health(forURL: base)
       let now = ImageServices.now
       guard health.gate(.whole, now: now) == .open else { return [] }
       let info = ImageServices.info(of: base)
-      let pyramid = TilePyramid(width: width, height: height, info: info)
+      let pyramid = TilePyramid(canvasWidth: width, canvasHeight: height, info: info)
       let format = info?.format ?? ServiceInfo.defaultFormat
       var urls: [String] = []
       for copy in copyWidths(pyramid: pyramid, viewportW: viewportW, viewportH: viewportH, health: health, now: now) {
@@ -455,8 +593,8 @@
     private static func copyWidths(
       pyramid: TilePyramid, viewportW: Double, viewportH: Double, health: HostHealth, now: Double
     ) -> [Int] {
-      let fit = min(viewportW / Double(pyramid.width), viewportH / Double(pyramid.height))
-      let fitNeeded = safeCeilInt(fit * devicePixelRatio * Double(pyramid.width))
+      let fit = min(viewportW / Double(pyramid.canvasWidth), viewportH / Double(pyramid.canvasHeight))
+      let fitNeeded = safeCeilInt(fit * devicePixelRatio * Double(pyramid.canvasWidth))
       guard let fitWidth = pyramid.wholeWidth(atLeast: fitNeeded, unusable: { health.isBad(width: $0, now: now) })
       else { return [] }
       var widths = [fitWidth]
@@ -513,10 +651,10 @@
           wanted.append(requestWhole(width: whole, health: health, isCopy: false))
           rank = whole
         } else if let info = pyramid.info, !info.hasInvalidMaxLimit, info.version == .v3,
-          !info.supportsArbitrarySizes, pyramid.wholeSizeLadder.isEmpty, pyramid.serves(width: frameW)
+          !info.supportsArbitrarySizes, pyramid.wholeSizeLadder.isEmpty, pyramid.serves(width: pyramid.width)
         {
           wanted.append(requestWholeMax(health: health, isCopy: false))
-          rank = frameW
+          rank = pyramid.width
         }
       } else if tileGate == .open {
         let idealScale = pyramid.tileScale(needed: neededWidth)
@@ -524,7 +662,7 @@
           needed: neededWidth, panX: pendingPanX, panY: pendingPanY, zoom: zoom,
           viewportWidth: pendingVW, viewportHeight: pendingVH)
         {
-          rank = TilePyramid.scaled(frameW, by: fitted.scale)
+          rank = TilePyramid.scaled(pyramid.width, by: fitted.scale)
           degraded = fitted.scale > idealScale
           for tile in fitted.tiles {
             wanted.append(requestTile(scale: fitted.scale, column: tile.column, row: tile.row, health: health))
@@ -581,8 +719,8 @@
       ensure(
         Tile(
           key: key, rank: width, kind: .whole, health: health,
-          url: pyramid.wholeURL(service: serviceID, width: width, format: imageFormat), x: 0, y: 0, width: frameW,
-          height: frameH, wholeWidth: width, isCopy: isCopy))
+          url: pyramid.wholeURL(service: serviceID, width: width, format: imageFormat), x: 0, y: 0,
+          width: Double(frameW), height: Double(frameH), wholeWidth: width, isCopy: isCopy))
       return key
     }
 
@@ -590,9 +728,9 @@
       let key = TileKey.whole(0)
       ensure(
         Tile(
-          key: key, rank: frameW, kind: .whole, health: health,
-          url: pyramid.wholeMaxURL(service: serviceID, format: imageFormat), x: 0, y: 0, width: frameW,
-          height: frameH, wholeWidth: 0, isCopy: isCopy))
+          key: key, rank: pyramid.width, kind: .whole, health: health,
+          url: pyramid.wholeMaxURL(service: serviceID, format: imageFormat), x: 0, y: 0,
+          width: Double(frameW), height: Double(frameH), wholeWidth: 0, isCopy: isCopy))
       return key
     }
 
@@ -603,13 +741,12 @@
       // next tile: no seam of the copy beneath between them.
       let overlapX = column + 1 < pyramid.columns(scale: scale) ? scale : 0
       let overlapY = row + 1 < pyramid.rows(scale: scale) ? scale : 0
-      let (tileW, wOverflow) = box.width.addingReportingOverflow(overlapX)
-      let (tileH, hOverflow) = box.height.addingReportingOverflow(overlapY)
+      let dest = pyramid.canvasRect(for: box, overlapX: overlapX, overlapY: overlapY)
       ensure(
         Tile(
-          key: key, rank: TilePyramid.scaled(frameW, by: scale), kind: .tile, health: health,
+          key: key, rank: TilePyramid.scaled(pyramid.width, by: scale), kind: .tile, health: health,
           url: pyramid.tileURL(service: serviceID, scale: scale, box: box, format: imageFormat),
-          x: box.x, y: box.y, width: wOverflow ? box.width : tileW, height: hOverflow ? box.height : tileH,
+          x: dest.x, y: dest.y, width: dest.width, height: dest.height,
           wholeWidth: 0, isCopy: false))
       return key
     }
@@ -647,6 +784,10 @@
     /// The request goes out, abandoned if it is not answered by the host's
     /// fence (a probe never is).
     private func start(_ tile: Tile, probe: Bool) {
+      if tile.key == .plain, case .some = waitingOnDeferredCopy {
+        waitingOnDeferredCopy = nil
+        unobserveDeferredHosts()
+      }
       tile.started = true
       tile.probe = probe
       tile.startedAt = ImageServices.now
@@ -676,8 +817,10 @@
       finishRequest(tile)
       tile.loaded = true
       tile.element?.setAttribute(data("loaded"), "true")
+      isHandlingOutcome = true
       if tile.wholeWidth > 0 { tile.health.clearBad(width: tile.wholeWidth) }
       let changed = tile.health.finished(tile.kind, outcome: .answered(latency: latency), probe: tile.probe, now: now)
+      isHandlingOutcome = false
       tile.probe = false
       if changed { flush() } else { pump() }
       settle()
@@ -693,13 +836,17 @@
         // Out with as many others as a browser sends to a host at once, it
         // may never have been sent: not the host's failure. Let go, and
         // asked again at once.
+        isHandlingOutcome = true
         tile.health.cancelled(tile.kind, probe: tile.probe)
+        isHandlingOutcome = false
         tile.probe = false
         queue.append(tile.key)
         pump()
         return
       }
+      isHandlingOutcome = true
       tile.health.finished(tile.kind, outcome: .failed(after: elapsed), probe: tile.probe, now: now)
+      isHandlingOutcome = false
       tile.probe = false
       if tile.key == .plain {
         showNextImage()
@@ -846,10 +993,10 @@
       let img = document.createElementNS("http://www.w3.org/2000/svg", "image")
       img.setAttribute(.class, "frame-tile-image")
       img.setAttribute(.draggable, "false")
-      img.setAttribute("x", intToString(tile.x))
-      img.setAttribute("y", intToString(tile.y))
-      img.setAttribute("width", intToString(tile.width))
-      img.setAttribute("height", intToString(tile.height))
+      img.setAttribute("x", doubleToString(tile.x))
+      img.setAttribute("y", doubleToString(tile.y))
+      img.setAttribute("width", doubleToString(tile.width))
+      img.setAttribute("height", doubleToString(tile.height))
       // Stretched to its box exactly, the overlap included: no letterbox.
       img.setAttribute("preserveAspectRatio", "none")
       // Hidden until it has loaded: what is beneath shows through until then.

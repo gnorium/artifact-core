@@ -106,7 +106,8 @@ public enum TileURL {
     x: Int, y: Int,
     frameWidth: Int,
     frameHeight: Int,
-    format: String = "jpg"
+    format: String = "jpg",
+    includeHeight: Bool = false
   ) -> String? {
     let resolvedTileHeight = tileHeight ?? tileWidth
     guard tileWidth > 0, resolvedTileHeight > 0, scaleFactor > 0,
@@ -127,14 +128,15 @@ public enum TileURL {
     let regionH = min(scaledH, frameHeight - regionY)
     guard regionW > 0, regionH > 0 else { return nil }
 
-    // The tile at its level: the region's width over the scale factor,
+    // The tile at its level: the region dimensions over the scale factor,
     // rounded up (IIIF's canonical tile size), computed without overflow
-    // (`1 + (regionW - 1) / scaleFactor` for positive `regionW`, `scaleFactor`).
+    // (`1 + (dim - 1) / scaleFactor` for positive `dim`, `scaleFactor`).
     let sizeW = 1 + (regionW - 1) / scaleFactor
+    let sizeH: Int? = includeHeight ? (1 + (regionH - 1) / scaleFactor) : nil
     return url(
       serviceID: serviceID,
       region: .xywh(regionX, regionY, regionW, regionH),
-      size: .exact(sizeW, nil),
+      size: .exact(sizeW, sizeH),
       quality: "default",
       format: format
     )

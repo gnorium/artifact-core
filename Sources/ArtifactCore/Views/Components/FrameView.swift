@@ -854,6 +854,18 @@ internal enum FrameInteractivity {
       frameH = height
       lastImages = images
       lastLive = live
+      guard width > 0, height > 0 else {
+        compositor?.clear()
+        syncInteractivity()
+        onNoImage?()
+        return
+      }
+      if !live && images.isEmpty {
+        compositor?.clear()
+        syncInteractivity()
+        onNoImage?()
+        return
+      }
       fitToViewport()
       compositor?.setCanvas(serviceID: serviceID, width: width, height: height, images: images, live: live)
       updateTransform()
@@ -864,6 +876,11 @@ internal enum FrameInteractivity {
     /// its current viewport region when already laid out.
     func retry() {
       guard frameW > 0, frameH > 0 else { return }
+      guard lastLive || !lastImages.isEmpty else {
+        compositor?.clear()
+        onNoImage?()
+        return
+      }
       let preserved = viewportW > 0 && viewportH > 0 ? surface.region : nil
       compositor?.resetHealth()
       fitToViewport()
@@ -885,12 +902,21 @@ internal enum FrameInteractivity {
       clearElement()
     }
 
-    /// Laid again, the viewport having changed its size (fullscreen, the
-    /// markup's pane put away): at its fit, or the session's zoom over it
-    /// (`fitToViewport`).
-    func refit() {
-      guard frameW > 0, frameH > 0 else { return }
-      fitToViewport()
+    /// Laid again after a container transition (fullscreen, markup pane
+    /// toggled), preserving the live or supplied normalized viewport region
+    /// and clamping only where the new bounds require it (`F164`).
+    func refit(preserving region: ViewerZoom.Region? = nil) {
+      guard frameW > 0, frameH > 0, let vp = viewport, let rect = vp.getBoundingClientRect() else { return }
+      let width = rect.width > 0 ? rect.width : 900
+      let height = rect.height > 0 ? rect.height : 500
+      let kept = region ?? (viewportW > 0 && viewportH > 0 ? surface.region : nil)
+      surface.refitPreservingRegion(
+        kept,
+        viewportWidth: width, viewportHeight: height,
+        fit: ViewerZoom.Surface.fit(
+          frameWidth: surface.frameWidth, frameHeight: surface.frameHeight, viewportWidth: width,
+          viewportHeight: height),
+        fallbackScale: parseDouble(sessionStorage.getItem(ViewerZoom.frameKey) ?? ""))
       updateTransform()
     }
 
@@ -1795,11 +1821,14 @@ internal enum FrameInteractivity {
     }
 
     /// A drag on a vertex's handle: the vertex follows the pointer, kept
-    /// inside the image, the box around the polygon with it; told live and
-    /// once more when the drag ends.
+    /// inside the image, rejecting collapsed or degenerate polygons before
+    /// updating live state or emitting edits (`F165`).
     private func beginVertex(_ index: Int) {
       guard index >= 0, index * 2 + 1 < vertices.count else { return }
       endDrag()
+      let startVertices = vertices
+      let startRegion = (regionX, regionY, regionW, regionH)
+      let startCrop = (cropX, cropY, cropW, cropH)
       dragEditing = true
       dragMoved = false
       viewport?.setAttribute(data("dragging"), "true")
@@ -1808,7 +1837,7 @@ internal enum FrameInteractivity {
         let point = framePoint(clientX: e.clientX, clientY: e.clientY)
         let prevX = vertices[index * 2]
         let prevY = vertices[index * 2 + 1]
-        moveVertex(index, toX: point.x, y: point.y)
+        guard moveVertex(index, toX: point.x, y: point.y) else { return }
         guard index * 2 + 1 < vertices.count else { return }
         if vertices[index * 2] != prevX || vertices[index * 2 + 1] != prevY {
           dragMoved = true
@@ -1819,37 +1848,57 @@ internal enum FrameInteractivity {
       }
       mouseUpListener = window.addEventListener(.mouseup) { [self] _ in
         let moved = dragMoved
+        let valid = MarkupRegion.isValidPolygon(vertices)
         dragEditing = false
         endDrag()
         guard moved, index >= 0, index * 2 + 1 < vertices.count else { return }
+        guard valid else {
+          vertices = startVertices
+          regionX = startRegion.0; regionY = startRegion.1; regionW = startRegion.2; regionH = startRegion.3
+          cropX = startCrop.0; cropY = startCrop.1; cropW = startCrop.2; cropH = startCrop.3
+          drawCrop(); drawRegion(); drawVertices()
+          onEditCancel?()
+          return
+        }
         onVertexEdit?(index, vertices[index * 2], vertices[index * 2 + 1], true)
       }
       blurListener = window.addEventListener("blur") { [self] _ in
+        vertices = startVertices
+        regionX = startRegion.0; regionY = startRegion.1; regionW = startRegion.2; regionH = startRegion.3
+        cropX = startCrop.0; cropY = startCrop.1; cropW = startCrop.2; cropH = startCrop.3
         endDrag()
+        drawCrop(); drawRegion(); drawVertices()
       }
     }
 
     /// Vertex `index` at a point of the image (pixels), whole in the
-    /// 0–1000 space; the region's box and the crop box follow.
-    private func moveVertex(_ index: Int, toX px: Double, y py: Double) {
+    /// 0–1000 space; validates candidate polygon geometry before mutating
+    /// live state (`F165`). Returns `false` when the move would collapse or
+    /// invalidate the polygon.
+    @discardableResult
+    private func moveVertex(_ index: Int, toX px: Double, y py: Double) -> Bool {
       guard index >= 0, index * 2 + 1 < vertices.count, frameW > 0, frameH > 0, px.isFinite, py.isFinite else {
-        return
+        return false
       }
-      vertices[index * 2] = max(0, min(1000, Int((px / Double(frameW) * 1000).rounded())))
-      vertices[index * 2 + 1] = max(0, min(1000, Int((py / Double(frameH) * 1000).rounded())))
-      if let box = MarkupRegion.box(around: vertices) {
-        regionX = Double(box.x)
-        regionY = Double(box.y)
-        regionW = Double(box.width)
-        regionH = Double(box.height)
-        cropX = regionX * Double(frameW) / 1000
-        cropY = regionY * Double(frameH) / 1000
-        cropW = regionW * Double(frameW) / 1000
-        cropH = regionH * Double(frameH) / 1000
+      var candidate = vertices
+      candidate[index * 2] = max(0, min(1000, Int((px / Double(frameW) * 1000).rounded())))
+      candidate[index * 2 + 1] = max(0, min(1000, Int((py / Double(frameH) * 1000).rounded())))
+      guard MarkupRegion.isValidPolygon(candidate), let box = MarkupRegion.box(around: candidate) else {
+        return false
       }
+      vertices = candidate
+      regionX = Double(box.x)
+      regionY = Double(box.y)
+      regionW = Double(box.width)
+      regionH = Double(box.height)
+      cropX = regionX * Double(frameW) / 1000
+      cropY = regionY * Double(frameH) / 1000
+      cropW = regionW * Double(frameW) / 1000
+      cropH = regionH * Double(frameH) / 1000
       drawCrop()
       drawRegion()
       drawVertices()
+      return true
     }
 
     /// A point of the viewport in image pixels, kept on the image.

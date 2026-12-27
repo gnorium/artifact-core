@@ -214,6 +214,32 @@ public enum ViewerZoom {
       clampPan()
     }
 
+    /// Refits the surface for a container transition (such as fullscreen) while
+    /// preserving a captured normalized region (`centerX`, `centerY`, `scale`),
+    /// clamping zoom and pan only where the new viewport bounds require it
+    /// (`F164`). Falls back to `lay(...)` only when no prior region exists.
+    mutating func refitPreservingRegion(
+      _ kept: Region?, viewportWidth width: Double, viewportHeight height: Double, fit: Double,
+      fallbackScale: Double? = nil
+    ) {
+      guard let kept else {
+        lay(viewportWidth: width, viewportHeight: height, fit: fit, scale: fallbackScale)
+        return
+      }
+      viewportWidth = width
+      viewportHeight = height
+      minZoom = fit
+      guard frameWidth > 0, frameHeight > 0 else { return }
+      let targetScale = kept.scale.isFinite && kept.scale > 0 ? kept.scale : 1.0
+      zoom = clamped(minZoom * targetScale)
+      atFit = isFit(zoom)
+      let cx = kept.centerX.isFinite ? kept.centerX : 0.5
+      let cy = kept.centerY.isFinite ? kept.centerY : 0.5
+      panX = viewportWidth / 2 - cx * frameWidth * zoom
+      panY = viewportHeight / 2 - cy * frameHeight * zoom
+      clampPan()
+    }
+
     /// `value`, clamped to the fit and the actual size, about a point of
     /// the viewport (which stays where it is under the pointer).
     public mutating func zoom(to value: Double, aboutX cx: Double, y cy: Double) {

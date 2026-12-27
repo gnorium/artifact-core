@@ -8,6 +8,11 @@ public struct LanguageMap: Sendable {
   public struct Entry: Sendable {
     public let language: String
     public let values: [String]
+
+    public init(language: String, values: [String]) {
+      self.language = language
+      self.values = values
+    }
   }
 
   private var entries: [Entry]
@@ -17,18 +22,22 @@ public struct LanguageMap: Sendable {
   }
 
   public init(_ entries: [Entry]) {
-    self.entries = entries
+    self.entries = Self.sortedEntries(entries)
+  }
+
+  private static func sortedEntries(_ raw: [Entry]) -> [Entry] {
+    raw.sorted { stringCompare($0.language, $1.language) < 0 }
   }
 
   #if SERVER
     public init(_ storage: [String: [String]]) {
-      self.entries = storage.map { Entry(language: $0.key, values: $0.value) }
+      self.entries = Self.sortedEntries(storage.map { Entry(language: $0.key, values: $0.value) })
     }
 
     public init(from decoder: Decoder) throws {
       let container = try decoder.singleValueContainer()
       let storage = try container.decode([String: [String]].self)
-      entries = storage.map { Entry(language: $0.key, values: $0.value) }
+      entries = Self.sortedEntries(storage.map { Entry(language: $0.key, values: $0.value) })
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -39,18 +48,46 @@ public struct LanguageMap: Sendable {
     }
   #endif
 
+  private func firstNonEmptyValue(in entry: Entry) -> String? {
+    for value in entry.values where !stringIsEmpty(value) {
+      return value
+    }
+    return nil
+  }
+
   private func entry(for lang: String) -> Entry? {
-    entries.first { stringEquals($0.language, lang) }
+    for entry in entries where stringEquals(entry.language, lang) {
+      return entry
+    }
+    let needle = stringLowercased(lang)
+    for entry in entries where stringEquals(stringLowercased(entry.language), needle) {
+      return entry
+    }
+    return nil
+  }
+
+  private func firstNonEmptyValue(for lang: String) -> String? {
+    for entry in entries where stringEquals(entry.language, lang) {
+      if let value = firstNonEmptyValue(in: entry) { return value }
+    }
+    let needle = stringLowercased(lang)
+    for entry in entries where stringEquals(stringLowercased(entry.language), needle) {
+      if let value = firstNonEmptyValue(in: entry) { return value }
+    }
+    return nil
   }
 
   public var best: String {
-    if let en = entry(for: "en")?.values.first { return en }
-    if let none = entry(for: "none")?.values.first { return none }
-    return entries.first?.values.first ?? ""
+    if let en = firstNonEmptyValue(for: "en") { return en }
+    if let none = firstNonEmptyValue(for: "none") { return none }
+    for entry in entries {
+      if let value = firstNonEmptyValue(in: entry) { return value }
+    }
+    return ""
   }
 
   public func best(for lang: String) -> String {
-    entry(for: lang)?.values.first ?? best
+    firstNonEmptyValue(for: lang) ?? best
   }
 
   public subscript(lang: String) -> [String]? {

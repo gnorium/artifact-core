@@ -43,8 +43,12 @@ struct ServiceInfo: Sendable {
   /// rejects requests instead of silently treating the cap as unlimited (`F89`).
   let hasInvalidMaxLimit: Bool
   /// Whether the service accepts arbitrary `w,` size requests (IIIF level 1/2
-  /// or explicit `sizeByW`/`sizeByWh`). False on IIIF Image API 3.0 `level0`.
+  /// or explicit `sizeByW`). False on IIIF Image API 3.0 `level0` and on
+  /// services advertising only `sizeByWh` (`F150`).
   let supportsArbitrarySizes: Bool
+  /// Whether the service accepts arbitrary `w,h` size requests (IIIF level 2
+  /// or explicit `sizeByWh`).
+  let supportsSizeByWh: Bool
   let format: String
 
   /// The primary tile group's width; nil where it advertises none.
@@ -72,6 +76,7 @@ struct ServiceInfo: Sendable {
     maxArea: Int64? = nil,
     hasInvalidMaxLimit: Bool = false,
     supportsArbitrarySizes: Bool = true,
+    supportsSizeByWh: Bool = false,
     format: String = ServiceInfo.defaultFormat
   ) {
     self.version = version
@@ -103,6 +108,7 @@ struct ServiceInfo: Sendable {
     self.maxArea = maxArea
     self.hasInvalidMaxLimit = hasInvalidMaxLimit
     self.supportsArbitrarySizes = supportsArbitrarySizes
+    self.supportsSizeByWh = supportsSizeByWh
     self.format = format
   }
 
@@ -161,7 +167,7 @@ struct ServiceInfo: Sendable {
       } else if stringEquals(key, "maxWidth") {
         if !seenMaxWidth {
           seenMaxWidth = true
-          if let parsed = parseInt(raw), parsed > 0 {
+          if let parsed = Self.parsePositiveIntCapped(raw) {
             maxWidth = parsed
           } else {
             hasInvalidMaxLimit = true
@@ -170,7 +176,7 @@ struct ServiceInfo: Sendable {
       } else if stringEquals(key, "maxHeight") {
         if !seenMaxHeight {
           seenMaxHeight = true
-          if let parsed = parseInt(raw), parsed > 0 {
+          if let parsed = Self.parsePositiveIntCapped(raw) {
             maxHeight = parsed
           } else {
             hasInvalidMaxLimit = true
@@ -196,7 +202,35 @@ struct ServiceInfo: Sendable {
     guard let width, let height, width > 0, height > 0 else { return nil }
 
     let version = Self.detectVersion(contextRaw: contextRaw, typeRaw: typeRaw, profileRaw: profileRaw)
-    let supportsArbitrarySizes = Self.detectArbitrarySizeSupport(
+    // IIIF Image API 2.1 profile objects may declare `maxWidth`, `maxHeight`,
+    // and `maxArea` inside the `profile` array (`F149`). Merge with `min` so
+    // no advertised limit is ever relaxed.
+    if version == .v2, let profileRaw {
+      for entry in jsonArrayElements(profileRaw) {
+        for (key, raw) in jsonObjectMembers(entry) {
+          if stringEquals(key, "maxWidth") {
+            if let parsed = Self.parsePositiveIntCapped(raw) {
+              maxWidth = maxWidth.map { min($0, parsed) } ?? parsed
+            } else {
+              hasInvalidMaxLimit = true
+            }
+          } else if stringEquals(key, "maxHeight") {
+            if let parsed = Self.parsePositiveIntCapped(raw) {
+              maxHeight = maxHeight.map { min($0, parsed) } ?? parsed
+            } else {
+              hasInvalidMaxLimit = true
+            }
+          } else if stringEquals(key, "maxArea") {
+            if let parsed = parseInt64(raw), parsed > 0 {
+              maxArea = maxArea.map { min($0, parsed) } ?? parsed
+            } else {
+              hasInvalidMaxLimit = true
+            }
+          }
+        }
+      }
+    }
+    let sizeSupport = Self.detectSizeSupport(
       version: version, profileRaw: profileRaw, extraFeaturesRaw: extraFeaturesRaw)
 
     var sizePairs: [AdvertisedSize] = []
@@ -285,8 +319,17 @@ struct ServiceInfo: Sendable {
       maxHeight: maxHeight,
       maxArea: maxArea,
       hasInvalidMaxLimit: hasInvalidMaxLimit,
-      supportsArbitrarySizes: supportsArbitrarySizes,
+      supportsArbitrarySizes: sizeSupport.sizeByW,
+      supportsSizeByWh: sizeSupport.sizeByWh,
       format: format)
+  }
+
+  /// Parses a positive integer cap via 64-bit `parseInt64`, saturating values
+  /// above `Int.max` on WASI32 to `Int.max` so valid caps never misreport as
+  /// malformed (`F149`, `F152`).
+  private static func parsePositiveIntCapped(_ raw: String) -> Int? {
+    guard let parsed = parseInt64(raw), parsed > 0 else { return nil }
+    return parsed > Int64(Int.max) ? Int.max : Int(parsed)
   }
 
   /// Detects IIIF Image API 2 vs 3 from `type`, `@context`, and `profile`.
@@ -320,44 +363,49 @@ struct ServiceInfo: Sendable {
     return .v2
   }
 
-  /// Whether the service supports arbitrary width-only (`w,`) size requests.
-  /// IIIF Image API 3.0 `level0` (and v2 `level0`) only guarantee advertised
-  /// size pairs unless `sizeByW`/`sizeByWh` is explicitly advertised.
-  private static func detectArbitrarySizeSupport(
+  /// Whether the service supports arbitrary width-only (`w,`) and exact (`w,h`)
+  /// size requests. IIIF Image API 3.0 `level0` (and v2 `level0`) only guarantee
+  /// advertised size pairs unless `sizeByW`/`sizeByWh` is explicitly advertised.
+  /// `sizeByWh` alone does NOT enable bare `w,` requests (`F150`).
+  private static func detectSizeSupport(
     version: IIIFVersion, profileRaw: String?, extraFeaturesRaw: String?
-  ) -> Bool {
-    if let extraFeaturesRaw {
-      if jsonArrayContainsString(extraFeaturesRaw, "sizeByW")
-        || jsonArrayContainsString(extraFeaturesRaw, "sizeByWh")
-      {
-        return true
-      }
-    }
+  ) -> (sizeByW: Bool, sizeByWh: Bool) {
+    let extraW = extraFeaturesRaw.map { jsonArrayContainsString($0, "sizeByW") } ?? false
+    let extraWh = extraFeaturesRaw.map { jsonArrayContainsString($0, "sizeByWh") } ?? false
     switch version {
     case .v3:
-      guard let profileRaw, let decoded = jsonStringLiteral(profileRaw) else { return false }
-      if stringEquals(decoded, "level1") || stringEquals(decoded, "level2") {
-        return true
+      guard let profileRaw, let decoded = jsonStringLiteral(profileRaw) else {
+        return (sizeByW: extraW, sizeByWh: extraWh)
       }
-      return false
+      if stringEquals(decoded, "level2") {
+        return (sizeByW: true, sizeByWh: true)
+      }
+      if stringEquals(decoded, "level1") {
+        return (sizeByW: true, sizeByWh: extraWh)
+      }
+      return (sizeByW: extraW, sizeByWh: extraWh)
     case .v2:
-      guard let profileRaw else { return true }
+      guard let profileRaw else { return (sizeByW: true, sizeByWh: extraWh) }
       if let decoded = jsonStringLiteral(profileRaw) {
-        return !stringContains(decoded, "level0")
+        let isLevel0 = stringContains(decoded, "level0")
+        let isLevel2 = stringContains(decoded, "level2")
+        return (sizeByW: !isLevel0 || extraW, sizeByWh: isLevel2 || extraWh)
       }
       var isLevel0 = false
-      var hasArbitraryFeature = false
+      var isLevel2 = false
+      var hasW = extraW
+      var hasWh = extraWh
       for entry in jsonArrayElements(profileRaw) {
-        if let decoded = jsonStringLiteral(entry), stringContains(decoded, "level0") {
-          isLevel0 = true
+        if let decoded = jsonStringLiteral(entry) {
+          if stringContains(decoded, "level0") { isLevel0 = true }
+          if stringContains(decoded, "level2") { isLevel2 = true }
         }
         for (key, raw) in jsonObjectMembers(entry) where stringEquals(key, "supports") {
-          if jsonArrayContainsString(raw, "sizeByW") || jsonArrayContainsString(raw, "sizeByWh") {
-            hasArbitraryFeature = true
-          }
+          if jsonArrayContainsString(raw, "sizeByW") { hasW = true }
+          if jsonArrayContainsString(raw, "sizeByWh") { hasWh = true }
         }
       }
-      return isLevel0 ? hasArbitraryFeature : true
+      return (sizeByW: isLevel0 ? hasW : true, sizeByWh: isLevel2 || hasWh)
     }
   }
 
@@ -436,9 +484,21 @@ struct ServiceInfo: Sendable {
 ///
 /// Pure arithmetic, shared by the client's compositor and its tests.
 struct TilePyramid: Sendable {
-  /// The full image, in pixels.
+  /// A tile's destination rectangle transformed into canvas coordinates (`F148`).
+  struct CanvasRect: Sendable, Equatable {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+  }
+
+  /// The full image service's native dimensions, in pixels (`F148`).
   let width: Int
   let height: Int
+  /// The canvas dimensions the image paints onto, in canvas units (`F148`).
+  /// Equal to `(width, height)` when constructed without separate canvas dims.
+  let canvasWidth: Int
+  let canvasHeight: Int
   /// What its service advertises; nil before (or without) its `info.json`.
   let info: ServiceInfo?
   /// Its scale factors across all advertised tile groups, finest first
@@ -457,6 +517,8 @@ struct TilePyramid: Sendable {
     let clampedHeight = max(1, height)
     self.width = clampedWidth
     self.height = clampedHeight
+    self.canvasWidth = clampedWidth
+    self.canvasHeight = clampedHeight
     self.info = info
     let computedFactors = Self.computeScaleFactors(width: clampedWidth, info: info)
     self.scaleFactors = computedFactors
@@ -471,6 +533,59 @@ struct TilePyramid: Sendable {
       widths.append(pair.width)
     }
     self.wholeLadder = widths
+  }
+
+  /// Constructs a pyramid mapping a service image's native dimensions
+  /// (`info.width` × `info.height`) onto a canvas of `(canvasWidth, canvasHeight)`
+  /// so tile regions always cover the full service image (`F148`).
+  init(canvasWidth: Int, canvasHeight: Int, info: ServiceInfo?) {
+    let safeCanvasW = max(1, canvasWidth)
+    let safeCanvasH = max(1, canvasHeight)
+    let nativeW: Int
+    let nativeH: Int
+    if let info, info.width > 0, info.height > 0 {
+      nativeW = info.width
+      nativeH = info.height
+    } else {
+      nativeW = safeCanvasW
+      nativeH = safeCanvasH
+    }
+    self.width = nativeW
+    self.height = nativeH
+    self.canvasWidth = safeCanvasW
+    self.canvasHeight = safeCanvasH
+    self.info = info
+    let computedFactors = Self.computeScaleFactors(width: nativeW, info: info)
+    self.scaleFactors = computedFactors
+    let computedSizes = Self.computeWholeSizeLadder(
+      width: nativeW, height: nativeH, info: info, scaleFactors: computedFactors)
+    self.wholeSizeLadder = computedSizes
+    var widths: [Int] = []
+    widths.reserveCapacity(computedSizes.count)
+    var lastW: Int?
+    for pair in computedSizes where lastW != pair.width {
+      lastW = pair.width
+      widths.append(pair.width)
+    }
+    self.wholeLadder = widths
+  }
+
+  /// Maps a native image-pixel tile region (with optional overlap) into canvas
+  /// coordinates (`F148`).
+  func canvasRect(
+    for box: (x: Int, y: Int, width: Int, height: Int), overlapX: Int = 0, overlapY: Int = 0
+  ) -> CanvasRect {
+    let scaleX = Double(canvasWidth) / Double(width)
+    let scaleY = Double(canvasHeight) / Double(height)
+    let (rawW, wOverflow) = box.width.addingReportingOverflow(overlapX)
+    let (rawH, hOverflow) = box.height.addingReportingOverflow(overlapY)
+    let tileW = Double(wOverflow ? box.width : rawW)
+    let tileH = Double(hOverflow ? box.height : rawH)
+    return CanvasRect(
+      x: Double(box.x) * scaleX,
+      y: Double(box.y) * scaleY,
+      width: tileW * scaleX,
+      height: tileH * scaleY)
   }
 
   /// `ceil(value / factor)`.
@@ -496,14 +611,17 @@ struct TilePyramid: Sendable {
     return info?.tileHeight ?? tileWidth
   }
 
-  /// Whether the service advertises usable tiles.
+  /// Whether the service advertises usable tiles (at least one tile group with
+  /// positive scale factors).
   var hasTiles: Bool {
     guard let info, !info.hasInvalidMaxLimit else { return false }
-    return !info.tileConfigs.isEmpty
+    return info.tileConfigs.contains { config in
+      config.scaleFactors.contains { $0 > 0 }
+    }
   }
 
   /// The tile geometry group serving `scale`, searching every advertised
-  /// entry in `info.tileConfigs` (not only `tiles[0]`, `F91`).
+  /// entry in `info.tileConfigs` (not only `tiles[0]`, `F151`).
   func tileConfig(forScale scale: Int) -> TileConfig? {
     guard let info, !info.hasInvalidMaxLimit, scale > 0 else { return nil }
     for config in info.tileConfigs {
@@ -511,7 +629,7 @@ struct TilePyramid: Sendable {
         return config
       }
     }
-    return info.tileConfigs.first
+    return nil
   }
 
   private static func computeScaleFactors(width: Int, info: ServiceInfo?) -> [Int] {
@@ -601,8 +719,8 @@ struct TilePyramid: Sendable {
     var candidates: [AdvertisedSize] = []
     if let info, !info.advertisedSizes.isEmpty {
       candidates = info.advertisedSizes
-    } else if let info, info.version == .v3 && !info.supportsArbitrarySizes {
-      // IIIF 3 level-0 without advertised `sizes`: do not synthesize unsupported `w,` sizes.
+    } else if let info, !info.supportsArbitrarySizes {
+      // Level-0 service without advertised `sizes`: do not synthesize unsupported `w,` sizes.
       return []
     } else {
       candidates.reserveCapacity(scaleFactors.count)
@@ -639,12 +757,12 @@ struct TilePyramid: Sendable {
 
   /// The width to ask for to show `needed` pixels across: the narrowest
   /// the service serves that is at least that wide and is not `unusable`,
-  /// else the widest that is not; nil if every one is. Only widths under
-  /// `below` when it is given.
-  func wholeWidth(atLeast needed: Int, below: Int = Int.max, unusable: (Int) -> Bool) -> Int? {
+  /// else the widest that is not; nil if every one is. Only widths strictly
+  /// under `below` when `below` is given (`F152` — avoids exclusive `Int.max` sentinel).
+  func wholeWidth(atLeast needed: Int, below: Int? = nil, unusable: (Int) -> Bool) -> Int? {
     var enough: Int?
     var widest: Int?
-    for rung in wholeLadder where rung < below && !unusable(rung) {
+    for rung in wholeLadder where (below.map { rung < $0 } ?? true) && !unusable(rung) {
       if widest == nil { widest = rung }
       if rung >= needed { enough = rung }
     }
@@ -704,7 +822,7 @@ struct TilePyramid: Sendable {
   /// match their canonical size (`F91`).
   func tileSizeParameter(scale: Int, box: (x: Int, y: Int, width: Int, height: Int)) -> String {
     let exactW = Self.scaled(box.width, by: scale)
-    if let info, info.version == .v3, !info.supportsArbitrarySizes {
+    if let info, !info.supportsArbitrarySizes {
       let config = tileConfig(forScale: scale)
       let clampedW = config.map { min($0.width, exactW) } ?? exactW
       let exactH = Self.scaled(box.height, by: scale)
@@ -737,7 +855,7 @@ struct TilePyramid: Sendable {
   /// advertised `(width, height)` size pair.
   func wholePath(size: AdvertisedSize, format: String) -> String {
     let sizeParam: String
-    if let info, info.version == .v3, !info.supportsArbitrarySizes {
+    if let info, !info.supportsArbitrarySizes {
       sizeParam = stringJoin([intToString(size.width), ",", intToString(size.height)], separator: "")
     } else {
       sizeParam = stringJoin([intToString(size.width), ","], separator: "")
@@ -763,13 +881,20 @@ struct TilePyramid: Sendable {
     TileURL.appendingPath(wholeMaxPath(format: format), to: service)
   }
 
-  /// The whole image at a width, in one request. On IIIF Image API 3.0
-  /// `level0` services, resolves the matching advertised `(width, height)`
-  /// pair and emits exact `w,h`, or `max` if no matching pair exists.
+  /// The whole image at a width, in one request. On services without arbitrary
+  /// `w,` support, resolves the matching advertised `(width, height)` pair and
+  /// emits exact `w,h` (or computed `w,h` when `sizeByWh` is advertised), or
+  /// `max`/`full` if no matching pair exists (`F150`).
   func wholeURL(service: String, width: Int, format: String) -> String {
-    if let info, info.version == .v3, !info.supportsArbitrarySizes {
+    if let info, !info.supportsArbitrarySizes {
       if let pair = advertisedSize(forWidth: width) {
         return wholeURL(service: service, size: pair, format: format)
+      }
+      if info.supportsSizeByWh {
+        let computedH = height(atWidth: width)
+        return TileURL.appendingPath(
+          stringJoin(["full/", intToString(width), ",", intToString(computedH), "/0/default.", format], separator: ""),
+          to: service)
       }
       return wholeMaxURL(service: service, format: format)
     }
@@ -806,8 +931,12 @@ struct TilePyramid: Sendable {
     guard let config = tileConfig(forScale: scale), scale > 0, zoom > 0, zoom.isFinite, panX.isFinite, panY.isFinite,
       viewportWidth > 0, viewportWidth.isFinite, viewportHeight > 0, viewportHeight.isFinite
     else { return .empty }
-    let spanX = Double(config.width) * Double(scale) * zoom
-    let spanY = Double(config.height) * Double(scale) * zoom
+    // Transform viewport culling and distance ordering between canvas space
+    // and the image service's native pixel space (`F148`).
+    let imageZoomX = zoom * (Double(canvasWidth) / Double(width))
+    let imageZoomY = zoom * (Double(canvasHeight) / Double(height))
+    let spanX = Double(config.width) * Double(scale) * imageZoomX
+    let spanY = Double(config.height) * Double(scale) * imageZoomY
     guard spanX > 0, spanX.isFinite, spanY > 0, spanY.isFinite else { return .empty }
     let columns = columns(scale: scale)
     let rows = rows(scale: scale)
@@ -827,8 +956,8 @@ struct TilePyramid: Sendable {
     for row in firstRow...lastRow {
       for column in firstColumn...lastColumn {
         let box = region(scale: scale, column: column, row: row)
-        let dx = (Double(box.x) + Double(box.width) / 2) * zoom - middleX
-        let dy = (Double(box.y) + Double(box.height) / 2) * zoom - middleY
+        let dx = (Double(box.x) + Double(box.width) / 2) * imageZoomX - middleX
+        let dy = (Double(box.y) + Double(box.height) / 2) * imageZoomY - middleY
         found.append((column, row, dx * dx + dy * dy))
       }
     }

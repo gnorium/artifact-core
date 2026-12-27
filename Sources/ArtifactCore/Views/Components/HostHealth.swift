@@ -106,6 +106,11 @@ final class HostHealth: @unchecked Sendable {
   /// Maximum distinct failed widths tracked per host.
   static let maxBadWidths = 64
 
+  /// Classifies permanent HTTP client error codes that must not trigger retries (`F159`).
+  static func isTerminalHTTPStatus(_ status: Int) -> Bool {
+    status == 400 || status == 403 || status == 404 || status == 410
+  }
+
   static func clampedDelay(_ ms: Double) -> Double {
     guard ms.isFinite else { return maximumTimeout }
     return min(maximumTimeout, max(0, ms))
@@ -124,9 +129,41 @@ final class HostHealth: @unchecked Sendable {
   private var opens = [0, 0, 0]
   private var probing = [false, false, false]
   private var badWidths: [(width: Int, until: Double, failures: Int)] = []
+  private var nextListenerToken = 1
+  private var listeners: [(token: Int, callback: () -> Void)] = []
 
   init(name: String) {
     self.name = name
+  }
+
+  /// Registers a gate-transition listener woken on probe completion, failure,
+  /// cancellation, breaker change, or explicit reset (`F157`). Returns a token
+  /// for `unregisterListener(_:)`.
+  @discardableResult
+  func registerListener(_ callback: @escaping () -> Void) -> Int {
+    let token = nextListenerToken
+    nextListenerToken &+= 1
+    if nextListenerToken <= 0 { nextListenerToken = 1 }
+    listeners.append((token: token, callback: callback))
+    return token
+  }
+
+  /// Removes a previously registered gate-transition listener.
+  func unregisterListener(_ token: Int) {
+    listeners.removeAll { $0.token == token }
+  }
+
+  /// Current count of registered gate-transition listeners.
+  var listenerCount: Int { listeners.count }
+
+  private func notifyListeners() {
+    guard !listeners.isEmpty else { return }
+    let snapshot = listeners
+    for entry in snapshot {
+      if listeners.contains(where: { $0.token == entry.token }) {
+        entry.callback()
+      }
+    }
   }
 
   /// Whether the class has another to fall back to while it is unproven.
@@ -235,7 +272,9 @@ final class HostHealth: @unchecked Sendable {
   /// A request is let go, cancelled, with no answer to learn from.
   func cancelled(_ kind: Kind, probe: Bool) {
     inflight = max(0, inflight - 1)
+    let wasProbing = probe && probing[kind.rawValue]
     if probe { probing[kind.rawValue] = false }
+    if wasProbing { notifyListeners() }
   }
 
   /// A request answered or failed. Returns whether the breaker opened or
@@ -244,12 +283,14 @@ final class HostHealth: @unchecked Sendable {
   func finished(_ kind: Kind, outcome: Outcome, probe: Bool, now: Double) -> Bool {
     let index = kind.rawValue
     inflight = max(0, inflight - 1)
+    let wasProbing = probe && probing[index]
     if probe { probing[index] = false }
     switch outcome {
     case let .answered(latency):
       let first = answered[index] == 0
       answered[index] += 1
       streak[index] = 0
+      let changed: Bool
       if openedAt[index] >= 0 {
         // The host answers again: what was measured while it failed is
         // let go, and failure/answer counts reset to a clean baseline so
@@ -259,13 +300,16 @@ final class HostHealth: @unchecked Sendable {
         failures[index] = 0
         answered[index] = 1
         latencies[index] = [latency]
-        return true
+        changed = true
+      } else {
+        latencies[index].append(latency)
+        if latencies[index].count > Self.maxLatencySamples * 2 {
+          latencies[index].removeFirst(latencies[index].count - Self.maxLatencySamples)
+        }
+        changed = first && Self.hasFallback(kind)
       }
-      latencies[index].append(latency)
-      if latencies[index].count > Self.maxLatencySamples * 2 {
-        latencies[index].removeFirst(latencies[index].count - Self.maxLatencySamples)
-      }
-      return first && Self.hasFallback(kind)
+      if changed || wasProbing { notifyListeners() }
+      return changed
     case let .failed(after):
       failures[index] += 1
       streak[index] += 1
@@ -274,12 +318,15 @@ final class HostHealth: @unchecked Sendable {
         // own opens it again.
         guard probe else { return false }
         open(kind, now: now, after: after)
+        notifyListeners()
         return true
       }
       if probe || streak[index] >= tolerance(kind) {
         open(kind, now: now, after: after)
+        notifyListeners()
         return true
       }
+      if wasProbing { notifyListeners() }
       return false
     }
   }
@@ -336,17 +383,28 @@ final class HostHealth: @unchecked Sendable {
 
   /// A width the host served after all.
   func clearBad(width: Int) {
+    let before = badWidths.count
     badWidths.removeAll { $0.width == width }
+    if badWidths.count != before { notifyListeners() }
   }
 
   /// Clears breaker cooldowns and bad widths for an explicit reader retry.
   func reset() {
+    let hadState = openedAt[0] >= 0 || openedAt[1] >= 0 || openedAt[2] >= 0
+      || probing[0] || probing[1] || probing[2]
+      || !badWidths.isEmpty
     streak = [0, 0, 0]
     openedAt = [-1.0, -1.0, -1.0]
     coolDowns = [0.0, 0.0, 0.0]
     opens = [0, 0, 0]
     probing = [false, false, false]
     badWidths = []
+    if hadState { notifyListeners() }
+  }
+
+  /// Whether a class currently has an in-flight probe request.
+  func isProbing(_ kind: Kind) -> Bool {
+    probing[kind.rawValue]
   }
 
   /// When the next of its waits is over—a breaker's cool-down, a width
@@ -361,5 +419,98 @@ final class HostHealth: @unchecked Sendable {
     for index in 0..<3 where openedAt[index] >= 0 { consider(openedAt[index] + coolDowns[index]) }
     for entry in badWidths { consider(entry.until) }
     return soonest
+  }
+}
+
+/// Retains archived plain-image copies whose hosts are temporarily cooling down
+/// or probing instead of discarding them while another copy is tried (`F158`).
+struct ArchiveCopyQueue: Sendable {
+  enum Next: Sendable, Equatable {
+    case immediate(String)
+    case deferred(String, observed: [String])
+    case exhausted
+  }
+
+  private(set) var active: [String] = []
+  private(set) var deferred: [String] = []
+
+  init(_ copies: [String] = []) {
+    self.active = copies
+    self.deferred = []
+  }
+
+  mutating func reset(_ copies: [String]) {
+    active = copies
+    deferred = []
+  }
+
+  mutating func requeue(_ copy: String) {
+    deferred.insert(copy, at: 0)
+  }
+
+  func hasEligibleDeferred(now: Double, gate: (String, Double) -> HostHealth.Gate) -> Bool {
+    for candidate in deferred where gate(candidate, now) != .closed {
+      return true
+    }
+    return false
+  }
+
+  /// Selects the next copy to attempt:
+  /// 1. First ready copy from `active` (`.open` or `.probe`), moving skipped
+  ///    `.closed` copies into `deferred` without dropping them.
+  /// 2. If `active` is empty and `deferred` is non-empty, promotes `deferred`
+  ///    and picks an eligible copy immediately if any reopened; otherwise waits
+  ///    on the copy with the earliest wake-up (`nextChange`), returning all
+  ///    deferred URLs so listeners wake on whichever host transitions first.
+  /// 3. Returns `.exhausted` only when both `active` and `deferred` are empty.
+  mutating func next(
+    now: Double,
+    gate: (String, Double) -> HostHealth.Gate,
+    nextChange: (String, Double) -> Double?
+  ) -> Next {
+    while !active.isEmpty {
+      let candidate = active.removeFirst()
+      if gate(candidate, now) != .closed {
+        return .immediate(candidate)
+      }
+      deferred.append(candidate)
+    }
+    guard !deferred.isEmpty else { return .exhausted }
+
+    let waiting = deferred
+    deferred = []
+    for index in waiting.indices {
+      if gate(waiting[index], now) != .closed {
+        let chosen = waiting[index]
+        for otherIndex in waiting.indices where otherIndex != index {
+          deferred.append(waiting[otherIndex])
+        }
+        return .immediate(chosen)
+      }
+    }
+
+    // All remaining copies are currently `.closed`: pick the earliest waking
+    // host (preferring hosts with `nextChange == nil`, i.e. blocked behind an
+    // active probe that notifies listeners on completion/cancellation).
+    var bestIndex = 0
+    var bestTime = nextChange(waiting[0], now)
+    for index in 1..<waiting.count {
+      let candidateTime = nextChange(waiting[index], now)
+      switch (bestTime, candidateTime) {
+      case (.some(let current), .some(let proposed)) where proposed < current:
+        bestIndex = index
+        bestTime = proposed
+      case (.some, .none):
+        bestIndex = index
+        bestTime = nil
+      default:
+        break
+      }
+    }
+    let chosen = waiting[bestIndex]
+    for otherIndex in waiting.indices where otherIndex != bestIndex {
+      deferred.append(waiting[otherIndex])
+    }
+    return .deferred(chosen, observed: waiting)
   }
 }
