@@ -1789,6 +1789,14 @@ import EmbeddedSwiftUtilities
         "&[data-overlay-registered='true']:not([data-compare-overlay='true']) .artifact-markup"
       ) {
         overflow(.hidden).important()
+        backgroundColor(.transparent).important()
+        borderInlineEnd(.none).important()
+        borderBlockEnd(.none).important()
+      }
+      selector(
+        "&[data-overlay-active='true']:not([data-overlay-fading='true']):not([data-compare-overlay='true']):not([data-frame-compare-overlay='true']) .artifact-object"
+      ) {
+        CSS.Property("opacity", "0.25")
       }
       selector("&[data-overlay-active='true'] .frame-viewport") { CSS.Property("touch-action", "none") }
       selector("& .artifact-detach-toggle[data-pressed='true'] .button-view:disabled") {
@@ -5685,6 +5693,7 @@ public enum ArtifactCropMode {
       self.overlayOn = on
       self.showFind()
       self.reflectSyncApplies()
+      self.fadeOverlay()
       if on && self.parseDiffOverlayActive {
         self.invalidateStructure()
       }
