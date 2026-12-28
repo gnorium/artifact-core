@@ -243,7 +243,11 @@ public enum ViewerZoom {
     /// `value`, clamped to the fit and the actual size, about a point of
     /// the viewport (which stays where it is under the pointer).
     public mutating func zoom(to value: Double, aboutX cx: Double, y cy: Double) {
-      let newZoom = clamped(value)
+      var newZoom = clamped(value)
+      let span = max(frameWidth, frameHeight)
+      if value <= zoom, span > 0, span * (newZoom - minZoom) < 1.0 {
+        newZoom = minZoom
+      }
       if zoom > 0 {
         panX = cx - (cx - panX) * (newZoom / zoom)
         panY = cy - (cy - panY) * (newZoom / zoom)

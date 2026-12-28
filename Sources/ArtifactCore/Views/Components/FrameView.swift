@@ -1272,13 +1272,37 @@ internal enum FrameInteractivity {
       let right = panX + reach[2] * zoom
       let top = panY + reach[1] * zoom
       let bottom = panY + reach[3] * zoom
+      let boxW = right - left
+      let boxH = bottom - top
       var moved = false
-      if left < 0 || right > viewportW {
-        panX += left < 0 || right - left > viewportW ? -left : viewportW - right
+      if boxW >= viewportW {
+        if left > 0 {
+          panX -= left
+          moved = true
+        } else if right < viewportW {
+          panX += viewportW - right
+          moved = true
+        }
+      } else if left < 0 {
+        panX -= left
+        moved = true
+      } else if right > viewportW {
+        panX += viewportW - right
         moved = true
       }
-      if top < 0 || bottom > viewportH {
-        panY += top < 0 || bottom - top > viewportH ? -top : viewportH - bottom
+      if boxH >= viewportH {
+        if top > 0 {
+          panY -= top
+          moved = true
+        } else if bottom < viewportH {
+          panY += viewportH - bottom
+          moved = true
+        }
+      } else if top < 0 {
+        panY -= top
+        moved = true
+      } else if bottom > viewportH {
+        panY += viewportH - bottom
         moved = true
       }
       if moved {

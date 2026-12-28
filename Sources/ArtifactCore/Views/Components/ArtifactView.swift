@@ -7450,6 +7450,7 @@ public enum ArtifactCropMode {
       panMoved = false
       panStart = (event.clientX, event.clientY, pane.scrollLeft, pane.scrollTop)
       pendingScrollDrag = nil
+      pointParse(at: nil)
       endPan()
       panMoveListener = window.addEventListener(.mousemove) { [self] e in
         guard let start = self.panStart, let pane = self.parsePane else { return }
@@ -7681,10 +7682,14 @@ public enum ArtifactCropMode {
       // text block's share mapped as a number zoomed Hamlet Q1's cover
       // past its fit, its edge cut off, and the text, mapped back, past
       // its own, a scrollbar across.
+      let textSpan = max(layer.width, layer.height)
+      let atFit = text.scale <= Self.wholeScale || (text.scale - 1) * lastFit * textSpan < 1
+      let mappedScale = atFit ? 1 : 1 + (text.scale - 1) * factor
+      let mappedMax = max(1, 1 + (max(1, text.maxScale) - 1) * factor)
       return .init(
         centerX: mapped.x / sizing.width,
         centerY: mapped.y / sizing.height,
-        scale: text.scale <= Self.wholeScale ? 1 : text.scale * factor, maxScale: text.maxScale * factor)
+        scale: mappedScale, maxScale: mappedMax)
     }
 
     /// A region of the image as the text's (`frameTerms` the other way via the
@@ -7704,10 +7709,14 @@ public enum ArtifactCropMode {
       // the fit of the page turned from (`lastFit`) over a layer not yet
       // laid out, and the page turned to (Hamlet Q1's cover from p. 3,
       // user 2026-10-31) opened at that zoom, its leaf cut off.
+      let frameSpan = max(sizing.width, sizing.height)
+      let atFit = frame.scale <= Self.wholeScale || (frame.scale - 1) * sizing.fit * frameSpan < 1
+      let mappedScale = atFit ? 1 : 1 + (frame.scale - 1) * factor
+      let mappedMax = max(1, 1 + (max(1, frame.maxScale) - 1) * factor)
       return .init(
         centerX: mapped.x / layer.width,
         centerY: mapped.y / layer.height,
-        scale: frame.scale <= Self.wholeScale ? 1 : frame.scale * factor, maxScale: frame.maxScale * factor)
+        scale: mappedScale, maxScale: mappedMax)
     }
 
     /// How far over its fit the text zooms with no image beside it.
@@ -8175,6 +8184,7 @@ public enum ArtifactCropMode {
         scaleBox = parent
         scaleBox.style.display(.block)
       } else {
+        guard let preShown = layer.getBoundingClientRect(), preShown.width > 0, preShown.height > 0 else { return }
         scaleBox = document.createElement(.div)
         scaleBox.setAttribute(data("page-scale"), "true")
         scaleBox.style.setProperty("position", "relative")
@@ -8261,7 +8271,7 @@ public enum ArtifactCropMode {
         : overlayLeaving ? overlayZoomStart + (resting - overlayZoomStart) * overlayProgress : resting
       // Settled: a zoom a pixel or more over the fit, moved less than a
       // pixel, kept as it is; one within a pixel of the fit never is.
-      let settled = !overlayOn && !overlayLeaving && (previous - fit) * span >= 1 && abs(zoom - previous) * span < 1
+      let settled = anchor == nil && !overlayOn && !overlayLeaving && (previous - fit) * span >= 1 && abs(zoom - previous) * span < 1
       if settled { zoom = previous }
       // Never persist intermediate animation frames or overlay fit zoom over the reader's session zoom.
       let chosen = !animatingOverlay && !blank && (stored.zoom != nil || stored.atFit)
@@ -8557,7 +8567,7 @@ public enum ArtifactCropMode {
       // frame, for nothing.
       // Zooming on against a limit is the same: the zoom does not move, and
       // neither does the text under the pointer.
-      let settled = abs(zoom - previous) * max(box.width, box.height) / previous < 1
+      let settled = anchor == nil && abs(zoom - previous) * max(box.width, box.height) / previous < 1
       if settled { zoom = min(previous, across) }
       let held = settled ? nil : anchor
       // At the fit by the reader's choice alone (a zoom, a sync): a page
@@ -12248,7 +12258,9 @@ public enum ArtifactCropMode {
       }
       guard let object else { return }
       _ = object.addEventListener(.mousemove) { [self] event in
-        guard !(self.shownFrame?.isDragging ?? false) else { return }
+        guard self.panStart == nil, !self.parseSelecting, self.comparePanStart == nil,
+          !(self.shownFrame?.isDragging ?? false)
+        else { return }
         self.pointFrame(x: event.clientX, y: event.clientY)
       }
       _ = object.addEventListener(.mousedown) { [self] event in
@@ -12457,7 +12469,8 @@ public enum ArtifactCropMode {
     /// Parse-alone, Parse-over-Parse onion-skin (`parseDiffOverlayActive`),
     /// and Frame+Parse overlay (`pointOverlay`).
     private func pointParse(at item: DOM.Element?) {
-      guard let item, !parseSelecting, !selectsSentences, !rawVisible, !overlayLeaving,
+      guard let item, panStart == nil, comparePanStart == nil, !(shownFrame?.isDragging ?? false),
+        !parseSelecting, !selectsSentences, !rawVisible, !overlayLeaving,
         (!overlayOn || parseDiffOverlayActive || frameOverlayHoverActive)
       else {
         mark([])
@@ -12581,6 +12594,9 @@ public enum ArtifactCropMode {
     /// resolved via strict polygon membership (`F18`, `F21`), or an encoded
     /// element zone outlined strictly on its constituent fragments (`F19`).
     private func pointFrame(x: Double, y: Double) {
+      guard panStart == nil, !parseSelecting, comparePanStart == nil, !(shownFrame?.isDragging ?? false) else {
+        return
+      }
       guard corresponds, let canvas = shownFrame, let point = canvas.spacePoint(clientX: x, clientY: y),
         let links = currentWordLinks()
       else {
@@ -12594,7 +12610,7 @@ public enum ArtifactCropMode {
         canvas.clearElement()
         canvas.setClickable(true)
         markParse(hovered.parts, scrollTarget: hovered.scrollTarget)
-        canvas.showWord(hovered.boxes)
+        canvas.showWord(hovered.boxes, scrollIntoView: false)
         return
       }
       if let element = elementAt(point, in: links) {
@@ -12602,7 +12618,7 @@ public enum ArtifactCropMode {
           canvas.clearElement()
           canvas.setClickable(true)
           markParse(element.parts)
-          canvas.showWord(element.boxes)
+          canvas.showWord(element.boxes, scrollIntoView: false)
         } else {
           markParse([])
           canvas.setClickable(true)
@@ -12654,12 +12670,34 @@ public enum ArtifactCropMode {
       let height = pane.clientHeight
       let width = pane.clientWidth
       var moved = false
-      if top < 0 || top + box.height > height {
-        pane.scrollTop += top < 0 ? top : top + box.height - height
+      if box.height >= height {
+        if top > 0 {
+          pane.scrollTop += top
+          moved = true
+        } else if top + box.height < height {
+          pane.scrollTop += top + box.height - height
+          moved = true
+        }
+      } else if top < 0 {
+        pane.scrollTop += top
+        moved = true
+      } else if top + box.height > height {
+        pane.scrollTop += top + box.height - height
         moved = true
       }
-      if left < 0 || left + box.width > width {
-        pane.scrollLeft += left < 0 ? left : left + box.width - width
+      if box.width >= width {
+        if left > 0 {
+          pane.scrollLeft += left
+          moved = true
+        } else if left + box.width < width {
+          pane.scrollLeft += left + box.width - width
+          moved = true
+        }
+      } else if left < 0 {
+        pane.scrollLeft += left
+        moved = true
+      } else if left + box.width > width {
+        pane.scrollLeft += left + box.width - width
         moved = true
       }
       // The pane moved to show the scan's word: no move to match back.
@@ -13757,6 +13795,7 @@ public enum ArtifactCropMode {
         comparePanMoved = false
         comparePanStart = (event.clientX, event.clientY, 0, 0)
         pendingCompareOverlayDrag = (0, 0)
+        pointCompareParse(at: nil)
         endComparePan()
         comparePanMoveListener = window.addEventListener(.mousemove) { [self] e in
           guard let start = self.comparePanStart else { return }
@@ -13797,6 +13836,7 @@ public enum ArtifactCropMode {
       comparePanMoved = false
       comparePanStart = (event.clientX, event.clientY, pane.scrollLeft, pane.scrollTop)
       pendingCompareScrollDrag = nil
+      pointCompareParse(at: nil)
       endComparePan()
       comparePanMoveListener = window.addEventListener(.mousemove) { [self] e in
         guard let start = self.comparePanStart, let pane = self.compareParsePane else { return }
