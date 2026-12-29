@@ -6604,20 +6604,16 @@ public enum ArtifactCropMode {
           if (targetZoom - fit) * span < 1 { return fittedBack }
           let targetW = natural.width * targetZoom
           let targetH = natural.height * targetZoom
-          let x: Double
-          if targetW <= room.width {
-            x = (room.width - targetW) / 2
-          } else {
-            let centerX = pane.clientWidth > 0 ? pane.clientWidth / 2 - room.x : room.width / 2
-            x = min(0.0, max(room.width - targetW, centerX - tx * targetW))
-          }
-          let y: Double
-          if targetH <= room.height {
-            y = (room.height - targetH) / 2
-          } else {
-            let centerY = pane.clientHeight > 0 ? pane.clientHeight / 2 - room.y : room.height / 2
-            y = min(0.0, max(room.height - targetH, centerY - ty * targetH))
-          }
+          let availW = targetH > room.height && pane.clientWidth > 0 ? min(room.width, pane.clientWidth) : room.width
+          let availH = targetW > room.width && pane.clientHeight > 0 ? min(room.height, pane.clientHeight) : room.height
+          let centerX = pane.clientWidth > 0 ? pane.clientWidth / 2 - room.x : room.width / 2
+          let x = targetW <= availW
+            ? min(max(0.0, availW - targetW), max(0.0, centerX - tx * targetW))
+            : min(0.0, max(room.width - targetW, centerX - tx * targetW))
+          let centerY = pane.clientHeight > 0 ? pane.clientHeight / 2 - room.y : room.height / 2
+          let y = targetH <= availH
+            ? min(max(0.0, availH - targetH), max(0.0, centerY - ty * targetH))
+            : min(0.0, max(room.height - targetH, centerY - ty * targetH))
           return (zoom: targetZoom, x: x, y: y)
         }()
         let back = syncedBack
@@ -7400,6 +7396,7 @@ public enum ArtifactCropMode {
         panMoved = false
         panStart = (event.clientX, event.clientY, 0, 0)
         pendingOverlayDrag = (0, 0)
+        pointParse(at: nil)
         endPan()
         panMoveListener = window.addEventListener(.mousemove) { [self] e in
           guard let start = self.panStart else { return }
@@ -7912,19 +7909,122 @@ public enum ArtifactCropMode {
       scrollParse(to: textRegion, in: pane, layer: layer)
     }
 
+    private func setScaleBoxMargin(_ scaleBox: DOM.Element, property: String, value: Double) {
+      let raw = scaleBox.style.getPropertyValue(property)
+      if stringIsEmpty(raw) || abs(pixels(raw) - value) > 1e-4 {
+        scaleBox.style.setProperty(property, stringJoin([doubleToString(value), "px"], separator: ""))
+      }
+    }
+
     private func scrollParse(to region: ViewerZoom.Region, in pane: DOM.Element, layer: DOM.Element) {
+      let scaleBox: DOM.Element?
+      if let parent = layer.parentElement, stringEquals(parent.getAttribute(data("page-scale")) ?? "", "true") {
+        scaleBox = parent
+      } else {
+        scaleBox = nil
+      }
       if region.scale <= Self.wholeScale {
+        if let scaleBox, let paneBox = pane.getBoundingClientRect(), let box = layer.getBoundingClientRect() {
+          let screen = screenScale(of: pane, box: paneBox)
+          let style = window.getComputedStyle(pane)
+          let borderX = pixels(style.getPropertyValue("border-left-width")) + pixels(style.getPropertyValue("border-right-width"))
+          let borderY = pixels(style.getPropertyValue("border-top-width")) + pixels(style.getPropertyValue("border-bottom-width"))
+          let paddingX = pixels(style.getPropertyValue("padding-left")) + pixels(style.getPropertyValue("padding-right"))
+          let paddingY = pixels(style.getPropertyValue("padding-top")) + pixels(style.getPropertyValue("padding-bottom"))
+          let paneWidth = ViewerZoom.layoutFloor(paneBox.width / screen.x - borderX - paddingX)
+          let paneHeight = ViewerZoom.layoutFloor(paneBox.height / screen.y - borderY - paddingY)
+          if paneWidth > 0, paneHeight > 0 {
+            let scaleBoxWidth = ViewerZoom.layoutFloor(box.width / screen.x)
+            let scaleBoxHeight = ViewerZoom.layoutFloor(box.height / screen.y)
+            setScaleBoxMargin(
+              scaleBox, property: "margin-inline-start",
+              value: ViewerZoom.layoutFloor(max(0, (paneWidth - scaleBoxWidth) / 2)))
+            setScaleBoxMargin(
+              scaleBox, property: "margin-block-start",
+              value: ViewerZoom.layoutFloor(max(0, (paneHeight - scaleBoxHeight) / 2)))
+          }
+        }
         pane.scrollLeft = 0
         pane.scrollTop = 0
         matchedScroll = (0, 0)
         return
       }
-      guard let box = layer.getBoundingClientRect(), let paneBox = pane.getBoundingClientRect() else { return }
+      guard var box = layer.getBoundingClientRect(), let paneBox = pane.getBoundingClientRect() else { return }
+      let screen = screenScale(of: pane, box: paneBox)
+      let boxWidth = box.width / screen.x
+      let boxHeight = box.height / screen.y
+      let style = window.getComputedStyle(pane)
+      let borderLeft = pixels(style.getPropertyValue("border-left-width"))
+      let borderRight = pixels(style.getPropertyValue("border-right-width"))
+      let borderTop = pixels(style.getPropertyValue("border-top-width"))
+      let borderBottom = pixels(style.getPropertyValue("border-bottom-width"))
+      let paddingLeft = pixels(style.getPropertyValue("padding-left"))
+      let paddingRight = pixels(style.getPropertyValue("padding-right"))
+      let paddingTop = pixels(style.getPropertyValue("padding-top"))
+      let paddingBottom = pixels(style.getPropertyValue("padding-bottom"))
+      let insetX = borderLeft + paddingLeft
+      let insetY = borderTop + paddingTop
+      let paneWidth = ViewerZoom.layoutFloor(
+        paneBox.width / screen.x - borderLeft - borderRight - paddingLeft - paddingRight)
+      let paneHeight = ViewerZoom.layoutFloor(
+        paneBox.height / screen.y - borderTop - borderBottom - paddingTop - paddingBottom)
+      guard paneWidth > 0, paneHeight > 0 else { return }
+      let scaleBoxWidth = ViewerZoom.layoutFloor(boxWidth)
+      let scaleBoxHeight = ViewerZoom.layoutFloor(boxHeight)
+      let roomWidth: Double
+      let roomHeight: Double
+      if scaleBoxWidth <= paneWidth && scaleBoxHeight <= paneHeight {
+        roomWidth = paneWidth
+        roomHeight = paneHeight
+      } else {
+        roomWidth = pane.clientWidth > 0 ? min(paneWidth, pane.clientWidth - paddingLeft - paddingRight) : paneWidth
+        roomHeight = pane.clientHeight > 0 ? min(paneHeight, pane.clientHeight - paddingTop - paddingBottom) : paneHeight
+      }
+      var marginChanged = false
+      let scrollX: Bool
+      let scrollY: Bool
+      if let scaleBox, scaleBoxWidth <= roomWidth {
+        let desiredLeft = roomWidth / 2 - region.centerX * boxWidth
+        let clampedLeft = ViewerZoom.layoutFloor(max(0, min(max(0, roomWidth - scaleBoxWidth), desiredLeft)))
+        setScaleBoxMargin(scaleBox, property: "margin-inline-start", value: clampedLeft)
+        pane.scrollLeft = 0
+        scrollX = false
+      } else {
+        if let scaleBox {
+          let raw = scaleBox.style.getPropertyValue("margin-inline-start")
+          if stringIsEmpty(raw) || abs(pixels(raw)) > 1e-4 {
+            scaleBox.style.setProperty("margin-inline-start", "0px")
+            marginChanged = true
+          }
+        }
+        scrollX = true
+      }
+      if let scaleBox, scaleBoxHeight <= roomHeight {
+        let desiredTop = roomHeight / 2 - region.centerY * boxHeight
+        let clampedTop = ViewerZoom.layoutFloor(max(0, min(max(0, roomHeight - scaleBoxHeight), desiredTop)))
+        setScaleBoxMargin(scaleBox, property: "margin-block-start", value: clampedTop)
+        pane.scrollTop = 0
+        scrollY = false
+      } else {
+        if let scaleBox {
+          let raw = scaleBox.style.getPropertyValue("margin-block-start")
+          if stringIsEmpty(raw) || abs(pixels(raw)) > 1e-4 {
+            scaleBox.style.setProperty("margin-block-start", "0px")
+            marginChanged = true
+          }
+        }
+        scrollY = true
+      }
+      if marginChanged, let refreshed = layer.getBoundingClientRect() { box = refreshed }
       // The layer's place in what the pane scrolls, and the point to center.
-      let left = box.x - paneBox.x + pane.scrollLeft
-      let top = box.y - paneBox.y + pane.scrollTop
-      pane.scrollLeft = left + region.centerX * box.width - pane.clientWidth / 2
-      pane.scrollTop = top + region.centerY * box.height - pane.clientHeight / 2
+      if scrollX {
+        let left = (box.x - paneBox.x) / screen.x - insetX + pane.scrollLeft
+        pane.scrollLeft = left + region.centerX * boxWidth - roomWidth / 2
+      }
+      if scrollY {
+        let top = (box.y - paneBox.y) / screen.y - insetY + pane.scrollTop
+        pane.scrollTop = top + region.centerY * boxHeight - roomHeight / 2
+      }
       matchedScroll = (pane.scrollLeft, pane.scrollTop)
     }
 
@@ -8231,8 +8331,15 @@ public enum ArtifactCropMode {
       // Its fit: the whole leaf in the pane, no room past it (user,
       // 2026-10-31: the pane shows the leaf alone—the rest of the
       // photograph is not in the TEI—so fully zoomed out is the leaf
-      // fitting the pane, the image beside it or not).
-      let fit = containFit(width: natural.width, height: natural.height, paneWidth: paneWidth, paneHeight: paneHeight)
+      // fitting the pane, the image beside it or not). When paired with a
+      // shown, synced Frame, match `ViewerZoom.Surface.fit` without the 1.0
+      // cap so narrow/short leaves fill the pane alongside the scan.
+      let hasContent = hasParseContent(layer)
+      let fit = frameShown && !rawVisible && !reflowOn && tracesFrame && syncOn && shownFrame != nil && hasContent
+        ? ViewerZoom.Surface.fit(
+          frameWidth: natural.width, frameHeight: natural.height,
+          viewportWidth: paneWidth, viewportHeight: paneHeight)
+        : containFit(width: natural.width, height: natural.height, paneWidth: paneWidth, paneHeight: paneHeight)
       let overlaid = overlayRegistered && (overlayOn || overlayLeaving)
       let stored = storedZoom()
       // A leaf no zoom was set for, by the reader or the session, opens at
@@ -8250,7 +8357,7 @@ public enum ArtifactCropMode {
       // the image's zoom through, and the zoom the reader chose by hand
       // is kept, never stored over, for the next page that has one, which
       // takes it from the image (as a ratio to the image's fit).
-      let blank = anchor == nil && !hasParseContent(layer)
+      let blank = anchor == nil && !hasContent
       if blank { resting = fit }
       // Within a pixel of its fit the page is at its fit: a zoom a hair
       // over it (one read back from its attribute, a sync's ratio, the
@@ -8302,14 +8409,44 @@ public enum ArtifactCropMode {
         centerHeight = pane.clientHeight > 0
           ? min(paneHeight, pane.clientHeight - paddingTop - paddingBottom) : paneHeight
       }
-      scaleBox.style.setProperty(
-        "margin-inline-start",
-        stringJoin([doubleToString(ViewerZoom.layoutFloor(max(0, (centerWidth - scaleBoxWidth) / 2))), "px"], separator: ""))
+      let rawMarginX = scaleBox.style.getPropertyValue("margin-inline-start")
+      let rawMarginY = scaleBox.style.getPropertyValue("margin-block-start")
+      let marginX: Double
+      if scaleBoxWidth <= centerWidth {
+        if !animatingOverlay && zoom > fit && !stringIsEmpty(rawMarginX) && (matching || syncs) {
+          if !matching, !settled, let anchor, let point {
+            let anchorContentX = anchor.x / screen.x - insetX
+            marginX = ViewerZoom.layoutFloor(max(0, min(centerWidth - scaleBoxWidth, anchorContentX - point.0 * zoom)))
+          } else {
+            marginX = ViewerZoom.layoutFloor(max(0, min(centerWidth - scaleBoxWidth, pixels(rawMarginX))))
+          }
+        } else {
+          marginX = ViewerZoom.layoutFloor(max(0, (centerWidth - scaleBoxWidth) / 2))
+        }
+      } else {
+        marginX = 0
+      }
       // Down too, as the image is in its pane (user, 2026-10-28): a page
-      // shorter than its pane stands in its middle.
-      scaleBox.style.setProperty(
-        "margin-block-start",
-        stringJoin([doubleToString(ViewerZoom.layoutFloor(max(0, (centerHeight - scaleBoxHeight) / 2))), "px"], separator: ""))
+      // shorter than its pane stands in its middle. When zoomed and synced,
+      // preserve or anchor its margin so `scrollParse` and zooms stay aligned
+      // with Frame even when the leaf is shorter than its pane.
+      let marginY: Double
+      if scaleBoxHeight <= centerHeight {
+        if !animatingOverlay && zoom > fit && !stringIsEmpty(rawMarginY) && (matching || syncs) {
+          if !matching, !settled, let anchor, let point {
+            let anchorContentY = anchor.y / screen.y - insetY
+            marginY = ViewerZoom.layoutFloor(max(0, min(centerHeight - scaleBoxHeight, anchorContentY - point.1 * zoom)))
+          } else {
+            marginY = ViewerZoom.layoutFloor(max(0, min(centerHeight - scaleBoxHeight, pixels(rawMarginY))))
+          }
+        } else {
+          marginY = ViewerZoom.layoutFloor(max(0, (centerHeight - scaleBoxHeight) / 2))
+        }
+      } else {
+        marginY = 0
+      }
+      setScaleBoxMargin(scaleBox, property: "margin-inline-start", value: marginX)
+      setScaleBoxMargin(scaleBox, property: "margin-block-start", value: marginY)
       layer.setAttribute(data("zoom"), doubleToString(zoom))
       lastFit = fit
       if chosen {
@@ -12481,7 +12618,7 @@ public enum ArtifactCropMode {
       let hoverable = stringEquals(item.getAttribute("role") ?? "", "button")
         || item.hasAttribute(data("gloss-element"))
       if (corresponds || frameOverlayHoverActive), let canvas = shownFrame, let links = currentWordLinks() {
-        let panIntoView = !overlayOn
+        let panIntoView = !overlayOn && !syncs
         if let linked = links.words.first(where: { $0.parts.contains { $0.id == item.id } }) {
           canvas.clearElement()
           mark(linked.parts)
@@ -12609,7 +12746,7 @@ public enum ArtifactCropMode {
         let hovered = hoveredWords(for: hit, in: links)
         canvas.clearElement()
         canvas.setClickable(true)
-        markParse(hovered.parts, scrollTarget: hovered.scrollTarget)
+        markParse(hovered.parts, scrollTarget: hovered.scrollTarget, scrollIntoView: !syncs)
         canvas.showWord(hovered.boxes, scrollIntoView: false)
         return
       }
@@ -12617,7 +12754,7 @@ public enum ArtifactCropMode {
         if !element.parts.isEmpty {
           canvas.clearElement()
           canvas.setClickable(true)
-          markParse(element.parts)
+          markParse(element.parts, scrollIntoView: !syncs)
           canvas.showWord(element.boxes, scrollIntoView: false)
         } else {
           markParse([])
@@ -12657,12 +12794,13 @@ public enum ArtifactCropMode {
     /// Edition words marked as corresponding, scrolling the targeted fragment
     /// (`scrollTarget`, defaulting to the first part) into the pane's view the
     /// least it takes (`F21`); none unmarks them (and the scan's bands).
-    private func markParse(_ words: [DOM.Element], scrollTarget: DOM.Element? = nil) {
+    private func markParse(_ words: [DOM.Element], scrollTarget: DOM.Element? = nil, scrollIntoView: Bool = true) {
       mark(words)
       guard let word = scrollTarget ?? words.first else {
         shownFrame?.showWord([])
         return
       }
+      guard scrollIntoView else { return }
       guard let pane = parsePane, let paneBox = pane.getBoundingClientRect(), let box = word.getBoundingClientRect()
       else { return }
       let top = box.top - paneBox.top - pane.clientTop
@@ -12671,10 +12809,10 @@ public enum ArtifactCropMode {
       let width = pane.clientWidth
       var moved = false
       if box.height >= height {
-        if top > 0 {
+        if top >= height {
           pane.scrollTop += top
           moved = true
-        } else if top + box.height < height {
+        } else if top + box.height <= 0 {
           pane.scrollTop += top + box.height - height
           moved = true
         }
@@ -12686,10 +12824,10 @@ public enum ArtifactCropMode {
         moved = true
       }
       if box.width >= width {
-        if left > 0 {
+        if left >= width {
           pane.scrollLeft += left
           moved = true
-        } else if left + box.width < width {
+        } else if left + box.width <= 0 {
           pane.scrollLeft += left + box.width - width
           moved = true
         }

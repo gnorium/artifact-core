@@ -1276,10 +1276,10 @@ internal enum FrameInteractivity {
       let boxH = bottom - top
       var moved = false
       if boxW >= viewportW {
-        if left > 0 {
+        if left >= viewportW {
           panX -= left
           moved = true
-        } else if right < viewportW {
+        } else if right <= 0 {
           panX += viewportW - right
           moved = true
         }
@@ -1291,10 +1291,10 @@ internal enum FrameInteractivity {
         moved = true
       }
       if boxH >= viewportH {
-        if top > 0 {
+        if top >= viewportH {
           panY -= top
           moved = true
-        } else if bottom < viewportH {
+        } else if bottom <= 0 {
           panY += viewportH - bottom
           moved = true
         }
