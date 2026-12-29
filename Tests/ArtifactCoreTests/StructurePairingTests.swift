@@ -53,7 +53,7 @@ final class StructurePairingTests: XCTestCase {
     // Shorter-height guard is strict (<): apart == minHeight fails even when apart < maxHeight / 2.
     var tall = Self.row(0, 54)
     tall.baseline = 50
-    var short = Self.row(50, 62)
+    var short = StructureRow(left: 105, top: 50, right: 205, bottom: 62)
     short.baseline = 62
     XCTAssertFalse(StructurePairing.beside(tall, short))
     short.baseline = 61.5
@@ -62,7 +62,7 @@ final class StructurePairingTests: XCTestCase {
     // Half-taller guard is strict (<): apart == maxHeight / 2 fails even when apart < minHeight.
     var first = Self.row(0, 10)
     first.baseline = 10
-    var second = Self.row(5, 15)
+    var second = StructureRow(left: 105, top: 5, right: 205, bottom: 15)
     second.baseline = 15
     XCTAssertFalse(StructurePairing.beside(first, second))
     second.baseline = 14.5
@@ -76,6 +76,27 @@ final class StructurePairingTests: XCTestCase {
     var moreOverlap = Self.row(4, 14)
     moreOverlap.baseline = 10
     XCTAssertTrue(StructurePairing.beside(noBaseline, moreOverlap))
+  }
+
+  func testStackedOverlappingLinesNeverMergeWhenOneBoxExpands() {
+    // Hamlet Q1 p. 64 L33/L34: horizontally overlapping full-width lines a full leading apart.
+    var l33 = StructureRow(left: 2486, top: 4881, right: 4394, bottom: 5034)
+    l33.baseline = 4978
+    var l34 = StructureRow(left: 2503, top: 4917, right: 4677, bottom: 5180)
+    l34.baseline = 5089
+    XCTAssertFalse(StructurePairing.beside(l33, l34))
+    XCTAssertFalse(StructurePairing.beside(l34, l33))
+    XCTAssertEqual(StructurePairing.rows([l33, l34]).count, 2)
+
+    // Stacked fragments sharing one baseline (< minHeight / 4) still merge; == minHeight / 4 does not.
+    var base = StructureRow(left: 100, top: 0, right: 200, bottom: 20)
+    base.baseline = 15
+    var coincident = StructureRow(left: 100, top: 0, right: 200, bottom: 20)
+    coincident.baseline = 19.5
+    XCTAssertTrue(StructurePairing.beside(base, coincident))
+    var boundary = StructureRow(left: 100, top: 0, right: 200, bottom: 20)
+    boundary.baseline = 20
+    XCTAssertFalse(StructurePairing.beside(base, boundary))
   }
 
   func testRowsInPlaceArePairedWithinTheTolerance() throws {

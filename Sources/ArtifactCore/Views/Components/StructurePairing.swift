@@ -174,7 +174,10 @@ enum StructurePairing {
   /// as rows of their own, the line beside them unpaired)—and within the
   /// shorter's own height, so a line whose box a stain stretched tall never
   /// takes the line under it for its own (Hamlet Q1's title page,
-  /// 2026-10-30: a blot above the imprint joined it to the date); else, where a
+  /// 2026-10-30: a blot above the imprint joined it to the date); horizontally
+  /// stacked lines (overlapping by more than half the narrower's width) only
+  /// merge when their baselines coincide within a quarter of the shorter's
+  /// height; else, where a
   /// box has no baseline (a scan's line zone kept as a box), overlapping
   /// down the page by more than half the shorter's height. Lines one above
   /// the other overlap only by their ascenders and descenders where the
@@ -184,8 +187,14 @@ enum StructurePairing {
   static func beside(_ row: StructureRow, _ line: StructureRow) -> Bool {
     if let a = row.baseline, let b = line.baseline {
       let apart = abs(a - b)
-      return apart < max(row.bottom - row.top, line.bottom - line.top) / 2
-        && apart < min(row.bottom - row.top, line.bottom - line.top)
+      let rHeight = row.bottom - row.top
+      let lHeight = line.bottom - line.top
+      let inlineOverlap = min(row.right, line.right) - max(row.left, line.left)
+      let minInline = min(row.right - row.left, line.right - line.left)
+      if minInline > 0 && inlineOverlap > minInline / 2 {
+        return apart < min(rHeight, lHeight) / 4
+      }
+      return apart < max(rHeight, lHeight) / 2 && apart < min(rHeight, lHeight)
     }
     return min(row.bottom, line.bottom) - max(row.top, line.top) > min(row.bottom - row.top, line.bottom - line.top) / 2
   }
