@@ -6037,6 +6037,49 @@ public enum ArtifactCropMode {
       return values.count == 8 ? values : nil
     }
 
+    /// The scan box matching `textBlock` for pane sync only. A figure
+    /// supplies the anchor even when the page has no measured text block.
+    private func figureUnionZone(in pageOverride: DOM.Element? = nil) -> [Double]? {
+      guard let page = pageOverride ?? root.querySelector(".artifact-markup .tei-page[data-active='true']") else {
+        return nil
+      }
+      var bounds = InkExtent()
+      func include(_ box: [Double]) {
+        guard box[0] >= 0, box[1] >= 0, box[2] <= Self.zoneExtent, box[3] <= Self.zoneExtent else { return }
+        bounds.take(left: box[0], top: box[1], right: box[2], bottom: box[3])
+      }
+      figures: for figure in page.querySelectorAll(".tei-figure[data-zone]") {
+        var values: [Double] = []
+        for point in stringSplit(figure.getAttribute(data("zone")) ?? "", separator: " ") {
+          for value in stringSplit(point, separator: ",") where !stringIsEmpty(value) {
+            guard let number = parseDouble(value) else { continue figures }
+            values.append(number)
+          }
+        }
+        if values.count == 4 {
+          include(values)
+        } else if values.count == 8, let box = OverlayRegistration.polygonBox(values) {
+          include(box)
+        }
+      }
+      guard bounds.box != nil else { return nil }
+      // A spine also sets lettering between its ornaments. Include its
+      // anchored text in the same extent as the rendered ink.
+      let block = page.querySelector(".tei-text-block") ?? page
+      if block.querySelector(".tei-line:not(.tei-figure):not(.tei-line-gap)") != nil {
+        // TEIView marks element indices only when word marking is enabled.
+        let marked = block.querySelector("[data-gloss-element]:not(.tei-figure)") != nil
+        for element in OverlayRegistration.parseElementZones(page.getAttribute(data("element-zones")) ?? "") {
+          if marked {
+            let selector = stringJoin(["[data-gloss-element='", intToString(element.elementIndex), "']"], separator: "")
+            guard block.querySelector(selector) != nil else { continue }
+          }
+          for box in element.boxes { include(box) }
+        }
+      }
+      return [bounds.left, bounds.top, bounds.right, bounds.top, bounds.right, bounds.bottom, bounds.left, bounds.bottom]
+    }
+
     /// The page's rendered text block in the window: the ink box of all
     /// its type area sets—its text (`InkExtent`: its glyphs' ink, not their
     /// font boxes nor a line's trailing letter-spacing), its rules, its
@@ -7641,33 +7684,42 @@ public enum ArtifactCropMode {
       return shownFrame?.region.map(textTerms)?.maxScale
     }
 
-    /// The page's projective correspondence between its rendered text block and
-    /// its photographed scan text block (`OverlayRegistration.SyncTransform`),
-    /// plus the layer's unzoomed size. Nil where the page has no text block or
-    /// none is drawn; then each pane is matched by its whole, as before.
-    private func syncBlocks() -> (transform: OverlayRegistration.SyncTransform, layer: (width: Double, height: Double))? {
+    private typealias SyncBlocks = (
+      transform: OverlayRegistration.SyncTransform, layer: (width: Double, height: Double),
+      figureY: (text: Double, scan: Double)?
+    )
+
+    /// Map the rendered ink to the scan. Without a measured or figure
+    /// zone or rendered ink, each pane is matched by its whole.
+    private func syncBlocks() -> SyncBlocks? {
       // The layer's own size, its layout's: its box over the zoom its
       // attribute states read a page turned to, not yet scaled, at the
       // page before's zoom (Hamlet Q1's cover from p. 3, a zoom set by
       // hand, opened 5.7 times its fit; user 2026-10-31).
-      guard let sizing = shownFrame?.sizing, let zone = overlayZone(), let layer = shownLayer(),
+      let measured = overlayZone()
+      guard let sizing = shownFrame?.sizing, let zone = measured ?? figureUnionZone(), let layer = shownLayer(),
         layer.offsetWidth > 0, layer.offsetHeight > 0
       else { return nil }
       guard let ink = textBlock(in: layer, drawnAt: currentZoom()),
         let transform = OverlayRegistration.SyncTransform(
           textBlock: ink, scanZone: zone, scanSize: (sizing.width, sizing.height))
       else { return nil }
-      return (transform, (layer.offsetWidth, layer.offsetHeight))
+      if case .some = measured { return (transform, (layer.offsetWidth, layer.offsetHeight), nil) }
+      // Rounding a short leaf to offsetHeight magnifies the error when
+      // the viewport center lies far outside the ink.
+      let height = leafWatch?.leaf.id == layer.id && fittedLeaf.height > 0 ? fittedLeaf.height : layer.offsetHeight
+      let scanY = (zone[1] + zone[5]) / 2 * sizing.height / Self.zoneExtent
+      return (transform, (layer.offsetWidth, height), ((ink[1] + ink[3]) / 2, scanY))
     }
 
     /// A region of the text (fractions of its layer, its zoom over its fit)
     /// as the image's: mapped through the registered projective homography
     /// (`syncBlocks`) with local Jacobian zoom scale at the anchor (`F24`).
-    private func frameTerms(_ text: ViewerZoom.Region) -> ViewerZoom.Region {
-      guard let synced = syncBlocks(), let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
+    private func frameTerms(_ text: ViewerZoom.Region, synced: SyncBlocks?) -> ViewerZoom.Region {
+      guard let synced, let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
         pane.clientWidth > 0, text.scale > 0
       else { return text }
-      let (transform, layer) = synced
+      let (transform, layer, figureY) = synced
       guard let mapped = transform.mapTextToScan(
         x: text.centerX * layer.width, y: text.centerY * layer.height)
       else { return text }
@@ -7683,9 +7735,17 @@ public enum ArtifactCropMode {
       let atFit = text.scale <= Self.wholeScale || (text.scale - 1) * lastFit * textSpan < 1
       let mappedScale = atFit ? 1 : 1 + (text.scale - 1) * factor
       let mappedMax = max(1, 1 + (max(1, text.maxScale) - 1) * factor)
+      var centerY = mapped.y / sizing.height
+      let zoom = text.scale * lastFit
+      if let figureY, !atFit, layer.height * zoom <= pane.clientHeight {
+        // Preserve the ink center's offset in displayed pixels. The zoom
+        // follows the horizontal scale, which can differ from the vertical.
+        let offset = (text.centerY * layer.height - figureY.text) * zoom
+        centerY = (figureY.scan + offset / (mappedScale * sizing.fit)) / sizing.height
+      }
       return .init(
         centerX: mapped.x / sizing.width,
-        centerY: mapped.y / sizing.height,
+        centerY: centerY,
         scale: mappedScale, maxScale: mappedMax)
     }
 
@@ -7695,7 +7755,7 @@ public enum ArtifactCropMode {
       guard let synced = syncBlocks(), let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
         pane.clientWidth > 0, frame.scale > 0
       else { return frame }
-      let (transform, layer) = synced
+      let (transform, layer, figureY) = synced
       guard let mapped = transform.mapScanToText(
         x: frame.centerX * sizing.width, y: frame.centerY * sizing.height)
       else { return frame }
@@ -7710,9 +7770,17 @@ public enum ArtifactCropMode {
       let atFit = frame.scale <= Self.wholeScale || (frame.scale - 1) * sizing.fit * frameSpan < 1
       let mappedScale = atFit ? 1 : 1 + (frame.scale - 1) * factor
       let mappedMax = max(1, 1 + (max(1, frame.maxScale) - 1) * factor)
+      var centerY = mapped.y / layer.height
+      let zoom = mappedScale * lastFit
+      if let figureY, !atFit, layer.height * zoom <= pane.clientHeight {
+        // Frame's center already reflects its clamped pan, including when
+        // the scan is taller than its viewport. Invert frameTerms in pixels.
+        let offset = (frame.centerY * sizing.height - figureY.scan) * frame.scale * sizing.fit
+        centerY = (figureY.text + offset / zoom) / layer.height
+      }
       return .init(
         centerX: mapped.x / layer.width,
-        centerY: mapped.y / layer.height,
+        centerY: centerY,
         scale: mappedScale, maxScale: mappedMax)
     }
 
@@ -7822,7 +7890,24 @@ public enum ArtifactCropMode {
         if let frameRegion {
           self.applyMatchText(frameRegion: frameRegion)
         } else if frame, self.syncs, let canvas = self.shownFrame, let region = self.textRegion() {
-          canvas.show(region: self.frameTerms(region))
+          let synced = self.syncBlocks()
+          let target = self.frameTerms(region, synced: synced)
+          canvas.show(region: target)
+          // Frame centers a short image and clamps a tall one at its edges.
+          // Move only the short leaf's margin by the pan Frame could not take.
+          if target.scale > Self.wholeScale, let synced, let figureY = synced.figureY,
+            let actual = canvas.region, abs(actual.centerY - target.centerY) > 1e-6,
+            let pane = self.parsePane, let scaleBox = self.shownLayer()?.parentElement,
+            stringEquals(scaleBox.getAttribute(data("page-scale")) ?? "", "true")
+          {
+            let zoom = region.scale * self.lastFit
+            let height = ViewerZoom.layoutFloor(synced.layer.height * zoom)
+            if height <= pane.clientHeight, let sizing = canvas.sizing {
+              let scanY = canvas.panPosition.y + figureY.scan * canvas.currentZoom
+              let top = (pane.clientHeight - sizing.viewportHeight) / 2 + scanY - figureY.text * zoom
+              self.setShortLeafTop(scaleBox, top: top, room: pane.clientHeight - height)
+            }
+          }
         }
       }
     }
@@ -7916,6 +8001,10 @@ public enum ArtifactCropMode {
       }
     }
 
+    private func setShortLeafTop(_ scaleBox: DOM.Element, top: Double, room: Double) {
+      setScaleBoxMargin(scaleBox, property: "margin-block-start", value: ViewerZoom.layoutFloor(max(0, min(room, top))))
+    }
+
     private func scrollParse(to region: ViewerZoom.Region, in pane: DOM.Element, layer: DOM.Element) {
       let scaleBox: DOM.Element?
       if let parent = layer.parentElement, stringEquals(parent.getAttribute(data("page-scale")) ?? "", "true") {
@@ -8001,8 +8090,7 @@ public enum ArtifactCropMode {
       }
       if let scaleBox, scaleBoxHeight <= roomHeight {
         let desiredTop = roomHeight / 2 - region.centerY * boxHeight
-        let clampedTop = ViewerZoom.layoutFloor(max(0, min(max(0, roomHeight - scaleBoxHeight), desiredTop)))
-        setScaleBoxMargin(scaleBox, property: "margin-block-start", value: clampedTop)
+        setShortLeafTop(scaleBox, top: desiredTop, room: roomHeight - scaleBoxHeight)
         pane.scrollTop = 0
         scrollY = false
       } else {
@@ -9273,7 +9361,7 @@ public enum ArtifactCropMode {
         // Opening Frame from Parse diff or Parse alone: bring the scan to where
         // the reader is already inspecting Parse instead of pulling Parse back
         // to the scan's stale previous zoom/pan.
-        canvas.show(region: frameTerms(parseRegion))
+        canvas.show(region: frameTerms(parseRegion, synced: syncBlocks()))
         applyMatchTextRegion(parseRegion)
         pendingFrameRegion = nil
         pendingFrameMatch = true
