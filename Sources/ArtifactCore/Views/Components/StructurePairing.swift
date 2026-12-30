@@ -84,7 +84,7 @@ enum StructureAlignment: Equatable {
 }
 
 /// Bounded preparatory and DP work accountant shared across `StructurePairing`,
-/// `OverlayRegistration`, and visual comparison (`F173`, `F174`).
+/// `OverlayRegistration`, and visual comparison.
 struct ComparisonBudget {
   private(set) var remaining: Int
 
@@ -114,7 +114,7 @@ enum StructurePairing {
   }
 
   /// Groups `boxes` once by `scanBlock` in `O(N)` and sorts partition keys
-  /// (non-negative ascending, negative last) in `O(P log P)` (`F173`).
+  /// (non-negative ascending, negative last) in `O(P log P)`.
   static func groupedByPartition(
     _ boxes: [StructureRow], budget: inout ComparisonBudget
   ) -> [[StructureRow]]? {
@@ -211,7 +211,7 @@ enum StructurePairing {
   /// Vertical pieces stacked in the same column (and same physical `scanBlock`
   /// partition when `scanBlock >= 0`) joined into one column box, ordered
   /// right-to-left (`vertical-rl`) or left-to-right (`vertical-lr`) by column
-  /// center (`midX`), breaking ties top-to-bottom (`F173`).
+  /// center (`midX`), breaking ties top-to-bottom.
   static func columns(_ boxes: [StructureRow], rightToLeft: Bool) -> [StructureRow] {
     var budget = ComparisonBudget(limit: Int.max)
     return columnsChecked(boxes, rightToLeft: rightToLeft, budget: &budget) ?? []
@@ -335,7 +335,7 @@ enum StructurePairing {
     _ rows: [StructureRow], rightToLeft: Bool = false, vertical: Bool = false
   ) -> [StructureRow] {
     let startAlignment: StructureAlignment = (!vertical && rightToLeft) ? .right : .left
-    // Single O(N) reverse pass tracking seen block IDs (`F173`), avoiding O(N^2) tail scans.
+    // Single O(N) reverse pass tracking seen block IDs, avoiding O(N^2) tail scans.
     var seenBlocks: Set<Int32> = []
     var result = rows
     var index = result.count - 1
@@ -383,7 +383,7 @@ enum StructurePairing {
   }
 
   /// Checks preparatory input volume against `maxBudget` before grouping,
-  /// sorting, or allocating pairing matrices (`F173`).
+  /// sorting, or allocating pairing matrices.
   static func withinPrepBudget(
     editionCount: Int, scanCount: Int, maxBudget: Int = maxComparisonCells
   ) -> Bool {

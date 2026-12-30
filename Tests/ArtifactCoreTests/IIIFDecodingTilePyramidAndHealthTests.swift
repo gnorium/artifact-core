@@ -3,22 +3,22 @@ import XCTest
 
 @testable import ArtifactCore
 
-/// Wave 58 WP-58M regression coverage for Findings `F147`–`F159` (Contract C5):
-/// - `F147`: Plain painting image (`imgs`, `live: false`) and blank canvas decoding
-/// - `F148`: Native service-image coordinates mapped to canvas coordinates
-/// - `F149`: Implicit `maxHeight = maxWidth` and Image API 2.1 profile limits
-/// - `F150`: Version-specific `w,h` size syntax (`TilePyramid`, `TileURL.bestTile`, `sizeByWh`)
-/// - `F151`: Multiple tile definitions retained and queried per scale factor
-/// - `F152`: 64-bit `maxArea` limits and optional `below: Int? = nil` bound
-/// - `F153`: Hierarchical IIIF Presentation 3 `Range`, array `behavior`, recursive `RangeItem`
-/// - `F154`: `SpecificResource` targets and inline `TextualBody` without `id`
-/// - `F155`: Deterministic UTF-8-ordered, case-insensitive, non-empty `LanguageMap` selection
-/// - `F156`: Schema errors separated from transient unread fetch failures
-/// - `F157`: `HostHealth` gate-transition listener wake-up on probe success, failure, and cancel
-/// - `F158`: `ArchiveCopyQueue` retains deferred cooling copies instead of dropping them
-/// - `F159`: `ServiceImageLoadState` & `classifyResponse` bound retries and exhaust strictly once
-final class Wave58IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
-  // MARK: - F147: Plain painting images & blank canvases
+/// Regression coverage for IIIF manifest/service decoding, tile pyramids, and host health:
+/// - Plain painting image (`imgs`, `live: false`) and blank canvas decoding
+/// - Native service-image coordinates mapped to canvas coordinates
+/// - Implicit `maxHeight = maxWidth` and Image API 2.1 profile limits
+/// - Version-specific `w,h` size syntax (`TilePyramid`, `TileURL.bestTile`, `sizeByWh`)
+/// - Multiple tile definitions retained and queried per scale factor
+/// - 64-bit `maxArea` limits and optional `below: Int? = nil` bound
+/// - Hierarchical IIIF Presentation 3 `Range`, array `behavior`, recursive `RangeItem`
+/// - `SpecificResource` targets and inline `TextualBody` without `id`
+/// - Deterministic UTF-8-ordered, case-insensitive, non-empty `LanguageMap` selection
+/// - Schema errors separated from transient unread fetch failures
+/// - `HostHealth` gate-transition listener wake-up on probe success, failure, and cancel
+/// - `ArchiveCopyQueue` retains deferred cooling copies instead of dropping them
+/// - `ServiceImageLoadState` & `classifyResponse` bound retries and exhaust strictly once
+final class IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
+  // MARK: - Plain painting images & blank canvases
 
   func testPlainPaintingImageAndBlankCanvasDisableServiceAccess() {
     let json =
@@ -47,7 +47,7 @@ final class Wave58IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
     XCTAssertEqual(coerced.pages[0].images, [])
   }
 
-  // MARK: - F148: Native service coordinates mapped onto canvas space
+  // MARK: - Native service coordinates mapped onto canvas space
 
   func testTilePyramidMaps2000x2000ServiceOnto1000x1000Canvas() throws {
     let info = try XCTUnwrap(
@@ -80,7 +80,7 @@ final class Wave58IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
     XCTAssertEqual(dest.height, 232, accuracy: 1e-9)
   }
 
-  // MARK: - F149: Implicit maxHeight & Image API 2.1 profile limits
+  // MARK: - Implicit maxHeight & Image API 2.1 profile limits
 
   func testPortraitMaxWidthAndImageAPI2ProfileLimits() throws {
     let portrait = try XCTUnwrap(
@@ -110,7 +110,7 @@ final class Wave58IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
     XCTAssertTrue(badV2Profile.hasInvalidMaxLimit)
   }
 
-  // MARK: - F150: Version-specific w,h syntax & sizeByWh-only services
+  // MARK: - Version-specific w,h syntax & sizeByWh-only services
 
   func testIIIF3Level0AndSizeByWhOnlyAndBestTileExactDimensions() throws {
     let service = "https://img.example/iiif/3/item"
@@ -143,7 +143,7 @@ final class Wave58IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
     XCTAssertEqual(exactTile, service + "/2048,1536,298,64/149,32/0/default.jpg")
   }
 
-  // MARK: - F151: Additional tile definitions retained
+  // MARK: - Additional tile definitions retained
 
   func testMultipleTileDefinitionsChooseCorrectGridPerScale() throws {
     let info = try XCTUnwrap(
@@ -165,7 +165,7 @@ final class Wave58IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
     XCTAssertEqual(fitted.tiles.count, 16)
   }
 
-  // MARK: - F152: 64-bit maxArea & optional below bound
+  // MARK: - 64-bit maxArea & optional below bound
 
   func testMaxAreaThreeBillionAndOptionalBelowBound() throws {
     let info = try XCTUnwrap(
@@ -184,7 +184,7 @@ final class Wave58IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
     XCTAssertEqual(maxPyramid.wholeWidth(atLeast: Int.max, below: Int.max) { _ in false }, 100)
   }
 
-  // MARK: - F153 & F154: Hierarchical Ranges, SpecificResource, TextualBody
+  // MARK: - Hierarchical Ranges, SpecificResource, TextualBody
 
   func testHierarchicalRangeAndAnnotationTargetsAndTextualBodiesDecode() throws {
     let manifestJSON = #"""
@@ -299,7 +299,7 @@ final class Wave58IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
     XCTAssertEqual(roundTripped.items?.first?.items.first?.items?.first?.body?.primaryResource?.value, "Marginal note")
   }
 
-  // MARK: - F155: Deterministic LanguageMap selection
+  // MARK: - Deterministic LanguageMap selection
 
   func testLanguageMapSelectionIsDeterministicCaseInsensitiveAndSkipsEmptyValues() {
     let frDe = LanguageMap(["fr": ["Livre"], "de": ["Buch"]])
@@ -318,7 +318,7 @@ final class Wave58IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
     XCTAssertEqual(emptyStringInEnglish.best, "Book")
   }
 
-  // MARK: - F156: Permanent schema errors vs transient unread errors
+  // MARK: - Permanent schema errors vs transient unread errors
 
   func testArtifactManifestSeparatesSchemaErrorsFromTransientErrors() {
     let rawIIIF = ArtifactManifest.parse(
@@ -350,7 +350,7 @@ final class Wave58IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
     XCTAssertEqual(transient.canvasSwitch, .pending)
   }
 
-  // MARK: - F157: HostHealth gate-transition listeners
+  // MARK: - HostHealth gate-transition listeners
 
   func testHostHealthListenersWakeOnProbeSuccessFailureAndCancellation() {
     let host = HostHealth(name: "shared.example")
@@ -383,7 +383,7 @@ final class Wave58IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
     XCTAssertEqual(notifications, 3)
   }
 
-  // MARK: - F158: Deferred cooling archived copies are never discarded
+  // MARK: - Deferred cooling archived copies are never discarded
 
   func testArchiveCopyQueueRetainsCoolingCopyAfterOpenCopyFails() {
     let copyA = "https://cooling.example/a.jpg"
@@ -428,7 +428,7 @@ final class Wave58IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
       .exhausted)
   }
 
-  // MARK: - F159: Terminal HTTP classification & bounded ServiceImage retries
+  // MARK: - Terminal HTTP classification & bounded ServiceImage retries
 
   func testServiceInfoClassifyResponseAndBoundedExhaustionStateMachine() {
     for status in [400, 403, 404, 410] {

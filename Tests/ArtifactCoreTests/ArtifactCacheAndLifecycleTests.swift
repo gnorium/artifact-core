@@ -2,15 +2,15 @@ import XCTest
 
 @testable import ArtifactCore
 
-/// Wave 35 WP-35F regression coverage for Findings #14, #18, and #23 (artifact):
-/// - #18: Non-2xx HTTP response gates for manifest (`ManifestReads`) and IIIF
+/// Regression coverage for artifact caching, listener bounds, and observer fallbacks:
+/// - Non-2xx HTTP response gates for manifest (`ManifestReads`) and IIIF
 ///   `info.json` (`ServiceInfo.parseResponse`) caches and host health recording.
-/// - #14: Bounded one-shot `FigureListenerBookkeeping` across windowed page
+/// - Bounded one-shot `FigureListenerBookkeeping` across windowed page
 ///   eviction cycles.
-/// - #23 (artifact): Immediate fallback execution in `ArtifactNearObserver`
+/// - Immediate fallback execution in `ArtifactNearObserver`
 ///   (`whenNear`) when `IntersectionObserver` registration returns `< 0`.
-final class Wave35ArtifactCacheAndLifecycleTests: XCTestCase {
-  // MARK: - Group 1 (#18): Manifest non-2xx HTTP response gate
+final class ArtifactCacheAndLifecycleTests: XCTestCase {
+  // MARK: - Group 1: Manifest non-2xx HTTP response gate
 
   func testNonSuccessManifestResponseIsRejectedAsUnreadAndNeverCached() {
     let errorBody = #"{"canvases":[],"error":"Temporarily unavailable"}"#
@@ -56,7 +56,7 @@ final class Wave35ArtifactCacheAndLifecycleTests: XCTestCase {
     XCTAssertFalse(ArtifactManifest.shouldCacheResponse(ok: true, body: ""))
   }
 
-  // MARK: - Group 2 (#18): IIIF ServiceInfo non-2xx HTTP response gate
+  // MARK: - Group 2: IIIF ServiceInfo non-2xx HTTP response gate
 
   func testNonSuccessServiceInfoResponseReturnsNilAndNeverCachesOrMarksHostHealthy() {
     let validInfoJSON =
@@ -107,7 +107,7 @@ final class Wave35ArtifactCacheAndLifecycleTests: XCTestCase {
     XCTAssertNil(ServiceInfo.parseResponse(ok: true, body: "<html>503</html>"))
   }
 
-  // MARK: - Group 3 (#14): Bounded FigureListenerBookkeeping across eviction cycles
+  // MARK: - Group 3: Bounded FigureListenerBookkeeping across eviction cycles
 
   func testFigureListenerBookkeepingRejectsInvalidHandlesAndRemovesOneShotMatches() {
     var bookkeeping = FigureListenerBookkeeping()
@@ -200,7 +200,7 @@ final class Wave35ArtifactCacheAndLifecycleTests: XCTestCase {
     XCTAssertTrue(bookkeeping.isEmpty)
   }
 
-  // MARK: - Group 4 (#23 artifact): whenNear observer registration failure fallback
+  // MARK: - Group 4: whenNear observer registration failure fallback
 
   func testNearObserverRunsActionImmediatelyWhenRegistrationFails() {
     var observer = ArtifactNearObserver()

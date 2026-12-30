@@ -106,7 +106,7 @@ final class HostHealth: @unchecked Sendable {
   /// Maximum distinct failed widths tracked per host.
   static let maxBadWidths = 64
 
-  /// Classifies permanent HTTP client error codes that must not trigger retries (`F159`).
+  /// Classifies permanent HTTP client error codes that must not trigger retries.
   static func isTerminalHTTPStatus(_ status: Int) -> Bool {
     status == 400 || status == 403 || status == 404 || status == 410
   }
@@ -137,7 +137,7 @@ final class HostHealth: @unchecked Sendable {
   }
 
   /// Registers a gate-transition listener woken on probe completion, failure,
-  /// cancellation, breaker change, or explicit reset (`F157`). Returns a token
+  /// cancellation, breaker change, or explicit reset. Returns a token
   /// for `unregisterListener(_:)`.
   @discardableResult
   func registerListener(_ callback: @escaping () -> Void) -> Int {
@@ -423,7 +423,7 @@ final class HostHealth: @unchecked Sendable {
 }
 
 /// Retains archived plain-image copies whose hosts are temporarily cooling down
-/// or probing instead of discarding them while another copy is tried (`F158`).
+/// or probing instead of discarding them while another copy is tried.
 struct ArchiveCopyQueue: Sendable {
   enum Next: Sendable, Equatable {
     case immediate(String)

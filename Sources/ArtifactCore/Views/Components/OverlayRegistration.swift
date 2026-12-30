@@ -460,7 +460,7 @@ enum OverlayRegistration {
     return fraction / zoneExtent * width
   }
 
-  // MARK: - Snapshot/generation cache key (`F20`)
+  // MARK: - Snapshot/generation cache key
 
   /// Deterministic snapshot- and generation-pinned cache key for `WordLinks`,
   /// `Structure`, `OverlayTarget`, and `registrationShift`.
@@ -468,7 +468,7 @@ enum OverlayRegistration {
     stringJoin([serviceID, layer, snapshot, paneGen], separator: "\u{1F}")
   }
 
-  // MARK: - Polygon hit testing & multi-polygon element resolution (`F18`, `F19`, `F21`)
+  // MARK: - Polygon hit testing & multi-polygon element resolution
 
   /// A word's grouped visual fragment on the scan, retaining physical block,
   /// scan line, baseline, union box (for highlight bands), exact constituent
@@ -489,7 +489,7 @@ enum OverlayRegistration {
   /// Groups a word's scan zone IDs into visual fragments (matching `wordBoxes`'s
   /// height-compatible same-line grouping) while retaining each constituent
   /// zone's exact polygon, physical block, scan line, baseline, and 0-based
-  /// distinct-line `fragmentIndex` for split-word fragment navigation (`F21`).
+  /// distinct-line `fragmentIndex` for split-word fragment navigation.
   static func wordFragments(
     _ ids: [String], in zones: [ScanWordZone], index: StringIndexTable? = nil
   ) -> [WordFragment] {
@@ -572,7 +572,7 @@ enum OverlayRegistration {
     let zoneIndex: Int
   }
 
-  /// Multi-polygon element zone parsed from `data-element-zones` (`F19`).
+  /// Multi-polygon element zone parsed from `data-element-zones`.
   struct ParsedElementZone: Equatable {
     let elementIndex: Int
     let polygons: [[Double]]
@@ -677,7 +677,7 @@ enum OverlayRegistration {
   }
 
   /// Shared deterministic word hit resolver used identically by scan click,
-  /// scan hover, overlay hover, and compare-overlay hover (`F18`, `F21`):
+  /// scan hover, overlay hover, and compare-overlay hover:
   /// 1. Fast AABB pre-filter (`box`).
   /// 2. Strict `pointInPolygon` check against exact `polygon`.
   /// 3. Deterministic tie-break among containing polygons:
@@ -720,7 +720,7 @@ enum OverlayRegistration {
 
   /// Parses multi-polygon `data-element-zones`
   /// (`<index>:<x0>,<y0> <x1>,<y1> ...|<x0>,<y0> ...;...`) into independent
-  /// per-fragment polygons and AABBs in 0–1000 space (`F19`). Never unions
+  /// per-fragment polygons and AABBs in 0–1000 space. Never unions
   /// disjoint zones into one bounding rectangle.
   static func parseElementZones(_ text: String) -> [ParsedElementZone] {
     guard !stringIsEmpty(text) else { return [] }
@@ -758,8 +758,8 @@ enum OverlayRegistration {
   }
 
   /// Resolves an element hit by testing each fragment polygon independently
-  /// (AABB pre-filter + strict `pointInPolygon`), never unioning disjoint zones
-  /// (`F19`). Ties break by smallest fragment polygon area, then `elementIndex`,
+  /// (AABB pre-filter + strict `pointInPolygon`), never unioning disjoint zones.
+  /// Ties break by smallest fragment polygon area, then `elementIndex`,
   /// then `polygonIndex`.
   static func resolveElementHit(
     point: (x: Double, y: Double),
@@ -797,12 +797,12 @@ enum OverlayRegistration {
     return best?.hit
   }
 
-  // MARK: - Projective pane-sync & overlay-exit homography (`F24`)
+  // MARK: - Projective pane-sync & overlay-exit homography
 
   /// Bidirectional projective transform between the rendered text layer's
   /// unzoomed coordinates and the photographed scan's pixel coordinates,
   /// built from the 4 corners of the rendered text block and the 4 photographed
-  /// corners of the scan's text block zone (`F24`).
+  /// corners of the scan's text block zone.
   struct SyncTransform {
     let textToScan: Homography
     let scanToText: Homography
@@ -878,7 +878,7 @@ enum OverlayRegistration {
     }
   }
 
-  // MARK: - Logical-axis projection, vertical scan rows & partitioned highlight bands (`F26`, `F27`)
+  // MARK: - Logical-axis projection, vertical scan rows & partitioned highlight bands
 
   /// A row of the scan's structure laid in the shown layer's own pixels: its
   /// box, its lines' laid corners, and its sorted word boxes.
@@ -891,7 +891,7 @@ enum OverlayRegistration {
   /// Groups laid scan lines into reading-order rows (horizontal) or columns
   /// (`vertical-rl` / `vertical-lr`), partitioned once in `O(N)` by
   /// `box.scanBlock` when `scanBlock >= 0` so multi-column rows never merge
-  /// across column gutters (`F26`, `F27`, `F173`). Sorts word boxes along the
+  /// across column gutters. Sorts word boxes along the
   /// inline axis (X for horizontal, Y for vertical).
   static func scanRows(_ lines: [ScanRow], axis: InkExtent.WritingAxis = .horizontal) -> [ScanRow] {
     var budget = ComparisonBudget(limit: Int.max)
@@ -967,7 +967,7 @@ enum OverlayRegistration {
 
   /// Projects a physical `StructureRow` into logical `(inline, block)` space so
   /// horizontal, `vertical-lr`, and `vertical-rl` share one pairing and
-  /// registration implementation (`F26`):
+  /// registration implementation:
   /// - `.horizontal`: identity (`inline = X`, `block = Y`).
   /// - `.verticalLR`: `inline = Y`, `block = X` (columns progress left-to-right).
   /// - `.verticalRL`: `inline = Y`, `block = -X` (columns progress right-to-left).
@@ -991,7 +991,7 @@ enum OverlayRegistration {
   }
 
   /// Computes physical `(dx, dy)` registration shifts and row matches across
-  /// horizontal, `vertical-lr`, and `vertical-rl` writing axes (`F26`, `F27`).
+  /// horizontal, `vertical-lr`, and `vertical-rl` writing axes.
   static func registrationLogical(
     edition: [StructureRow], scan: [StructureRow], leading: Double,
     axis: InkExtent.WritingAxis,
@@ -1015,7 +1015,7 @@ enum OverlayRegistration {
   }
 
   /// Inline-axis registration shift in logical coordinates (`dx` for horizontal,
-  /// `dy` for vertical) (`F26`, `F27`).
+  /// `dy` for vertical).
   static func edgeShiftLogical(
     _ matches: [StructurePairing.Match], edition: [StructureRow], scan: [StructureRow],
     axis: InkExtent.WritingAxis
@@ -1027,7 +1027,7 @@ enum OverlayRegistration {
 
   /// Word boxes merged into per-line (horizontal) or per-column (vertical)
   /// highlight bands, strictly partitioned by physical `block` so multi-column
-  /// quote and find highlights never bridge column gutters (`F27`, `F26`).
+  /// quote and find highlights never bridge column gutters.
   static func lineBands(_ items: [(block: Int, box: [Double])], vertical: Bool = false) -> [[Double]] {
     let valid = items.filter { $0.box.count == 4 }
     let sorted = valid.sorted { a, b in

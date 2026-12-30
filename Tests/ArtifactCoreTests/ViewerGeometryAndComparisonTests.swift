@@ -4,26 +4,26 @@ import XCTest
 
 @testable import ArtifactCore
 
-/// Wave 58 WP-58N regression coverage for Findings F147, F156, F158, and F160–F176:
-/// - F147 / F156 / F158: Non-live/blank canvas metadata, permanent manifest schema
+/// Regression coverage for viewer navigation, zoom/geometry, indexing, and comparison:
+/// - Non-live/blank canvas metadata, permanent manifest schema
 ///   classification, and archive-copy preservation.
-/// - F160: Overflow-safe `startCanvas: Int.max` clamping before 1-based conversion.
-/// - F161 / F162: Explicit `(pageIndex, serviceID, occurrence)` pane matching with
+/// - Overflow-safe `startCanvas: Int.max` clamping before 1-based conversion.
+/// - Explicit `(pageIndex, serviceID, occurrence)` pane matching with
 ///   zero cross-canvas misattribution and repeated-service disambiguation.
-/// - F163: `ArtifactNavigationTarget` parsing and resolution for pending mid-load events.
-/// - F164: `ViewerZoom.Surface.refitPreservingRegion` retains pan across fullscreen transitions.
-/// - F165: Degenerate/collinear polygon rejection before mutating or committing edits.
-/// - F167: `MarkupRegion.isSame(as:)` tracks editability and source-span identity.
-/// - F168: UTF-8 byte-keyed `DocumentIndex`, `ByteMap`, and `ByteSet` (NFC/NFD distinct, O(1)).
-/// - F169: Namespace-qualified `tei:surface` and `tei:zone` resolution & non-TEI rejection.
-/// - F170: `BidiRunMeasurement` RTL/bidi detection and visual client-rect unioning.
-/// - F171: `ArtifactComparison.columnKey` honors `data-tei-column` identity.
-/// - F172: Strict transitive visual-row comparator on `(0,2), (0.4,1), (0.8,0)`.
-/// - F173: Single-pass partition grouping, reverse-pass `lastLinesStart`, and prep budgets.
-/// - F174: Ordered interval / spatial window binary-search helpers.
-/// - F175: Rule color fingerprinting and `currentColor` resolution.
-/// - F176: Strict `< 1.5` px visual-comparison equality threshold.
-final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
+/// - `ArtifactNavigationTarget` parsing and resolution for pending mid-load events.
+/// - `ViewerZoom.Surface.refitPreservingRegion` retains pan across fullscreen transitions.
+/// - Degenerate/collinear polygon rejection before mutating or committing edits.
+/// - `MarkupRegion.isSame(as:)` tracks editability and source-span identity.
+/// - UTF-8 byte-keyed `DocumentIndex`, `ByteMap`, and `ByteSet` (NFC/NFD distinct, O(1)).
+/// - Namespace-qualified `tei:surface` and `tei:zone` resolution & non-TEI rejection.
+/// - `BidiRunMeasurement` RTL/bidi detection and visual client-rect unioning.
+/// - `ArtifactComparison.columnKey` honors `data-tei-column` identity.
+/// - Strict transitive visual-row comparator on `(0,2), (0.4,1), (0.8,0)`.
+/// - Single-pass partition grouping, reverse-pass `lastLinesStart`, and prep budgets.
+/// - Ordered interval / spatial window binary-search helpers.
+/// - Rule color fingerprinting and `currentColor` resolution.
+/// - Strict `< 1.5` px visual-comparison equality threshold.
+final class ViewerGeometryAndComparisonTests: XCTestCase {
   private func elements(in node: DOM.Node) -> [DOM.Element] {
     guard let element = node as? DOM.Element else { return [] }
     return [element] + element.children.flatMap { elements(in: $0) }
@@ -33,7 +33,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     element.attributes.first { $0.0 == name }?.1
   }
 
-  // MARK: - F147 & F158: Non-live direct images & blank canvases
+  // MARK: - Non-live direct images & blank canvases
 
   func testManifestDistinguishesNonLiveDirectImagesAndBlankCanvases() {
     let manifest = ArtifactManifest.parse(
@@ -47,7 +47,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertFalse(manifest.pages[2].live)
   }
 
-  // MARK: - F156: Permanent schema errors halt retries
+  // MARK: - Permanent schema errors halt retries
 
   func testManifestSchemaClassifiesPermanentErrorsApartFromTransientFailures() {
     // Transient / retryable payloads.
@@ -73,7 +73,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError(#"{"canvases":["#))
   }
 
-  // MARK: - F160: Overflow-safe startCanvas clamping
+  // MARK: - Overflow-safe startCanvas clamping
 
   func testStartCanvasIntMaxNeverOverflowsDuringRendering() throws {
     XCTAssertEqual(ArtifactPageInput.clampedStartCanvas(Int.max, pageCount: 2), 1)
@@ -107,7 +107,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertEqual(attribute("data-current-frame-index", of: unknown), String(Int.max - 1))
   }
 
-  // MARK: - F161: Missing transcription never displays another canvas's text
+  // MARK: - Missing transcription never displays another canvas's text
 
   func testMissingTranscriptionNeverFallsBackPositionallyToMismatchedService() {
     let services = ["A", "B", "C"]
@@ -139,7 +139,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
       1)
   }
 
-  // MARK: - F162: Repeated service IDs disambiguated by occurrence and index
+  // MARK: - Repeated service IDs disambiguated by occurrence and index
 
   func testRepeatedServiceIDsMatchDistinctOccurrencesAndNeverAliasCanvasZero() {
     let services = ["S", "X", "S"]
@@ -175,7 +175,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
         targetIndex: 2, targetService: "S", serviceIDs: services, panes: singlePane, windowed: false))
   }
 
-  // MARK: - F163: Pending navigation target parsing & resolution
+  // MARK: - Pending navigation target parsing & resolution
 
   func testNavigationTargetParsesPlainServiceAndStructuredJSON() throws {
     let plain = try XCTUnwrap(ArtifactNavigationTarget.parse("https://h/i2", requestedAtGeneration: 3))
@@ -200,7 +200,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertNil(ArtifactNavigationTarget.parse("{}"))
   }
 
-  // MARK: - F164: Fullscreen refit preserves pan position
+  // MARK: - Fullscreen refit preserves pan position
 
   func testRefitPreservingRegionRetainsQuarterPanWithoutRecentering() throws {
     var surface = ViewerZoom.Surface()
@@ -233,7 +233,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertEqual(afterExit.centerY, 0.25, accuracy: 1e-3)
   }
 
-  // MARK: - F165: Collapsed / collinear polygon rejection
+  // MARK: - Collapsed / collinear polygon rejection
 
   func testCollapsedAndCollinearPolygonsAreRejectedBeforeWriting() throws {
     XCTAssertFalse(MarkupRegion.isValidPolygon([0, 0, 0, 50, 0, 100]))
@@ -259,7 +259,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertNil(region.validatedWriting(x: 10, y: 10, width: 0, height: 10))
   }
 
-  // MARK: - F167: Editability and source-span identity in region equality
+  // MARK: - Editability and source-span identity in region equality
 
   func testRegionEqualityTracksEditabilityAndSourceSpanIdentity() {
     let editableA = MarkupRegion(x: 10, y: 20, width: 100, height: 50, valueStart: 20, valueEnd: 35, quote: 34)
@@ -273,7 +273,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertFalse(editableA.isSame(as: singleQuoteA))
   }
 
-  // MARK: - F168: UTF-8 byte-keyed DocumentIndex, ByteMap & ByteSet
+  // MARK: - UTF-8 byte-keyed DocumentIndex, ByteMap & ByteSet
 
   func testDocumentIndexResolvesManyZonesInSingleScanAndPreservesUTF8Exactness() throws {
     var parts: [String] = ["<facsimile><surface ulx=\"0\" uly=\"0\" lrx=\"1000\" lry=\"1000\">"]
@@ -309,11 +309,11 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertEqual(dedup.map { String(decoding: $0, as: UTF8.self) }, ["a", "b", "c"])
   }
 
-  // MARK: - F169: Namespace-qualified tei:surface and tei:zone
+  // MARK: - Namespace-qualified tei:surface and tei:zone
 
   func testNamespaceQualifiedTEISurfaceAndZoneAreEditableAndNonTEIIgnored() throws {
     let teiDoc =
-      #"<tei:TEI xmlns:tei="http://www.tei-c.org/ns/1.0"><tei:facsimile><tei:surface ulx="0" uly="0" lrx="2000" lry="3000"><tei:zone xml:id="z1" ulx="200" uly="300" lrx="1000" lry="1500"/></tei:surface></tei:facsimile><tei:text><tei:body><tei:w facs="#z1">hi</tei:w></tei:body></tei:text></tei:TEI>"#
+      ##"<tei:TEI xmlns:tei="http://www.tei-c.org/ns/1.0"><tei:facsimile><tei:surface ulx="0" uly="0" lrx="2000" lry="3000"><tei:zone xml:id="z1" ulx="200" uly="300" lrx="1000" lry="1500"/></tei:surface></tei:facsimile><tei:text><tei:body><tei:w facs="#z1">hi</tei:w></tei:body></tei:text></tei:TEI>"##
     let bytes = Array(teiDoc.utf8)
     let zoneCaret = try XCTUnwrap(teiDoc.range(of: "<tei:zone")).lowerBound
     let zoneOffset = teiDoc[..<zoneCaret].utf8.count + 2
@@ -338,7 +338,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertNil(MarkupRegion.at(otherBytes, caret: otherDoc[..<otherCaret].utf8.count + 2, zones: ""))
   }
 
-  // MARK: - F170: Bidirectional selection visual union
+  // MARK: - Bidirectional selection visual union
 
   func testBidiDetectionAndVisualUnionIncludeReorderedRuns() throws {
     XCTAssertTrue(BidiRunMeasurement.containsBidiOrRTL(Array("abc אבג".utf8)))
@@ -357,7 +357,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertEqual(union.bottom, 37)
   }
 
-  // MARK: - F171: Column identity
+  // MARK: - Column identity
 
   func testComparisonColumnKeyPrefersDataAttributeOverOrdinal() {
     XCTAssertEqual(ArtifactComparison.columnKey(dataAttribute: "2", fallbackIndex: 0), "2")
@@ -366,7 +366,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertEqual(ArtifactComparison.columnKey(dataAttribute: nil, fallbackIndex: 3), "3")
   }
 
-  // MARK: - F172: Strict transitive visual-row sort comparator
+  // MARK: - Strict transitive visual-row sort comparator
 
   func testVisualRowComparatorIsStrictWeakOrderOnCyclicToleranceTriple() {
     let pts: [(top: Double, left: Double, idx: Int)] = [
@@ -393,7 +393,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     }
   }
 
-  // MARK: - F173: Single-pass partition grouping, reverse lastLinesStart, prep budget
+  // MARK: - Single-pass partition grouping, reverse lastLinesStart, prep budget
 
   func testSinglePassPartitionGroupingLastLinesAndPrepBudget() {
     var rows: [StructureRow] = []
@@ -434,7 +434,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertEqual(budget.remaining, 0)
   }
 
-  // MARK: - F174: Binary-search interval & spatial window helpers
+  // MARK: - Binary-search interval & spatial window helpers
 
   func testIntervalAndSpatialWindowBinarySearchHelpers() {
     let prefixMaxBottom = [10.0, 25.0, 25.0, 50.0]
@@ -450,7 +450,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertEqual(ArtifactComparison.lowerBound(sorted, target: 50), 4)
   }
 
-  // MARK: - F175: Rule color & currentColor resolution
+  // MARK: - Rule color & currentColor resolution
 
   func testRuleColorFingerprintAndCurrentColorResolution() {
     XCTAssertEqual(ArtifactRuleComparison.colorProperty, "border-block-start-color")
@@ -468,7 +468,7 @@ final class Wave58ViewerGeometryAndComparisonTests: XCTestCase {
       "rgb(1, 2, 3)")
   }
 
-  // MARK: - F176: Strict < 1.5 px comparison threshold
+  // MARK: - Strict < 1.5 px comparison threshold
 
   func testGeometryComparisonUsesStrictLessThanOnePointFivePixels() {
     let base = StructureRow(left: 10, top: 20, right: 110, bottom: 40)

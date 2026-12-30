@@ -2,13 +2,13 @@ import XCTest
 
 @testable import ArtifactCore
 
-/// Wave 38 WP-38L regression coverage for Findings #27 and #28:
-/// - #27: Query/fragment-preserving IIIF service URL normalization, path
+/// Regression coverage for IIIF URL preservation and tile scale fallback:
+/// - Query/fragment-preserving IIIF service URL normalization, path
 ///   joining, and authority host extraction.
-/// - #28: Coarser advertised `scaleFactors` fallback when the ideal tile grid
+/// - Coarser advertised `scaleFactors` fallback when the ideal tile grid
 ///   exceeds `ServiceInfo.maxVisibleTiles`.
-final class Wave38IIIFURLAndScaleFallbackTests: XCTestCase {
-  // MARK: - Finding #27: Query/fragment-preserving IIIF URLs
+final class IIIFURLAndScaleFallbackTests: XCTestCase {
+  // MARK: - Query/fragment-preserving IIIF URLs
 
   func testInfoURLAndNormalizedServiceBasePreserveQueryAndFragment() {
     let service = "https://img.example/iiif/book?token=t"
@@ -102,7 +102,7 @@ final class Wave38IIIFURLAndScaleFallbackTests: XCTestCase {
     XCTAssertEqual(imageServiceHost(of: ""), "")
   }
 
-  // MARK: - Finding #28: Coarser tile scale fallback under maxVisibleTiles cap
+  // MARK: - Coarser tile scale fallback under maxVisibleTiles cap
 
   func testFittedVisibleTilesStepsToCoarserScaleWhenIdealExceedsCap() throws {
     let info = ServiceInfo(

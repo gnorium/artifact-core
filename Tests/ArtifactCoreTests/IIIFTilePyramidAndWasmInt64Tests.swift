@@ -5,17 +5,17 @@ import XCTest
 
 @testable import ArtifactCore
 
-/// Wave 54 WP-54A regression coverage for Findings F62, F89, F90, and F91:
-/// - F89: `parseInt64` / `int64ToString` and 64-bit `maxArea` enforcement +
+/// Regression coverage for 64-bit IIIF limits, tile pyramids, and vertical-script scrolling:
+/// - `parseInt64` / `int64ToString` and 64-bit `maxArea` enforcement +
 ///   conservative rejection of malformed present limits.
-/// - F90: IIIF `maxWidth` without `maxHeight` implicitly constrains height to
+/// - IIIF `maxWidth` without `maxHeight` implicitly constrains height to
 ///   `maxWidth` (`maxHeight ?? maxWidth`).
-/// - F91: IIIF API version detection, complete `(width, height)` size pairs,
+/// - IIIF API version detection, complete `(width, height)` size pairs,
 ///   all tile geometry groups, exact edge-tile API 3 sizing, and `max` fallback.
-/// - F62: `ArtifactView` CSS preserves dual-axis scrolling for vertical-script
+/// - `ArtifactView` CSS preserves dual-axis scrolling for vertical-script
 ///   quote/page panes.
-final class Wave54IIIFTilePyramidAndWasmInt64Tests: XCTestCase {
-  // MARK: - F89: Int64 parsing & maxArea limits
+final class IIIFTilePyramidAndWasmInt64Tests: XCTestCase {
+  // MARK: - Int64 parsing & maxArea limits
 
   func testParseInt64AndInt64ToStringHandleWasm64Boundaries() {
     XCTAssertEqual(parseInt64("0"), 0)
@@ -74,7 +74,7 @@ final class Wave54IIIFTilePyramidAndWasmInt64Tests: XCTestCase {
     }
   }
 
-  // MARK: - F90: Implicit maxHeight = maxWidth
+  // MARK: - Implicit maxHeight = maxWidth
 
   func testMaxWidthWithoutMaxHeightConstrainsHeightToMaxWidth() throws {
     let json =
@@ -92,7 +92,7 @@ final class Wave54IIIFTilePyramidAndWasmInt64Tests: XCTestCase {
     XCTAssertEqual(pyramid.wholeSizeLadder, [AdvertisedSize(width: 125, height: 500)])
   }
 
-  // MARK: - F91: IIIF 3 size pairs, multiple tile groups, exact edge tiles, max fallback
+  // MARK: - IIIF 3 size pairs, multiple tile groups, exact edge tiles, max fallback
 
   func testIIIF3Level0UsesExactSizePairsSecondaryTileGroupsAndEdgeTileSizes() throws {
     let service = "https://img.example/iiif/3/doc"
@@ -155,7 +155,7 @@ final class Wave54IIIFTilePyramidAndWasmInt64Tests: XCTestCase {
     XCTAssertEqual(v2Pyramid.wholeMaxURL(service: service, format: "jpg"), service + "/full/full/0/default.jpg")
   }
 
-  // MARK: - F62: ArtifactView vertical-script dual-axis scrolling CSS
+  // MARK: - ArtifactView vertical-script dual-axis scrolling CSS
 
   func testArtifactViewMarkupCSSPreservesVerticalScriptDualAxisScrolling() throws {
     #if SERVER

@@ -501,7 +501,7 @@ import EmbeddedSwiftUtilities
         }
         .class("artifact-viewer-container")
 
-        // Owned alert host inside the viewer root (`F03`) so image/manifest
+        // Owned alert host inside the viewer root so image/manifest
         // load errors and their Retry button remain inside the active top
         // layer and Tab cycle in both `:fullscreen` and `[data-fills-window]`.
         div {}
@@ -1349,7 +1349,7 @@ import EmbeddedSwiftUtilities
       }
       // Vertical-script quote and page layers expand horizontally across
       // columns even under Reflow; keep `[data-layer]` unconstrained so
-      // `.artifact-markup` scrolls on both axes without clipping columns (`F62`).
+      // `.artifact-markup` scrolls on both axes without clipping columns.
       selector(
         "& .artifact-markup [data-layer][style*='writing-mode: vertical']",
         "& .artifact-markup [data-layer][style*='writing-mode:vertical']",
@@ -2358,7 +2358,7 @@ public enum ArtifactPageInput {
 
   /// Clamps a zero-based `startCanvas` index into the valid zero-based range
   /// before any 1-based conversion (`startCanvas + 1`) so `Int.max` never
-  /// overflows (`F160`).
+  /// overflows.
   public static func clampedStartCanvas(_ startCanvas: Int?, pageCount: Int?) -> Int {
     let zeroBased = max(0, startCanvas ?? 0)
     if let pageCount, pageCount > 0 {
@@ -2373,7 +2373,7 @@ public enum ArtifactPageInput {
 }
 
 /// Logical CSS properties and fingerprint formatting used when comparing
-/// `.tei-rule` elements across horizontal and vertical writing modes (`F175`).
+/// `.tei-rule` elements across horizontal and vertical writing modes.
 public enum ArtifactRuleComparison {
   public static let styleProperty = "border-block-start-style"
   public static let widthProperty = "border-block-start-width"
@@ -2400,8 +2400,7 @@ public enum ArtifactRuleComparison {
   }
 
   /// Resolves CSS `currentColor` (ASCII case-insensitive) against an element's
-  /// computed `color` so SVG strokes/fills and rules compare by effective ink
-  /// (`F175`).
+  /// computed `color` so SVG strokes/fills and rules compare by effective ink.
   public static func resolvePaint(_ value: String, currentColor: String) -> String {
     let bytes = Array(value.utf8)
     if bytes.count == 12 {
@@ -2421,7 +2420,7 @@ public enum ArtifactRuleComparison {
 }
 
 /// Distinguishes permanent HTTP-2xx manifest schema/JSON errors from transient
-/// fetch/`unread` failures so malformed manifests never enter retry loops (`F156`).
+/// fetch/`unread` failures so malformed manifests never enter retry loops.
 internal enum ArtifactManifestSchema {
   static func isPermanentSchemaError(_ json: String?) -> Bool {
     guard let json else { return false }
@@ -2451,7 +2450,7 @@ internal enum ArtifactManifestSchema {
 }
 
 /// Pending viewer navigation target captured before manifest readiness checks
-/// so `artifact-show-service` events arriving mid-load are never dropped (`F163`).
+/// so `artifact-show-service` events arriving mid-load are never dropped.
 internal struct ArtifactNavigationTarget: Sendable {
   let serviceID: String
   let occurrence: Int?
@@ -2492,7 +2491,7 @@ internal struct ArtifactNavigationTarget: Sendable {
   }
 }
 
-/// Pure, WASI-safe canvas-to-pane matcher (`F161`, `F162`): matches strictly by
+/// Pure, WASI-safe canvas-to-pane matcher: matches strictly by
 /// explicit page index or `(serviceID, occurrence)` and permits positional
 /// fallback ONLY when pane identity is genuinely absent.
 internal enum ArtifactPaneMatcher {
@@ -2544,7 +2543,7 @@ internal enum ArtifactPaneMatcher {
 
   /// Resolves the single pane position matching canvas `targetIndex` with
   /// `targetService` in `serviceIDs`, returning `nil` when no pane validly
-  /// identifies that canvas (never showing pane C on canvas B, `F161`).
+  /// identifies that canvas (never showing pane C on canvas B).
   static func matchPane(
     targetIndex: Int,
     targetService: String,
@@ -2562,7 +2561,7 @@ internal enum ArtifactPaneMatcher {
         }
       }
     }
-    // 2. Service + occurrence match for repeated service IDs (`F162`).
+    // 2. Service + occurrence match for repeated service IDs.
     if !stringIsEmpty(targetService) {
       let targetOcc = occurrenceOf(service: targetService, atIndex: targetIndex, in: serviceIDs)
       var seenForService = 0
@@ -2585,7 +2584,7 @@ internal enum ArtifactPaneMatcher {
     return nil
   }
 
-  /// Maps a pane back to its canvas index without colliding repeated service IDs (`F162`).
+  /// Maps a pane back to its canvas index without colliding repeated service IDs.
   static func canvasIndex(
     for pane: PaneIdentity,
     occurrence: Int,
@@ -2605,7 +2604,7 @@ internal enum ArtifactPaneMatcher {
   }
 }
 
-/// Pure, WASI-safe helpers for bidirectional visual run measurement (`F170`).
+/// Pure, WASI-safe helpers for bidirectional visual run measurement.
 internal enum BidiRunMeasurement {
   /// Returns `true` when UTF-8 `bytes` contain any right-to-left script scalar
   /// (Hebrew, Arabic, Syriac, Thaana, NKo, presentation forms) or bidi control
@@ -2650,7 +2649,7 @@ internal enum BidiRunMeasurement {
     return false
   }
 
-  /// Unions all participating non-empty visual client rects (`F170`).
+  /// Unions all participating non-empty visual client rects.
   static func visualUnion(of rects: [InkExtent.MeasuredRect]) -> InkExtent.MeasuredRect? {
     var minLeft = Double.infinity
     var minTop = Double.infinity
@@ -2672,10 +2671,10 @@ internal enum BidiRunMeasurement {
   }
 }
 
-/// Pure, WASI-safe helpers for Parse-over-Parse visual comparison (`F171`, `F172`, `F174`, `F176`).
+/// Pure, WASI-safe helpers for Parse-over-Parse visual comparison.
 internal enum ArtifactComparison {
   /// Strict upper bound for unchanged visual geometry: differences `< 1.5` px
-  /// are within tolerance; `>= 1.5` px are marked changed (`F176`).
+  /// are within tolerance; `>= 1.5` px are marked changed.
   static let geometryTolerance = 1.5
 
   static func isGeometryClose(
@@ -2692,7 +2691,7 @@ internal enum ArtifactComparison {
   }
 
   /// Strict weak ordering over horizontal visual items: `(exactTop, exactLeft, sourceIndex)`
-  /// — guaranteed transitive and irreflexive (`F172`).
+  /// — guaranteed transitive and irreflexive.
   static func strictHorizontalLess(
     topA: Double, leftA: Double, indexA: Int,
     topB: Double, leftB: Double, indexB: Int
@@ -2703,7 +2702,7 @@ internal enum ArtifactComparison {
   }
 
   /// Strict weak ordering over vertical visual items:
-  /// `(exactMidX [rtl?desc:asc], exactTop, exactLeft, sourceIndex)` (`F172`).
+  /// `(exactMidX [rtl?desc:asc], exactTop, exactLeft, sourceIndex)`.
   static func strictVerticalLess(
     midXA: Double, topA: Double, leftA: Double, indexA: Int,
     midXB: Double, topB: Double, leftB: Double, indexB: Int,
@@ -2715,8 +2714,8 @@ internal enum ArtifactComparison {
     return indexA < indexB
   }
 
-  /// Resolves stable column partition identity (`data-tei-column` from `WP-58V`,
-  /// falling back to positional ordinal when absent) (`F171`).
+  /// Resolves stable column partition identity (`data-tei-column`,
+  /// falling back to positional ordinal when absent).
   static func columnKey(dataAttribute: String?, fallbackIndex: Int) -> String {
     if let raw = dataAttribute {
       let trimmed = stringTrim(raw)
@@ -2727,7 +2726,7 @@ internal enum ArtifactComparison {
 
   /// Binary searches sorted row intervals using a non-decreasing prefix max of
   /// row end coordinates to find the first row index overlapping `position`
-  /// in `O(log R)` (`F174`).
+  /// in `O(log R)`.
   static func firstCandidateRow(prefixMaxEnds: [Double], position: Double) -> Int {
     var lo = 0
     var hi = prefixMaxEnds.count
@@ -2743,7 +2742,7 @@ internal enum ArtifactComparison {
   }
 
   /// Binary searches a sorted coordinate array for the first index `>= target`
-  /// in `O(log N)` (`F174`).
+  /// in `O(log N)`.
   static func lowerBound(_ sorted: [Double], target: Double) -> Int {
     var lo = 0
     var hi = sorted.count
@@ -2902,7 +2901,7 @@ public struct ArtifactNearObserver: Sendable {
   }
 }
 
-/// Pure, WASM-safe parser for Contract 5 `artifact-crop-mode` JSON payloads:
+/// Pure, WASM-safe parser for `artifact-crop-mode` JSON payloads:
 /// `{"services":["svc1",...],"crops":{"svc1":{"x":100,"y":200,"w":300,"h":400}},"restore":true}`.
 /// Uses only UTF-8 byte scanning with zero Foundation or Unicode stdlib calls.
 public enum ArtifactCropMode {
@@ -3638,7 +3637,7 @@ public enum ArtifactCropMode {
     private var startService: String = ""
     private var startOccurrence: Int?
     /// Incoming `artifact-show-service` / navigation target held until the
-    /// matching manifest generation settles (`F163`).
+    /// matching manifest generation settles.
     private var pendingNavigationTarget: ArtifactNavigationTarget?
     private var manifestLoaded = false
     private var manifestPending = false
@@ -3688,7 +3687,7 @@ public enum ArtifactCropMode {
     private var pendingParseFromCompare = false
     private var compareLastPaneSize = (width: 0.0, height: 0.0)
     /// The canvas slot, when the viewer has one, and the canvases read so far,
-    /// keyed strictly by canvas index so repeated service IDs never alias (`F162`).
+    /// keyed strictly by canvas index so repeated service IDs never alias.
     private var object: DOM.Element?
     private var frameViews: [(index: Int, view: FrameView)] = []
     private var shownFrame: FrameView?
@@ -3709,7 +3708,7 @@ public enum ArtifactCropMode {
     /// The canvases a host lets the reader draw a crop box on
     /// (`artifact-crop-mode`), by image service.
     private var cropServices: [String] = []
-    /// Restored crop boxes keyed by image service (`F39`), kept independently
+    /// Restored crop boxes keyed by image service, kept independently
     /// of mounted `FrameView` instances so lazily mounted canvases draw them.
     private var restoredCrops: [ArtifactCropMode.Entry] = []
     /// Suppresses emitting `artifact-crop-change` while applying restored crop
@@ -3976,7 +3975,7 @@ public enum ArtifactCropMode {
       }
       // A host turns the reader to a page by its image service (a find
       // bar's match): record `pendingNavigationTarget` BEFORE checking manifest
-      // readiness so events arriving mid-load are never dropped (`F163`).
+      // readiness so events arriving mid-load are never dropped.
       _ = root.addEventListener("artifact-show-service") { [self] (event: Event) in
         guard let target = ArtifactNavigationTarget.parse(
           event.detail, requestedAtGeneration: self.manifestGeneration)
@@ -3999,7 +3998,7 @@ public enum ArtifactCropMode {
         }
       }
       // A crop box (a call's, on an attached canvas): `artifact-crop-mode`
-      // carries Contract 5 JSON `{"services":[...],"crops":{...},"restore":bool}`.
+      // carries JSON `{"services":[...],"crops":{...},"restore":bool}`.
       // `artifact-crop-clear` takes the box off one service (empty: all).
       // Each box drawn, moved or cleared is told as `artifact-crop-change`,
       // "<service> x y w h" in the 0–1000 space, or "<service>" cleared.
@@ -4625,7 +4624,7 @@ public enum ArtifactCropMode {
     }
 
     /// Returns a per-revision cached `MarkupRegion.DocumentIndex` for `code`,
-    /// building its UTF-8 byte-keyed zone map once per revision (`F168`).
+    /// building its UTF-8 byte-keyed zone map once per revision.
     private func cachedRegionIndex(for code: DOM.Element, zones: String) -> MarkupRegion.DocumentIndex {
       let bytes = Array(code.textContent.utf8)
       if let cached = markupRegionCache, cached.codeID == code.id,
@@ -4639,7 +4638,7 @@ public enum ArtifactCropMode {
     }
 
     /// What the code names at a byte of its text, read against the page's
-    /// zones using the per-revision UTF-8 byte-keyed index (`F168`).
+    /// zones using the per-revision UTF-8 byte-keyed index.
     private func region(in code: DOM.Element, caret: Int) -> MarkupRegion? {
       let zones = code.closest(".tei-page")?.getAttribute(data("zones")) ?? ""
       return cachedRegionIndex(for: code, zones: zones).region(at: caret)
@@ -4745,13 +4744,13 @@ public enum ArtifactCropMode {
     }
 
     /// A drag on the canvas, written into the bbox: validates non-degenerate
-    /// geometry before mutating live text or committing undo history (`F165`).
+    /// geometry before mutating live text or committing undo history.
     private func regionEdited(x: Int, y: Int, width: Int, height: Int, done: Bool) {
       dragged(done: done) { $0.validatedWriting(x: x, y: y, width: width, height: height) }
     }
 
     /// A polygon zone's vertex dragged on the canvas: validates non-degenerate
-    /// polygon area before mutating live text or committing undo history (`F165`).
+    /// polygon area before mutating live text or committing undo history.
     private func vertexEdited(_ index: Int, x: Int, y: Int, done: Bool) {
       dragged(done: done) { $0.validatedWriting(vertex: index, toX: x, y: y) }
     }
@@ -4829,8 +4828,8 @@ public enum ArtifactCropMode {
 
     /// The arrows, with the caret in an editor's bbox value: validates that
     /// `event.target`, `document.activeElement`, and a collapsed selection
-    /// belong to the active editor, and resolves the span synchronously (`F166`)
-    /// before validating geometry (`F165`).
+    /// belong to the active editor, and resolves the span synchronously
+    /// before validating geometry.
     private func nudge(key: String, shift: Bool, alt: Bool, target: DOM.Element?) -> Bool {
       guard stringStartsWith(key, "Arrow"), rawVisible, let target,
         let selection = window.getSelection(), selection.isCollapsed,
@@ -6299,7 +6298,7 @@ public enum ArtifactCropMode {
     }
 
     /// Snapshot- and generation-pinned cache key shared across `WordLinks`,
-    /// `Structure`, `OverlayTarget`, and `registrationShift` (`F20`).
+    /// `Structure`, `OverlayTarget`, and `registrationShift`.
     private func pageCacheKey(page: DOM.Element, layer: DOM.Element) -> String {
       OverlayRegistration.cacheKey(
         serviceID: page.getAttribute(data("service-id")) ?? "",
@@ -6453,7 +6452,7 @@ public enum ArtifactCropMode {
         || boxes.count > 1
       let oneLine = !hasBidi && InkExtent.isSingleLine(clientRects, axis: axis)
       // Each line: its span (UTF-16, UTF-8), its rows, its visual leftmost and
-      // rightmost glyphs, and visual union bounds of all client rects (`F170`).
+      // rightmost glyphs, and visual union bounds of all client rects.
       var lines: [(
         start: Int, end: Int, from: Int, to: Int, top: Double, bottom: Double,
         visualLeft: Double, visualRight: Double,
@@ -7743,7 +7742,7 @@ public enum ArtifactCropMode {
 
     /// A region of the text (fractions of its layer, its zoom over its fit)
     /// as the image's: mapped through the registered projective homography
-    /// (`syncBlocks`) with local Jacobian zoom scale at the anchor (`F24`).
+    /// (`syncBlocks`) with local Jacobian zoom scale at the anchor.
     private func frameTerms(_ text: ViewerZoom.Region, synced: SyncBlocks?) -> ViewerZoom.Region {
       guard let synced, let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
         text.scale > 0
@@ -7781,7 +7780,7 @@ public enum ArtifactCropMode {
     }
 
     /// A region of the image as the text's (`frameTerms` the other way via the
-    /// exact inverse homography and local Jacobian at the mapped anchor, `F24`).
+    /// exact inverse homography and local Jacobian at the mapped anchor).
     private func textTerms(_ frame: ViewerZoom.Region) -> ViewerZoom.Region {
       guard let synced = syncBlocks(), let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
         frame.scale > 0
@@ -9014,7 +9013,7 @@ public enum ArtifactCropMode {
         var confirmed = false
         switch manifest.canvasSwitch {
         case .pending:
-          // Permanent malformed JSON / schema errors halt retries immediately (`F156`).
+          // Permanent malformed JSON / schema errors halt retries immediately.
           if ArtifactManifestSchema.isPermanentSchemaError(jsonStr) {
             self.manifestLoaded = false
             dropFrameSwitch()
@@ -9173,7 +9172,7 @@ public enum ArtifactCropMode {
     }
 
     /// The page asked for (consuming any pending `artifact-show-service`
-    /// target once the manifest settles, `F163`), else the one this reader
+    /// target once the manifest settles), else the one this reader
     /// was last on.
     private func open() {
       guard !serviceIDs.isEmpty else { return }
@@ -9377,7 +9376,7 @@ public enum ArtifactCropMode {
       }
       let images = idx < plainImages.count ? plainImages[idx] : []
       let live = idx >= liveImages.count || liveImages[idx]
-      // Never query an IIIF service for a non-live canvas without copies (`F147`).
+      // Never query an IIIF service for a non-live canvas without copies.
       guard live || !images.isEmpty else {
         hidePrimaryFrame()
         hideCompareFrame()
@@ -9463,7 +9462,7 @@ public enum ArtifactCropMode {
     /// Every copy of what a page's session was sent failed to load, and its
     /// image now may not stand in (`ArtifactManifest.Page.live`): marks only
     /// the exact canvas `idx` blank so repeated service IDs never blank an
-    /// earlier canvas (`F162`), while preserving `plainImages[idx]` (`F158`).
+    /// earlier canvas, while preserving `plainImages[idx]`.
     private func showNoImage(atIndex idx: Int, ofService service: String) {
       guard idx >= 0, idx < blankPages.count, idx < serviceIDs.count,
         stringEquals(serviceIDs[idx], service)
@@ -9479,7 +9478,7 @@ public enum ArtifactCropMode {
     }
 
     /// The reader of a canvas, keyed strictly by canvas index `idx` so two
-    /// canvases sharing a service ID never alias (`F162`).
+    /// canvases sharing a service ID never alias.
     private func frameView(atIndex idx: Int, ofService service: String) -> FrameView {
       for entry in frameViews where entry.index == idx && stringEquals(entry.view.serviceID, service) {
         return entry.view
@@ -9555,7 +9554,7 @@ public enum ArtifactCropMode {
     }
 
     /// Secondary `FrameView` inside `.artifact-compare-frame` for the Left
-    /// `Before (Frame+Parse)` pane, keyed strictly by canvas index `idx` (`F162`).
+    /// `Before (Frame+Parse)` pane, keyed strictly by canvas index `idx`.
     private func compareFrameView(atIndex idx: Int, ofService service: String) -> FrameView? {
       guard let slot = compareFrameSlot else { return nil }
       for entry in compareFrameViews where entry.index == idx && stringEquals(entry.view.serviceID, service) {
@@ -10661,7 +10660,7 @@ public enum ArtifactCropMode {
     }
 
     /// Where an image service sits among the pages, honoring occurrence order
-    /// when a service repeats across canvases (`F162`).
+    /// when a service repeats across canvases.
     private func frameIndex(ofService service: String, occurrence: Int? = nil) -> Int? {
       guard !stringIsEmpty(service) else { return nil }
       if let found = ArtifactPaneMatcher.frameIndex(ofService: service, in: serviceIDs, occurrence: occurrence) {
@@ -10693,7 +10692,7 @@ public enum ArtifactCropMode {
     /// The markup of the canvas on screen, and only that one.
     ///
     /// Matches strictly by explicit `data-page-index` or `(serviceID, occurrence)`
-    /// (`ArtifactPaneMatcher`, `F161`, `F162`). Positional fallback applies only
+    /// (`ArtifactPaneMatcher`). Positional fallback applies only
     /// when pane identity is absent; an unmatched canvas stays unpopulated and
     /// signals its missing association rather than displaying another canvas's text.
     private func showParse(for index: Int) {
@@ -10920,7 +10919,7 @@ public enum ArtifactCropMode {
         var rowBox = bounds(points)
         rowBox.scanBlock = zone.block
         // Its baseline laid as its corners are: along X for vertical columns,
-        // along Y for horizontal lines (`F26`).
+        // along Y for horizontal lines.
         if zone.baseline.count == 4 {
           let start = map.apply(
             x: zone.baseline[0] / Self.zoneExtent * size.width, y: zone.baseline[1] / Self.zoneExtent * size.height)
@@ -10971,8 +10970,8 @@ public enum ArtifactCropMode {
 
       // The edition's: each line's ink in the layer's own pixels, side by
       // side one row (partitioned by `.tei-column` identity on multi-column
-      // pages so columns never bridge gutters, `F27`, `F171`); each block
-      // indexed in O(1) (`F174`).
+      // pages so columns never bridge gutters); each block
+      // indexed in O(1).
       let range = document.createRange()
       var blocks: [(id: Int32, box: StructureRow)] = []
       var blockIndices: [Int32: Int] = [:]
@@ -11639,7 +11638,7 @@ public enum ArtifactCropMode {
         }
         var items: [VisualItem] = []
         var spaces: [(x: Double, midY: Double, token: String, style: String)] = []
-        // O(1) node-handle-keyed style cache charged to the comparison budget (`F174`).
+        // O(1) node-handle-keyed style cache charged to the comparison budget.
         var styleCache: [Int32: (sig: String, preserve: Bool)] = [:]
         func cachedStyle(_ el: DOM.Element) -> (sig: String, preserve: Bool) {
           if let entry = styleCache[el.id] { return entry }
@@ -11736,7 +11735,7 @@ public enum ArtifactCropMode {
           parseDiffUnavailable = true
           return ([], [], axis.isVertical)
         }
-        // Strict transitive total order before tolerance-based grouping (`F172`).
+        // Strict transitive total order before tolerance-based grouping.
         if axis.isVertical {
           let rtl = axis.isRightToLeftColumns
           items.sort { a, b in
@@ -11765,7 +11764,7 @@ public enum ArtifactCropMode {
             grouped.append((item.row, [item.piece]))
           }
         }
-        // Ordered interval index over grouped rows for O(S log R) space assignment (`F174`).
+        // Ordered interval index over grouped rows for O(S log R) space assignment.
         if !spaces.isEmpty && !grouped.isEmpty {
           guard budget.charge(spaces.count) else {
             parseDiffUnavailable = true
@@ -11914,7 +11913,7 @@ public enum ArtifactCropMode {
             let href = useEl.getAttribute("href") ?? useEl.getAttribute("xlink:href") ?? ""
             if !stringIsEmpty(href) { refs.append(href) }
           }
-          // Include computed `color` and resolved SVG `currentColor` fills/strokes (`F175`).
+          // Include computed `color` and resolved SVG `currentColor` fills/strokes.
           let picStyle = window.getComputedStyle(picture)
           let picColor = picStyle.getPropertyValue("color")
           var paintParts: [String] = [picColor, picStyle.getPropertyValue("opacity")]
@@ -12046,7 +12045,7 @@ public enum ArtifactCropMode {
         }
       }
 
-      // Main text block partitioned by `.tei-column` identity (`F171`) so
+      // Main text block partitioned by `.tei-column` identity so
       // equal-baseline lines across column gutters never merge.
       let propMainRoot = propHas ? (layer.querySelector(".tei-text-block") ?? layer) : nil
       let prevMainRoot = prevHas ? (compareLayer.map { $0.querySelector(".tei-text-block") ?? $0 }) : nil
@@ -12113,7 +12112,7 @@ public enum ArtifactCropMode {
       setComparisonUnavailable(false, compare: false)
 
       // Visual boxes: figures, drop initials, rules matched within their own kind
-      // via Y-sorted spatial window search charged to `budget` (`F174`).
+      // via Y-sorted spatial window search charged to `budget`.
       let propVis = propHas ? extractVisualBoxes(in: layer, box: propBox, scale: propScale) : []
       let prevVis: [VisualBox] = {
         guard !parseDiffUnavailable, let compareLayer, prevHas, let pb = prevBoxOpt else { return [] }
@@ -12316,12 +12315,12 @@ public enum ArtifactCropMode {
       /// constituent polygons), and its visual highlight boxes (`fragments.map(\.box)`).
       let words: [(place: String, parts: [DOM.Element], fragments: [OverlayRegistration.WordFragment], boxes: [[Double]])]
       /// Flattened polygon hit candidates shared across click, hover, overlay
-      /// hover, and compare-overlay hover (`F18`, `F21`).
+      /// hover, and compare-overlay hover.
       let wordCandidates: [OverlayRegistration.WordHitCandidate]
       /// Each encoded zone on the image (copy evidence, notes, figures): its
       /// index in `TEIRenderer.elements(of:)`, any spans it renders in the
       /// parse layer (`[data-gloss-element]`), and its independent per-fragment
-      /// polygons and bounding boxes (never unioned across disjoint zones, `F19`).
+      /// polygons and bounding boxes (never unioned across disjoint zones).
       let elements: [(index: Int, parts: [DOM.Element], parsed: OverlayRegistration.ParsedElementZone)]
       let parsedElements: [OverlayRegistration.ParsedElementZone]
     }
@@ -12330,7 +12329,7 @@ public enum ArtifactCropMode {
     private var compareWordLinks: WordLinks?
 
     /// The shown page's word links (`WordLinks`); nil where Raw is shown or
-    /// no page is. Keyed by `(service, layer, page-snapshot, pane-gen)` (`F20`).
+    /// no page is. Keyed by `(service, layer, page-snapshot, pane-gen)`.
     private func currentWordLinks(compare: Bool = false) -> WordLinks? {
       guard !rawVisible,
         let layer = compare ? shownCompareLayer() : shownLayer(),
@@ -12560,7 +12559,7 @@ public enum ArtifactCropMode {
 
     /// Returns the winning word plus any sibling word sharing the EXACT same
     /// physical word zone (`zoneIndex >= 0`, e.g., closed-space multi-word
-    /// zones), never neighboring words whose AABBs merely overlap (`F18`).
+    /// zones), never neighboring words whose AABBs merely overlap.
     private func hoveredWords(
       for hit: OverlayRegistration.WordHit, in links: WordLinks
     ) -> (parts: [DOM.Element], boxes: [[Double]], scrollTarget: DOM.Element?) {
@@ -12586,7 +12585,7 @@ public enum ArtifactCropMode {
     }
 
     /// Resolves an encoded element hit at scan `point` (0–1000) by testing each
-    /// fragment polygon independently (never unioning disjoint zones, `F19`).
+    /// fragment polygon independently (never unioning disjoint zones).
     private func elementAt(
       _ point: (x: Double, y: Double), in links: WordLinks
     ) -> (index: Int, parts: [DOM.Element], boxes: [[Double]])? {
@@ -12599,8 +12598,8 @@ public enum ArtifactCropMode {
     /// The edition's word of the scan's word at a point of the window: the
     /// text pane brought to the hit fragment the least it takes, all parts of
     /// the logical word marked, and its gloss opened on the image side from
-    /// the hit fragment (`F18`, `F21`), or an encoded element zone opened from
-    /// an actual fragment polygon (`F19`). A press that moved panned the image:
+    /// the hit fragment, or an encoded element zone opened from
+    /// an actual fragment polygon. A press that moved panned the image:
     /// nothing opens.
     private func openFrameWord(x: Double, y: Double) {
       guard let press = scanPress, press.x == x, press.y == y else { return }
@@ -12627,8 +12626,8 @@ public enum ArtifactCropMode {
     /// The quote the reader is opened on, on the scan (user, 2026-10-31):
     /// the zones of the words its markup marks as the quote's
     /// (`.tei-highlight`, `TEIView`), and of those it marks as its lemma
-    /// (`data-highlight="title"`), a band a line partitioned by physical block
-    /// (`F27`), tinted as the text pane tints them (`FrameView.showQuote`).
+    /// (`data-highlight="title"`), a band a line partitioned by physical block,
+    /// tinted as the text pane tints them (`FrameView.showQuote`).
     private func showQuote() {
       guard let canvas = shownFrame else { return }
       var quote: [(block: Int, box: [Double])] = []
@@ -12691,7 +12690,7 @@ public enum ArtifactCropMode {
     }
 
     /// Projects active Find-in-page match groups onto the scan frame using the
-    /// page's linked word zones, partitioned by physical block (`F27`).
+    /// page's linked word zones, partitioned by physical block.
     private func showFind() {
       guard let canvas = shownFrame else { return }
       guard !rawVisible, !headerVisible, !overlayOn, !findAllGroups.isEmpty || !findCurrentGroup.isEmpty,
@@ -12770,7 +12769,7 @@ public enum ArtifactCropMode {
     }
 
     /// Overlay hover on the main Frame+Parse overlay (full-width or right pane
-    /// of `frameDiffOverlayActive`): uses the shared polygon resolver (`F18`, `F19`).
+    /// of `frameDiffOverlayActive`): uses the shared polygon resolver.
     private func pointOverlay(target: DOM.Element?, clientX: Double, clientY: Double) {
       guard frameOverlayHoverActive, !parseSelecting, panStart == nil else {
         pointParse(at: nil)
@@ -12860,8 +12859,8 @@ public enum ArtifactCropMode {
     }
 
     /// The edition's word of the scan's word under a point of the window
-    /// resolved via strict polygon membership (`F18`, `F21`), or an encoded
-    /// element zone outlined strictly on its constituent fragments (`F19`).
+    /// resolved via strict polygon membership, or an encoded
+    /// element zone outlined strictly on its constituent fragments.
     private func pointFrame(x: Double, y: Double) {
       guard panStart == nil, !parseSelecting, comparePanStart == nil, !(shownFrame?.isDragging ?? false) else {
         return
@@ -12925,7 +12924,7 @@ public enum ArtifactCropMode {
 
     /// Edition words marked as corresponding, scrolling the targeted fragment
     /// (`scrollTarget`, defaulting to the first part) into the pane's view the
-    /// least it takes (`F21`); none unmarks them (and the scan's bands).
+    /// least it takes; none unmarks them (and the scan's bands).
     private func markParse(_ words: [DOM.Element], scrollTarget: DOM.Element? = nil, scrollIntoView: Bool = true) {
       mark(words)
       guard let word = scrollTarget ?? words.first else {

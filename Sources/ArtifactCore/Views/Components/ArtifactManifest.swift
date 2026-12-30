@@ -48,7 +48,7 @@ struct ArtifactManifest {
   /// True when the response payload is permanently invalid (malformed JSON or
   /// wrong top-level shape such as a raw IIIF Presentation manifest or non-array
   /// `canvases`), distinguishing permanent schema errors from transient unread
-  /// fetch failures so callers do not enter retry loops (`F156`).
+  /// fetch failures so callers do not enter retry loops.
   var schemaError = false
 
   /// Whether the reader should retry fetching the manifest later.

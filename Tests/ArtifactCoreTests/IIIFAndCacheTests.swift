@@ -2,16 +2,16 @@ import XCTest
 
 @testable import ArtifactCore
 
-/// Wave 21 WP-21G regression coverage for Audit #26 Findings #16–#20:
-/// - #16: Overflow-safe failable `TileURL.bestTile`
-/// - #17: Rectangular IIIF tiles (`tileWidth` × `tileHeight`) across `ServiceInfo` and `TilePyramid`
-/// - #18: Structural IIIF WebP capability inspection (`extraFormats` & 2.x `profile` objects)
-/// - #19: Linear deduplication and precomputed `scaleFactors` / `wholeLadder`
-/// - #20: Bounded LRU `ServiceInfoCache` and `HostHealthCache`
-final class Wave21IIIFAndCacheTests: XCTestCase {
+/// Regression coverage for IIIF tile URLs, capability inspection, and caches:
+/// - Overflow-safe failable `TileURL.bestTile`
+/// - Rectangular IIIF tiles (`tileWidth` × `tileHeight`) across `ServiceInfo` and `TilePyramid`
+/// - Structural IIIF WebP capability inspection (`extraFormats` & 2.x `profile` objects)
+/// - Linear deduplication and precomputed `scaleFactors` / `wholeLadder`
+/// - Bounded LRU `ServiceInfoCache` and `HostHealthCache`
+final class IIIFAndCacheTests: XCTestCase {
   let service = "https://iiif.example.org/image/item-1"
 
-  // MARK: - Finding #16: Overflow-safe failable TileURL.bestTile
+  // MARK: - Overflow-safe failable TileURL.bestTile
 
   func testBestTileValidSquareAndRectangularTilesAndEdgeClipping() throws {
     let square = try XCTUnwrap(
@@ -117,7 +117,7 @@ final class Wave21IIIFAndCacheTests: XCTestCase {
     XCTAssertEqual(singlePixel, "\(service)/0,0,\(Int.max),\(Int.max)/1,/0/default.jpg")
   }
 
-  // MARK: - Finding #17: Rectangular IIIF tiles (tileWidth x tileHeight)
+  // MARK: - Rectangular IIIF tiles (tileWidth x tileHeight)
 
   func testServiceInfoParsesRectangularTilesDefaultsOmittedHeightAndRejectsDegenerateHeight() throws {
     let rect = try XCTUnwrap(
@@ -221,7 +221,7 @@ final class Wave21IIIFAndCacheTests: XCTestCase {
     XCTAssertEqual(tallRegion.height, 176)
   }
 
-  // MARK: - Finding #18: Structural IIIF WebP capability inspection
+  // MARK: - Structural IIIF WebP capability inspection
 
   func testWebPDetectionUsesIIIFStructureOnly() throws {
     // IIIF Image API 3.0: top-level extraFormats
@@ -273,7 +273,7 @@ final class Wave21IIIFAndCacheTests: XCTestCase {
     }
   }
 
-  // MARK: - Finding #19: O(k) dedup & precomputed cached scaleFactors / wholeLadder
+  // MARK: - O(k) dedup & precomputed cached scaleFactors / wholeLadder
 
   func testWholeLadderDeduplicatesManyWidthsLinearlyAndCachesProperties() {
     var manySizes: [Int] = []
@@ -303,7 +303,7 @@ final class Wave21IIIFAndCacheTests: XCTestCase {
     XCTAssertEqual(pyramid.tileScale(needed: 1000), 4)
   }
 
-  // MARK: - Finding #20: Bounded LRU ServiceInfoCache & HostHealthCache
+  // MARK: - Bounded LRU ServiceInfoCache & HostHealthCache
 
   private func makeInfo(sizesCount: Int = 0, factorsCount: Int = 0, width: Int = 1000) -> ServiceInfo {
     ServiceInfo(

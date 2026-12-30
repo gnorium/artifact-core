@@ -2,24 +2,23 @@ import XCTest
 
 @testable import ArtifactCore
 
-/// Wave 42 WP-42I regression coverage for Audit #42 Findings F18, F19, F20,
-/// F21, F23, F24, F26, and F27:
-/// - F18: Strict polygon hit testing & Hamlet Q1 p. 6 `(385, 218)` overlapping
+/// Regression coverage for polygon hit testing, homography sync, and axis layout:
+/// - Strict polygon hit testing & Hamlet Q1 p. 6 `(385, 218)` overlapping
 ///   AABB reproducer (`vp` on L4 vs `food` on L5).
-/// - F19: Multi-polygon element zones without disjoint union & precision retention.
-/// - F20: Snapshot- and pane-generation-keyed cache keys.
-/// - F21: Split-word per-fragment indexing (`majeſti-` / `call`) for hit-fragment
+/// - Multi-polygon element zones without disjoint union & precision retention.
+/// - Snapshot- and pane-generation-keyed cache keys.
+/// - Split-word per-fragment indexing (`majeſti-` / `call`) for hit-fragment
 ///   navigation and scrolling.
-/// - F23: Noncanonical `<surface>` extent normalization & degenerate/non-finite
+/// - Noncanonical `<surface>` extent normalization & degenerate/non-finite
 ///   `FrameCoordinates` guards.
-/// - F24: Projective `Homography` pane sync & overlay exit (`SyncTransform`) with
+/// - Projective `Homography` pane sync & overlay exit (`SyncTransform`) with
 ///   exact parallelogram `(100,100),(900,140),(900,940),(100,900)` reproducer.
-/// - F26: Vertical scan-side column grouping (`scanRows`) & logical-axis
+/// - Vertical scan-side column grouping (`scanRows`) & logical-axis
 ///   registration (`registrationLogical`) for `vertical-rl` and `vertical-lr`.
-/// - F27: Multi-column `scanBlock` row/band partitioning & RTL justified
+/// - Multi-column `scanBlock` row/band partitioning & RTL justified
 ///   paragraph-final alignment (`lastLinesStart`).
-final class Wave42HitTestingHomographyAndAxisTests: XCTestCase {
-  // MARK: - F18: Overlapping word polygons (Hamlet Q1 p. 6 `(385, 218)`)
+final class HitTestingHomographyAndAxisTests: XCTestCase {
+  // MARK: - Overlapping word polygons (Hamlet Q1 p. 6 `(385, 218)`)
 
   func testHamletQ1Page6OverlappingPolygonsResolvePoint385_218ToFoodNotVp() throws {
     // Exact geometry from `gnorium-python/tests/fixtures/structural/pages/hamlet-q1-p6.xml`:
@@ -123,7 +122,7 @@ final class Wave42HitTestingHomographyAndAxisTests: XCTestCase {
     XCTAssertNil(OverlayRegistration.resolveWordHit(point: (.infinity, 110), candidates: byBaseline))
   }
 
-  // MARK: - F19: Multi-polygon element zones without disjoint union
+  // MARK: - Multi-polygon element zones without disjoint union
 
   func testDisjointElementZonesDoNotFabricateEmptyGapHitboxAndPreservePrecision() throws {
     let encoded =
@@ -165,7 +164,7 @@ final class Wave42HitTestingHomographyAndAxisTests: XCTestCase {
       OverlayRegistration.ElementHit(elementIndex: 11, polygonIndex: 0))
   }
 
-  // MARK: - F20: Snapshot- and generation-keyed cache identity
+  // MARK: - Snapshot- and generation-keyed cache identity
 
   func testCacheKeyDistinguishesPageSnapshotAndPaneGeneration() {
     let base = OverlayRegistration.cacheKey(
@@ -182,7 +181,7 @@ final class Wave42HitTestingHomographyAndAxisTests: XCTestCase {
     XCTAssertNotEqual(base, newerGen)
   }
 
-  // MARK: - F21: Split-word fragment indexing & hit-fragment navigation
+  // MARK: - Split-word fragment indexing & hit-fragment navigation
 
   func testSplitWordFragmentsResolveSecondFragmentIndexIndependently() throws {
     // Hamlet Q1 p. 6 split word `majeſti-` (`p12-wz164`) / `call` (`p12-wz165`).
@@ -235,7 +234,7 @@ final class Wave42HitTestingHomographyAndAxisTests: XCTestCase {
     XCTAssertEqual(dropFrags.map(\.fragmentIndex), [0, 0, 1])
   }
 
-  // MARK: - F23: Noncanonical surface extent normalization & FrameCoordinates guards
+  // MARK: - Noncanonical surface extent normalization & FrameCoordinates guards
 
   func testFrameCoordinatesNormalizesNoncanonicalSurfaceAndRejectsDegenerateOrNonFiniteInputs() throws {
     // Noncanonical surface (100, 200) -> (2100, 1200): center (1100, 700) maps to (500, 500).
@@ -287,10 +286,10 @@ final class Wave42HitTestingHomographyAndAxisTests: XCTestCase {
         panX: 0, panY: 0, zoom: 1, frameWidth: 1000, frameHeight: 1000))
   }
 
-  // MARK: - F24: Projective homography pane sync & overlay exit
+  // MARK: - Projective homography pane sync & overlay exit
 
   func testProjectiveSyncTransformMapsParallelogramExactlyAndRoundTrips() throws {
-    // Exact Audit #42 F24 reproducer: parallelogram (100,100), (900,140), (900,940), (100,900)
+    // Parallelogram reproducer: (100,100), (900,140), (900,940), (100,900)
     // in a 1000×1000 frame; relative text position (0.25, 0.5) must map to (300, 510), not (300, 520).
     let scanZone = [100.0, 100.0, 900.0, 140.0, 900.0, 940.0, 100.0, 900.0]
     let textBlock = [0.0, 0.0, 400.0, 800.0]
@@ -334,7 +333,7 @@ final class Wave42HitTestingHomographyAndAxisTests: XCTestCase {
       OverlayRegistration.SyncTransform(textBlock: [0, 0, 0, 100], scanZone: keystone, scanSize: (1000, 1000)))
   }
 
-  // MARK: - F26: Vertical scan rows & logical-axis registration
+  // MARK: - Vertical scan rows & logical-axis registration
 
   func testVerticalScanRowsKeepOverlappingYColumnsDistinctAndSortWordsAlongY() {
     let colATop = OverlayRegistration.ScanRow(
@@ -409,7 +408,7 @@ final class Wave42HitTestingHomographyAndAxisTests: XCTestCase {
     XCTAssertEqual(lrPairs, [[0, 0], [1, 1], [2, 2], [3, 3]])
   }
 
-  // MARK: - F27: Multi-column row/band partitioning & RTL final-line alignment
+  // MARK: - Multi-column row/band partitioning & RTL final-line alignment
 
   func testMultiColumnRowsNeverBridgeGuttersWhileWithinBlockFragmentsMerge() {
     // Column 1 (scanBlock 0) at x=10..90 (first row in 2 fragments) and Column 2 (scanBlock 1) at x=510..590,
@@ -451,7 +450,7 @@ final class Wave42HitTestingHomographyAndAxisTests: XCTestCase {
   }
 
   func testRTLJustifiedFinalLinesAlignRightWithZeroEdgeShift() throws {
-    // Exact Audit #42 F27 reproducer: 3 RTL justified paragraph-final rows whose right edges
+    // Reproducer: 3 RTL justified paragraph-final rows whose right edges
     // already match the scan (right = 500) while left edges differ by 40px (140 vs 100).
     let editionRaw = [
       StructureRow(left: 100, top: 0, right: 500, bottom: 12, alignment: .justified, em: 16, block: 1, baseline: 10),

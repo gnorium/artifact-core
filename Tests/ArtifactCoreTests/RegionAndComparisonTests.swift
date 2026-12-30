@@ -2,22 +2,22 @@ import XCTest
 
 @testable import ArtifactCore
 
-/// Wave 21 WP-21F (Audit #26 Findings #2, #5, #13, #14, #15):
-/// - #2: Rectangular raw surface corner preservation, per-axis polygon preservation,
+/// Regression coverage for markup regions, structure comparison, and crop resizing:
+/// - Rectangular raw surface corner preservation, per-axis polygon preservation,
 ///   single-vertex axis preservation, and no-op round-trips.
-/// - #5: Bounded Needleman–Wunsch structure comparison with rolling 1D cost rows,
+/// - Bounded Needleman–Wunsch structure comparison with rolling 1D cost rows,
 ///   2-bit packed traceback, overflow-checked dimensions, and failable registration.
-/// - #13: Single-axis keyboard crop resize (`CropInteractionState.resizeByKey`).
-/// - #14: Multi-pointer `facs` / `sameAs` / `corresp` union resolution and XML entity decoding.
-/// - #15: Overflow-safe `MarkupRegion.checked` and `MarkupRegion.box(around:)`.
-final class Wave21RegionAndComparisonTests: XCTestCase {
+/// - Single-axis keyboard crop resize (`CropInteractionState.resizeByKey`).
+/// - Multi-pointer `facs` / `sameAs` / `corresp` union resolution and XML entity decoding.
+/// - Overflow-safe `MarkupRegion.checked` and `MarkupRegion.box(around:)`.
+final class RegionAndComparisonTests: XCTestCase {
   private func region(_ text: String, caretAt needle: String, zones: String = "") -> MarkupRegion? {
     let bytes = Array(text.utf8)
     let caret = text.range(of: needle).map { text.utf8.distance(from: text.utf8.startIndex, to: $0.lowerBound) } ?? 0
     return MarkupRegion.at(bytes, caret: caret, zones: zones)
   }
 
-  // MARK: - Finding #2: Raw rectangular corners & per-axis polygon preservation
+  // MARK: - Raw rectangular corners & per-axis polygon preservation
 
   func testHighResSurfaceRectangularZonePreservesUntouchedEdgesVerbatim() throws {
     // On a 0..4000 surface, 101 -> 25.25 (rounds to 25) and 301 -> 75.25 (rounds to 75).
@@ -122,7 +122,7 @@ final class Wave21RegionAndComparisonTests: XCTestCase {
     XCTAssertEqual(v0Same, "101,103 301,107 303,309 105,307")
   }
 
-  // MARK: - Finding #5: Bounded StructurePairing & failable OverlayRegistration
+  // MARK: - Bounded StructurePairing & failable OverlayRegistration
 
   private static func referencePair(
     edition: [StructureRow], scan: [StructureRow], leading: Double
@@ -245,7 +245,7 @@ final class Wave21RegionAndComparisonTests: XCTestCase {
     XCTAssertNil(OverlayRegistration.registrationDown(edition: a, scan: b, leading: 20, maxCells: 29))
   }
 
-  // MARK: - Finding #13: Single-axis keyboard crop resize
+  // MARK: - Single-axis keyboard crop resize
 
   func testCropResizeByKeyOnlyClampsActiveAxisAndRespectsFrameEdges() {
     var state = CropInteractionState()
@@ -285,7 +285,7 @@ final class Wave21RegionAndComparisonTests: XCTestCase {
     XCTAssertLessThanOrEqual(state.box.x + state.box.width, 1000)
   }
 
-  // MARK: - Finding #14: Multi-pointer facs/sameAs/corresp & XML entities
+  // MARK: - Multi-pointer facs/sameAs/corresp & XML entities
 
   func testMultiPointerFacsResolvesToNonEditableUnionAndDecodesEntities() throws {
     let text =
@@ -358,7 +358,7 @@ final class Wave21RegionAndComparisonTests: XCTestCase {
     XCTAssertFalse(viaCorresp.editable)
   }
 
-  // MARK: - Finding #15: Overflow-safe bounds in checked & box(around:)
+  // MARK: - Overflow-safe bounds in checked & box(around:)
 
   func testCheckedAndZoneRejectOverflowingIntegersWithoutTrapping() {
     if case .invalid = MarkupRegion.checked(x: 1, y: 0, width: Int.max, height: 10) {

@@ -159,7 +159,7 @@ internal struct CropInteractionState: Sendable {
 }
 
 /// Pure, platform-independent coordinate conversions and extent guards for
-/// ``FrameView`` (`F23`): rejects non-finite coordinates, degenerate viewport
+/// ``FrameView``: rejects non-finite coordinates, degenerate viewport
 /// or frame dimensions, and degenerate `<surface ulx uly lrx lry>` extents.
 internal enum FrameCoordinates {
   static let zoneExtent = 1000.0
@@ -208,7 +208,7 @@ internal enum FrameCoordinates {
   }
 }
 
-/// Pure, platform-independent interactivity predicate for ``FrameView`` (`F04`):
+/// Pure, platform-independent interactivity predicate for ``FrameView``:
 /// passive comparison slots, inert/aria-hidden containers, overlay-locked
 /// viewers, and inactive canvases never claim a keyboard tab stop.
 internal enum FrameInteractivity {
@@ -353,8 +353,8 @@ internal enum FrameInteractivity {
         }
         descendant(".frame-viewport[data-clickable='true']") { cursor(.pointer) }
         descendant(".frame-viewport[data-dragging='true']") { cursor(.grabbing) }
-        // Unclipped dual-tone inset focus indicator inside `overflow: hidden`
-        // (`F05`): blue outer ring at -2px offset plus contrasting inverted
+        // Unclipped dual-tone inset focus indicator inside `overflow: hidden`:
+        // blue outer ring at -2px offset plus contrasting inverted
         // inner border at 2px inset so focus stays clear on both pale
         // manuscript margins and dark imagery with zero box-shadow.
         descendant(".frame-viewport:focus-visible") {
@@ -904,7 +904,7 @@ internal enum FrameInteractivity {
 
     /// Laid again after a container transition (fullscreen, markup pane
     /// toggled), preserving the live or supplied normalized viewport region
-    /// and clamping only where the new bounds require it (`F164`).
+    /// and clamping only where the new bounds require it.
     func refit(preserving region: ViewerZoom.Region? = nil) {
       guard frameW > 0, frameH > 0, let vp = viewport, let rect = vp.getBoundingClientRect() else { return }
       let width = rect.width > 0 ? rect.width : 900
@@ -1032,7 +1032,7 @@ internal enum FrameInteractivity {
     }
 
     /// Synchronizes `.frame-viewport` keyboard interactivity with passive,
-    /// overlay-locked, active, and inert container state (`F04`), transferring
+    /// overlay-locked, active, and inert container state, transferring
     /// focus to the active viewer pane before removing focusability.
     func syncInteractivity() {
       guard let vp = viewport else { return }
@@ -1425,7 +1425,7 @@ internal enum FrameInteractivity {
     /// Encoded zone fragments on the image (each `[minX, minY, maxX, maxY]` in
     /// 0–1000 space) outlined independently in neutral `borderColorBase` while
     /// the pointer hovers the element on the image—never unioned across
-    /// disjoint fragments (`F19`).
+    /// disjoint fragments.
     func showElementBoxes(_ boxes: [[Double]]) {
       let valid = boxes.filter { box in
         box.count == 4 && box[0].isFinite && box[1].isFinite && box[2].isFinite && box[3].isFinite
@@ -1846,7 +1846,7 @@ internal enum FrameInteractivity {
 
     /// A drag on a vertex's handle: the vertex follows the pointer, kept
     /// inside the image, rejecting collapsed or degenerate polygons before
-    /// updating live state or emitting edits (`F165`).
+    /// updating live state or emitting edits.
     private func beginVertex(_ index: Int) {
       guard index >= 0, index * 2 + 1 < vertices.count else { return }
       endDrag()
@@ -1897,7 +1897,7 @@ internal enum FrameInteractivity {
 
     /// Vertex `index` at a point of the image (pixels), whole in the
     /// 0–1000 space; validates candidate polygon geometry before mutating
-    /// live state (`F165`). Returns `false` when the move would collapse or
+    /// live state. Returns `false` when the move would collapse or
     /// invalidate the polygon.
     @discardableResult
     private func moveVertex(_ index: Int, toX px: Double, y py: Double) -> Bool {
@@ -2306,7 +2306,7 @@ internal enum FrameInteractivity {
       // Focused, the keys move it as the text's do (user, 2026-10-12): the
       // arrows pan by a wheel's travel, + and − zoom by a wheel's step about
       // the middle, 0 fits it again; a crop box's keys come first.
-      // `tabindex` is managed centrally by `syncInteractivity()` (`F04`).
+      // `tabindex` is managed centrally by `syncInteractivity()`.
       if !vp.hasAttribute("role") { vp.setAttribute("role", "region") }
       if let existing = vp.getAttribute("aria-label"), !stringIsEmpty(existing) {
         accessibleLabel = existing

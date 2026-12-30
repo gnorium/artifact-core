@@ -2,12 +2,11 @@ import XCTest
 
 @testable import ArtifactCore
 
-/// Wave 37 WP-37A regression coverage for Finding #2 [P1]:
-/// Vertical manuscript (`vertical-rl` / `vertical-lr`) writing-axis detection,
-/// single-line/multi-column glyph grouping without dropping intermediate
-/// characters, cross-axis vertical column ink scaling, and vertical column
-/// pairing/ordering.
-final class Wave37VerticalMeasurementTests: XCTestCase {
+/// Regression coverage for vertical manuscript (`vertical-rl` / `vertical-lr`)
+/// writing-axis detection, single-line/multi-column glyph grouping without
+/// dropping intermediate characters, cross-axis vertical column ink scaling,
+/// and vertical column pairing/ordering.
+final class VerticalMeasurementTests: XCTestCase {
   // MARK: - Helper
 
   private static func glyphTuples(

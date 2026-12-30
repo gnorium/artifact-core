@@ -36,15 +36,15 @@ struct ServiceInfo: Sendable {
   let maxWidth: Int?
   let maxHeight: Int?
   /// 64-bit area limit so values exceeding `Int32.max` (e.g. `2_500_000_000`)
-  /// are enforced identically on 32-bit wasm32 and 64-bit servers (`F89`).
+  /// are enforced identically on 32-bit wasm32 and 64-bit servers.
   let maxArea: Int64?
   /// True when a `maxWidth`, `maxHeight`, or `maxArea` key was present in
   /// `info.json` but malformed, non-positive, null, or overflowing. Conservatively
-  /// rejects requests instead of silently treating the cap as unlimited (`F89`).
+  /// rejects requests instead of silently treating the cap as unlimited.
   let hasInvalidMaxLimit: Bool
   /// Whether the service accepts arbitrary `w,` size requests (IIIF level 1/2
   /// or explicit `sizeByW`). False on IIIF Image API 3.0 `level0` and on
-  /// services advertising only `sizeByWh` (`F150`).
+  /// services advertising only `sizeByWh`.
   let supportsArbitrarySizes: Bool
   /// Whether the service accepts arbitrary `w,h` size requests (IIIF level 2
   /// or explicit `sizeByWh`).
@@ -203,7 +203,7 @@ struct ServiceInfo: Sendable {
 
     let version = Self.detectVersion(contextRaw: contextRaw, typeRaw: typeRaw, profileRaw: profileRaw)
     // IIIF Image API 2.1 profile objects may declare `maxWidth`, `maxHeight`,
-    // and `maxArea` inside the `profile` array (`F149`). Merge with `min` so
+    // and `maxArea` inside the `profile` array. Merge with `min` so
     // no advertised limit is ever relaxed.
     if version == .v2, let profileRaw {
       for entry in jsonArrayElements(profileRaw) {
@@ -326,7 +326,7 @@ struct ServiceInfo: Sendable {
 
   /// Parses a positive integer cap via 64-bit `parseInt64`, saturating values
   /// above `Int.max` on WASI32 to `Int.max` so valid caps never misreport as
-  /// malformed (`F149`, `F152`).
+  /// malformed.
   private static func parsePositiveIntCapped(_ raw: String) -> Int? {
     guard let parsed = parseInt64(raw), parsed > 0 else { return nil }
     return parsed > Int64(Int.max) ? Int.max : Int(parsed)
@@ -366,7 +366,7 @@ struct ServiceInfo: Sendable {
   /// Whether the service supports arbitrary width-only (`w,`) and exact (`w,h`)
   /// size requests. IIIF Image API 3.0 `level0` (and v2 `level0`) only guarantee
   /// advertised size pairs unless `sizeByW`/`sizeByWh` is explicitly advertised.
-  /// `sizeByWh` alone does NOT enable bare `w,` requests (`F150`).
+  /// `sizeByWh` alone does NOT enable bare `w,` requests.
   private static func detectSizeSupport(
     version: IIIFVersion, profileRaw: String?, extraFeaturesRaw: String?
   ) -> (sizeByW: Bool, sizeByWh: Bool) {
@@ -484,7 +484,7 @@ struct ServiceInfo: Sendable {
 ///
 /// Pure arithmetic, shared by the client's compositor and its tests.
 struct TilePyramid: Sendable {
-  /// A tile's destination rectangle transformed into canvas coordinates (`F148`).
+  /// A tile's destination rectangle transformed into canvas coordinates.
   struct CanvasRect: Sendable, Equatable {
     let x: Double
     let y: Double
@@ -492,10 +492,10 @@ struct TilePyramid: Sendable {
     let height: Double
   }
 
-  /// The full image service's native dimensions, in pixels (`F148`).
+  /// The full image service's native dimensions, in pixels.
   let width: Int
   let height: Int
-  /// The canvas dimensions the image paints onto, in canvas units (`F148`).
+  /// The canvas dimensions the image paints onto, in canvas units.
   /// Equal to `(width, height)` when constructed without separate canvas dims.
   let canvasWidth: Int
   let canvasHeight: Int
@@ -537,7 +537,7 @@ struct TilePyramid: Sendable {
 
   /// Constructs a pyramid mapping a service image's native dimensions
   /// (`info.width` × `info.height`) onto a canvas of `(canvasWidth, canvasHeight)`
-  /// so tile regions always cover the full service image (`F148`).
+  /// so tile regions always cover the full service image.
   init(canvasWidth: Int, canvasHeight: Int, info: ServiceInfo?) {
     let safeCanvasW = max(1, canvasWidth)
     let safeCanvasH = max(1, canvasHeight)
@@ -571,7 +571,7 @@ struct TilePyramid: Sendable {
   }
 
   /// Maps a native image-pixel tile region (with optional overlap) into canvas
-  /// coordinates (`F148`).
+  /// coordinates.
   func canvasRect(
     for box: (x: Int, y: Int, width: Int, height: Int), overlapX: Int = 0, overlapY: Int = 0
   ) -> CanvasRect {
@@ -621,7 +621,7 @@ struct TilePyramid: Sendable {
   }
 
   /// The tile geometry group serving `scale`, searching every advertised
-  /// entry in `info.tileConfigs` (not only `tiles[0]`, `F151`).
+  /// entry in `info.tileConfigs` (not only `tiles[0]`).
   func tileConfig(forScale scale: Int) -> TileConfig? {
     guard let info, !info.hasInvalidMaxLimit, scale > 0 else { return nil }
     for config in info.tileConfigs {
@@ -684,7 +684,7 @@ struct TilePyramid: Sendable {
       if info.hasInvalidMaxLimit { return false }
       if let maxW = info.maxWidth {
         if w > maxW { return false }
-        // IIIF Image API 3.0 §4.2: maxWidth without maxHeight constrains height to maxWidth (`F90`).
+        // IIIF Image API 3.0 §4.2: maxWidth without maxHeight constrains height to maxWidth.
         let effectiveMaxH = info.maxHeight ?? maxW
         if h > effectiveMaxH { return false }
       } else if let maxH = info.maxHeight {
@@ -758,7 +758,7 @@ struct TilePyramid: Sendable {
   /// The width to ask for to show `needed` pixels across: the narrowest
   /// the service serves that is at least that wide and is not `unusable`,
   /// else the widest that is not; nil if every one is. Only widths strictly
-  /// under `below` when `below` is given (`F152` — avoids exclusive `Int.max` sentinel).
+  /// under `below` when `below` is given (avoids exclusive `Int.max` sentinel).
   func wholeWidth(atLeast needed: Int, below: Int? = nil, unusable: (Int) -> Bool) -> Int? {
     var enough: Int?
     var widest: Int?
@@ -819,7 +819,7 @@ struct TilePyramid: Sendable {
   /// Version-appropriate IIIF size parameter for a tile region.
   /// On IIIF Image API 3.0 services without arbitrary sizing (`level0`), emits
   /// exact `w,h` clamped to the matching tile group's dimensions so edge tiles
-  /// match their canonical size (`F91`).
+  /// match their canonical size.
   func tileSizeParameter(scale: Int, box: (x: Int, y: Int, width: Int, height: Int)) -> String {
     let exactW = Self.scaled(box.width, by: scale)
     if let info, !info.supportsArbitrarySizes {
@@ -884,7 +884,7 @@ struct TilePyramid: Sendable {
   /// The whole image at a width, in one request. On services without arbitrary
   /// `w,` support, resolves the matching advertised `(width, height)` pair and
   /// emits exact `w,h` (or computed `w,h` when `sizeByWh` is advertised), or
-  /// `max`/`full` if no matching pair exists (`F150`).
+  /// `max`/`full` if no matching pair exists.
   func wholeURL(service: String, width: Int, format: String) -> String {
     if let info, !info.supportsArbitrarySizes {
       if let pair = advertisedSize(forWidth: width) {
@@ -932,7 +932,7 @@ struct TilePyramid: Sendable {
       viewportWidth > 0, viewportWidth.isFinite, viewportHeight > 0, viewportHeight.isFinite
     else { return .empty }
     // Transform viewport culling and distance ordering between canvas space
-    // and the image service's native pixel space (`F148`).
+    // and the image service's native pixel space.
     let imageZoomX = zoom * (Double(canvasWidth) / Double(width))
     let imageZoomY = zoom * (Double(canvasHeight) / Double(height))
     let spanX = Double(config.width) * Double(scale) * imageZoomX

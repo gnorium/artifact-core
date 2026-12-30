@@ -89,7 +89,7 @@
     }
 
     /// What replaces `valueStart..<valueEnd` after validating non-degenerate
-    /// geometry (`F165`). Returns `nil` if the requested box or scaled polygon
+    /// geometry. Returns `nil` if the requested box or scaled polygon
     /// would collapse to zero area/extent or leave its surface bounds.
     func validatedWriting(x nx: Int, y ny: Int, width nw: Int, height nh: Int) -> String? {
       guard nx >= 0, ny >= 0, nw > 0, nh > 0, nx <= 1000 - nw, ny <= 1000 - nh else { return nil }
@@ -308,7 +308,7 @@
 
     /// What replaces the points value when vertex `vertex` is dragged to
     /// `px`, `py` (in normalized 0–1000 space), returning `nil` if the result
-    /// collapses to zero area/extent or leaves the enclosing surface (`F165`).
+    /// collapses to zero area/extent or leaves the enclosing surface.
     func validatedWriting(vertex: Int, toX px: Int, y py: Int) -> String? {
       let moved = movedRawPoints(vertex: vertex, toX: px, y: py)
       guard vertex >= 0, vertex * 2 + 1 < moved.count else { return nil }
@@ -426,7 +426,7 @@
 
     /// Validates that a flat raw-space polygon has at least 3 finite vertices
     /// inside `surface`, positive bounding extent, and strictly positive area
-    /// (rejecting collinear and collapsed polygons, `F165`).
+    /// (rejecting collinear and collapsed polygons).
     static func isValidRawPolygon(_ values: [Double], in surface: Surface = .standard) -> Bool {
       guard surface.isValid, values.count >= 6, values.count % 2 == 0,
         validSpan(surface.ulx, surface.lrx) != nil, validSpan(surface.uly, surface.lry) != nil
@@ -453,7 +453,7 @@
       return area.isFinite && area > minArea
     }
 
-    /// Validates a normalized `0...1000` integer polygon (`x y x y ...`, `F165`).
+    /// Validates a normalized `0...1000` integer polygon (`x y x y ...`).
     static func isValidPolygon(_ values: [Int]) -> Bool {
       guard values.count >= 6, values.count % 2 == 0 else { return false }
       var doubles: [Double] = []
@@ -467,7 +467,7 @@
 
     /// The box around vertices (x y x y …), as a region; nil for fewer
     /// than three, out-of-bounds vertices, collinear/collapsed polygons, or a
-    /// box of no size (`F165`).
+    /// box of no size.
     static func box(around values: [Int]) -> MarkupRegion? {
       guard isValidPolygon(values) else { return nil }
       var left = values[0], top = values[1], right = values[0], bottom = values[1]
@@ -498,7 +498,7 @@
     }
 
     /// Geometry, editability, and source-span equality so switching between
-    /// geometrically identical regions updates edit handles accurately (`F167`).
+    /// geometrically identical regions updates edit handles accurately.
     func isSame(as other: MarkupRegion) -> Bool {
       x == other.x && y == other.y && width == other.width && height == other.height
         && valueStart == other.valueStart && valueEnd == other.valueEnd && quote == other.quote
@@ -510,7 +510,7 @@
         && surfaceLRX == other.surfaceLRX && surfaceLRY == other.surfaceLRY
     }
 
-    // MARK: - Embedded-safe UTF-8 byte maps & sets (`F168`)
+    // MARK: - Embedded-safe UTF-8 byte maps & sets
 
     static func bytesEqual(_ a: [UInt8], _ b: [UInt8]) -> Bool {
       guard a.count == b.count else { return false }
@@ -588,7 +588,7 @@
       }
     }
 
-    // MARK: - XML Namespaces 1.0 scope tracking (`F169`)
+    // MARK: - XML Namespaces 1.0 scope tracking
 
     static let teiNamespaceURI: [UInt8] = Array("http://www.tei-c.org/ns/1.0".utf8)
 
@@ -677,7 +677,7 @@
       return bytesEqual(uri, teiNamespaceURI)
     }
 
-    /// Precomputed per-revision UTF-8 byte-keyed zone index (`F168`, `F169`):
+    /// Precomputed per-revision UTF-8 byte-keyed zone index:
     /// parses document tags and external `data-zones` once so every hover,
     /// caret lookup, and multi-zone `facs` pointer resolves in O(1) per ID.
     struct DocumentIndex {
@@ -1314,7 +1314,7 @@
 
     /// Decodes XML entities and splits a TEI pointer list (`facs`, `sameAs`,
     /// `corresp`) on ASCII whitespace, returning unique non-empty `#id`
-    /// UTF-8 byte identifiers in order using an O(1) `ByteSet` (`F168`).
+    /// UTF-8 byte identifiers in order using an O(1) `ByteSet`.
     static func fragmentIdentifiersBytes(in rawBytes: [UInt8]) -> [[UInt8]] {
       let decoded = decodeXMLEntities(rawBytes)
       var ids: [[UInt8]] = []
@@ -1342,7 +1342,7 @@
       fragmentIdentifiersBytes(in: rawBytes).map { String(decoding: $0, as: UTF8.self) }
     }
 
-    /// Resolves one or more `#id` pointers using a single `DocumentIndex` scan (`F168`):
+    /// Resolves one or more `#id` pointers using a single `DocumentIndex` scan:
     /// a single pointer resolves to its zone (editable when defined in the document);
     /// multiple pointers resolve to a non-editable bounding union of all resolvable targets.
     static func referencedPointers(_ ids: [String], in text: [UInt8], zones: String) -> Named {
@@ -1495,7 +1495,7 @@
     }
 
     /// The zones the code writes, each with an id and a region: "id x y w h"
-    /// a ";", as a page's `data-zones` lists them (`F168`, `F169`).
+    /// a ";", as a page's `data-zones` lists them.
     static func writtenZones(_ text: [UInt8]) -> String {
       stringJoin(DocumentIndex(text).writtenZoneEntries, separator: ";")
     }

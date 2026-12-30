@@ -172,7 +172,7 @@ func imageServiceHost(of url: String) -> String {
 
 extension ServiceInfo {
   /// Result of reading a service's `info.json`, separating permanent HTTP
-  /// failures (`400`, `403`, `404`, `410`) from transient errors (`F159`).
+  /// failures (`400`, `403`, `404`, `410`) from transient errors.
   enum InfoReadOutcome: Sendable {
     case success(ServiceInfo)
     case transientFailure
@@ -187,7 +187,7 @@ extension ServiceInfo {
     return parse(body)
   }
 
-  /// Classifies an `info.json` HTTP response for retry and exhaustion policy (`F159`).
+  /// Classifies an `info.json` HTTP response for retry and exhaustion policy.
   static func classifyResponse(status: Int, ok: Bool, body: String) -> InfoReadOutcome {
     if HostHealth.isTerminalHTTPStatus(status) {
       return .terminalFailure(status: status)
@@ -199,7 +199,7 @@ extension ServiceInfo {
   }
 }
 
-/// Bounded attempt and terminal-failure state machine for `ServiceImage` (`F159`).
+/// Bounded attempt and terminal-failure state machine for `ServiceImage`.
 /// Ensures every load terminates within `maxAttemptsPerLoad` attempts, classifies
 /// permanent HTTP errors (`400`, `403`, `404`, `410`) as non-retryable terminal
 /// failures, signals exhaustion strictly once, and requires explicit retry to restart.
@@ -266,7 +266,7 @@ struct ServiceImageLoadState: Sendable {
     }
     if nextIndex >= candidateCount {
       // Allow at most one cooldown pass on measured transient failures so a
-      // permanently unavailable single-size service cannot restart forever (`F159`).
+      // permanently unavailable single-size service cannot restart forever.
       if measured, candidateCount > 0, cooldownRestarts == 0,
         attemptsUsed > 0, attemptsUsed < maxAttemptsPerLoad,
         let delay = nextChangeDelay, delay.isFinite, delay >= 0
@@ -366,7 +366,7 @@ struct ServiceImageLoadState: Sendable {
     }
 
     /// Reads a service's `info.json` once, preserving terminal HTTP failures
-    /// (`400`, `403`, `404`, `410`) without poisoning the host-wide breaker (`F159`).
+    /// (`400`, `403`, `404`, `410`) without poisoning the host-wide breaker.
     static func readOutcome(
       _ service: String, completion: @escaping @Sendable (ServiceInfo.InfoReadOutcome) -> Void
     ) {
@@ -452,7 +452,7 @@ struct ServiceImageLoadState: Sendable {
   /// region and never `max`, which a host such as the Internet Archive hangs
   /// on. A width that fails is let go for the next; loads terminate cleanly
   /// after at most `maxAttemptsPerLoad` attempts or on terminal HTTP errors,
-  /// firing `onExhausted` strictly once until explicit `retry()` (`F159`).
+  /// firing `onExhausted` strictly once until explicit `retry()`.
   public final class ServiceImage: @unchecked Sendable {
     public static let maxAttemptsPerLoad = ServiceImageLoadState.defaultMaxAttemptsPerLoad
 
@@ -552,7 +552,7 @@ struct ServiceImageLoadState: Sendable {
     /// each time one fails; where what it advertises cannot be read,
     /// `fallbackWidth` (the device pixels it is shown across) and its halves.
     /// Terminal HTTP errors on `info.json` (`400`, `403`, `404`, `410`) stop
-    /// immediately and invoke `onExhausted` once (`F159`).
+    /// immediately and invoke `onExhausted` once.
     @discardableResult
     public static func showLargest(
       _ image: DOM.Element, service: String, fallbackWidth: Int,
@@ -609,7 +609,7 @@ struct ServiceImageLoadState: Sendable {
       }
     }
 
-    /// Explicit retry after exhaustion or terminal failure (`F159`).
+    /// Explicit retry after exhaustion or terminal failure.
     public func retry() {
       stop()
       stopped = false

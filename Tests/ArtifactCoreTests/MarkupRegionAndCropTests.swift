@@ -2,13 +2,13 @@ import XCTest
 
 @testable import ArtifactCore
 
-/// Wave 10 WP-10J:
-/// - Finding #18: `MarkupRegion` nonstandard `<surface>` coordinate systems
+/// Regression tests for nonstandard `<surface>` coordinates and crop interactions:
+/// - `MarkupRegion` nonstandard `<surface>` coordinate systems
 ///   (parsing, bounds validation, 0–1000 normalization, inverse-transformed edits,
 ///   and exact preservation of untouched polygon vertices).
-/// - Finding #19: `CropInteractionState` committed-crop tracking, click-to-clear
+/// - `CropInteractionState` committed-crop tracking, click-to-clear
 ///   notification, and `blur`/abort synchronization.
-final class Wave10MarkupRegionAndCropTests: XCTestCase {
+final class MarkupRegionAndCropTests: XCTestCase {
   private func region(_ text: String, caretAt needle: String, zones: String = "") -> MarkupRegion? {
     let bytes = Array(text.utf8)
     let caret = text.range(of: needle).map { text.utf8.distance(from: text.utf8.startIndex, to: $0.lowerBound) } ?? 0
@@ -25,7 +25,7 @@ final class Wave10MarkupRegionAndCropTests: XCTestCase {
     return String(decoding: bytes, as: UTF8.self)
   }
 
-  // MARK: - Finding #18: Nonstandard <surface> coordinate systems
+  // MARK: - Nonstandard <surface> coordinate systems
 
   func testScaledSurfaceBoxNormalizesAndInverseTransformsEdits() throws {
     let text =
@@ -161,7 +161,7 @@ final class Wave10MarkupRegionAndCropTests: XCTestCase {
     XCTAssertEqual(MarkupRegion.writtenZones(Array(multi.utf8)), "s1 100 100 200 200;s2 100 100 200 200")
   }
 
-  // MARK: - Finding #19: CropInteractionState click-to-clear & blur sync
+  // MARK: - CropInteractionState click-to-clear & blur sync
 
   func testClickOutsideCommittedCropClearsAndEmitsClearEvent() {
     var state = CropInteractionState()

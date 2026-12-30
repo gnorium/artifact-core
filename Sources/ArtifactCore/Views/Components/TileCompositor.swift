@@ -43,7 +43,7 @@
       let kind: HostHealth.Kind
       let health: HostHealth
       let url: String
-      /// Its place on the canvas, overlap included (`F148`).
+      /// Its place on the canvas, overlap included.
       let x: Double
       let y: Double
       let width: Double
@@ -119,7 +119,7 @@
     /// A plain image shown whole in place of the service—the archived copy
     /// of what was sent: no tiles.
     private var plainImage: String = ""
-    /// Deferred-aware queue retaining cooling archived copies until eligible (`F158`).
+    /// Deferred-aware queue retaining cooling archived copies until eligible.
     private var copyQueue = ArchiveCopyQueue()
     /// Archived copy currently waiting on a closed host gate before starting.
     private var waitingOnDeferredCopy: String?
@@ -129,13 +129,13 @@
     private var serviceAllowed = true
     /// Whether this canvas is explicitly media-less (`ArtifactManifest.Page.blank`).
     private var isBlank = false
-    /// Registered `HostHealth` gate-transition listener state (`F157`).
+    /// Registered `HostHealth` gate-transition listener state.
     private var healthListenerHost: HostHealth?
     private var healthListenerToken = -1
     private var deferredHealthListeners: [(host: HostHealth, token: Int)] = []
     private var isHandlingOutcome = false
     private var inHostTransition = false
-    /// Whether `info.json` returned a permanent terminal HTTP status (`F159`).
+    /// Whether `info.json` returned a permanent terminal HTTP status.
     private var infoTerminal = false
     /// Told when the canvas is left with no image: every plain image failed
     /// to load, and the service's own may not stand in.
@@ -206,7 +206,7 @@
     /// shown whole in place of its service; the service's own image where
     /// there are none, or where none loads and `live` lets it stand in;
     /// else no image (`onNoImage`). Blank canvases never issue `info.json`
-    /// or image requests (`F147`).
+    /// or image requests.
     func setCanvas(
       serviceID: String, width: Int, height: Int, images: [String] = [], live: Bool = true, blank: Bool = false
     ) {
@@ -271,7 +271,7 @@
 
     /// Reads the service's `info.json` where it is not yet read and no read
     /// is under way—again at a later view where its host's breaker held the
-    /// last back. Stops retrying after a terminal HTTP status (`F159`).
+    /// last back. Stops retrying after a terminal HTTP status.
     private func readInfo() {
       guard showing, drawsService, !readingInfo, !infoTerminal else { return }
       if case .some = pyramid.info { return }
@@ -302,8 +302,8 @@
     }
 
     /// The next plain image, retaining temporarily cooling copies in `copyQueue`
-    /// so a later failure on an open copy never discards an earlier cooling copy
-    /// (`F158`). Past the last, uses the service's image only where `serviceAllowed`.
+    /// so a later failure on an open copy never discards an earlier cooling copy.
+    /// Past the last, uses the service's image only where `serviceAllowed`.
     private func showNextImage() {
       guard showing else { return }
       unobserveDeferredHosts()
@@ -406,7 +406,7 @@
 
     /// Wakes this compositor when a shared `HostHealth` gate transitions
     /// (probe completion, failure, cancellation, or reset), preventing a second
-    /// viewer from stranding behind another viewer's probe (`F157`).
+    /// viewer from stranding behind another viewer's probe.
     private func hostDidTransition() {
       guard showing, !isHandlingOutcome, !inHostTransition else { return }
       inHostTransition = true
@@ -546,7 +546,7 @@
     /// The URLs showing a canvas asks for first: its first copies, at the
     /// fit of a viewport `viewportW` by `viewportH`—fetched ahead for the
     /// canvases beside the one on screen. Returns empty for plain images,
-    /// non-live canvases, or blank canvases (`F147`).
+    /// non-live canvases, or blank canvases.
     static func openingURLs(
       serviceID: String, width: Int, height: Int, viewportW: Double, viewportH: Double,
       images: [String] = [], live: Bool = true, blank: Bool = false

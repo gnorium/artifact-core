@@ -5,11 +5,11 @@ import XCTest
 
 @testable import ArtifactCore
 
-/// Wave 47 WP-47C unit tests covering:
-/// - `F03`: top-layer owned `.artifact-error-host` inside `.artifact-view`
-/// - `F04`: `inert` passive `.artifact-compare-frame` and `FrameInteractivity` gating
-/// - `F05`: unclipped dual-tone inset `.frame-viewport:focus-visible` with zero `box-shadow`
-final class Wave47FullscreenErrorFocusAndInertTests: XCTestCase {
+/// Unit tests covering fullscreen error hosting, comparison inertness, and focus styling:
+/// - top-layer owned `.artifact-error-host` inside `.artifact-view`
+/// - `inert` passive `.artifact-compare-frame` and `FrameInteractivity` gating
+/// - unclipped dual-tone inset `.frame-viewport:focus-visible` with zero `box-shadow`
+final class FullscreenErrorFocusAndInertTests: XCTestCase {
   private func elements(in node: DOM.Node) -> [DOM.Element] {
     guard let element = node as? DOM.Element else { return [] }
     return [element] + element.children.flatMap { elements(in: $0) }
@@ -42,7 +42,7 @@ final class Wave47FullscreenErrorFocusAndInertTests: XCTestCase {
     return (built!, sheets.map(\.css).joined(separator: "\n"))
   }
 
-  // MARK: - F03: Owned top-layer error host inside `.artifact-view`
+  // MARK: - Owned top-layer error host inside `.artifact-view`
 
   func testArtifactErrorHostIsOwnedInsideArtifactViewAndStyledAsDescendant() throws {
     let (node, css) = buildArtifact(compareSwitch: true)
@@ -68,7 +68,7 @@ final class Wave47FullscreenErrorFocusAndInertTests: XCTestCase {
     XCTAssertFalse(css.contains("+ .artifact-error-alert"), "alert must never be styled as an external sibling")
   }
 
-  // MARK: - F04: Inert comparison slot & FrameInteractivity gating
+  // MARK: - Inert comparison slot & FrameInteractivity gating
 
   func testCompareFrameCarriesAriaHiddenAndInertAttributes() throws {
     let (node, _) = buildArtifact(compareSwitch: true)
@@ -107,7 +107,7 @@ final class Wave47FullscreenErrorFocusAndInertTests: XCTestCase {
     }
   }
 
-  // MARK: - F05: Unclipped dual-tone inset `.frame-viewport:focus-visible` with zero box-shadow
+  // MARK: - Unclipped dual-tone inset `.frame-viewport:focus-visible` with zero box-shadow
 
   func testFrameViewportFocusIndicatorIsInsetDualToneWithZeroBoxShadow() throws {
     let (_, artifactCSS) = buildArtifact(compareSwitch: true)

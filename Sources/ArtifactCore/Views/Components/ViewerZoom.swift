@@ -216,8 +216,8 @@ public enum ViewerZoom {
 
     /// Refits the surface for a container transition (such as fullscreen) while
     /// preserving a captured normalized region (`centerX`, `centerY`, `scale`),
-    /// clamping zoom and pan only where the new viewport bounds require it
-    /// (`F164`). Falls back to `lay(...)` only when no prior region exists.
+    /// clamping zoom and pan only where the new viewport bounds require it.
+    /// Falls back to `lay(...)` only when no prior region exists.
     mutating func refitPreservingRegion(
       _ kept: Region?, viewportWidth width: Double, viewportHeight height: Double, fit: Double,
       fallbackScale: Double? = nil

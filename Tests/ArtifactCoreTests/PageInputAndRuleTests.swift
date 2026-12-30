@@ -5,11 +5,11 @@ import WebTypes
 import XCTest
 @testable import ArtifactCore
 
-/// Wave 17 WP-17H unit tests covering:
-/// - Finding #19: strict `ArtifactPageInput.parse(_:total:)`
-/// - Finding #20: `ArtifactView` initial unknown-manifest pager box width
-/// - Finding #21: logical `ArtifactRuleComparison` properties and fingerprint
-final class Wave17PageInputAndRuleTests: XCTestCase {
+/// Unit tests covering page input parsing, initial pager sizing, and rule comparison:
+/// - strict `ArtifactPageInput.parse(_:total:)`
+/// - `ArtifactView` initial unknown-manifest pager box width
+/// - logical `ArtifactRuleComparison` properties and fingerprint
+final class PageInputAndRuleTests: XCTestCase {
   private func elements(in node: DOM.Node) -> [DOM.Element] {
     guard let element = node as? DOM.Element else { return [] }
     return [element] + element.children.flatMap { elements(in: $0) }
@@ -19,7 +19,7 @@ final class Wave17PageInputAndRuleTests: XCTestCase {
     element.attributes.first { $0.0 == name }?.1
   }
 
-  // MARK: - Finding #19: Strict ArtifactPageInput parsing
+  // MARK: - Strict ArtifactPageInput parsing
 
   func testArtifactPageInputRejectsInvalidNumericFormats() {
     let rejected = [
@@ -61,7 +61,7 @@ final class Wave17PageInputAndRuleTests: XCTestCase {
     XCTAssertEqual(ArtifactPageInput.parse("1", total: 1), 1)
   }
 
-  // MARK: - Finding #21: Logical rule comparison fingerprint
+  // MARK: - Logical rule comparison fingerprint
 
   func testArtifactRuleComparisonUsesLogicalBorderBlockStartProperties() {
     XCTAssertEqual(ArtifactRuleComparison.styleProperty, "border-block-start-style")
@@ -71,7 +71,7 @@ final class Wave17PageInputAndRuleTests: XCTestCase {
     XCTAssertEqual(ArtifactRuleComparison.fingerprint(style: "", width: ""), "|")
   }
 
-  // MARK: - Finding #20: Unknown-manifest ArtifactView initial pager sizing
+  // MARK: - Unknown-manifest ArtifactView initial pager sizing
 
   func testArtifactViewUnknownManifestPagerSizesToPageDigitsNotEmDashBytes() throws {
     let unknownFirst = ArtifactView(
