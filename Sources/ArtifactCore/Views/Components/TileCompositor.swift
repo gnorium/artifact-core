@@ -153,6 +153,8 @@
     // the canvas was shown; the frame the next ask waits on.
     private var flushed = false
     private var frameRequest: Int32 = -1
+    private var density = TilePyramid.DisplayDensity()
+    private var densityListener: Int32 = -1
     private var movedThisFrame = false
     /// When the view began the move whose images are still to be asked
     /// for; negative at rest.
@@ -231,6 +233,11 @@
         onNoImage?()
         return
       }
+      density.update(window.devicePixelRatio)
+      densityListener = window.addEventListener("resize") { [self] _ in
+        guard showing, pendingVW > 0, pendingVH > 0, density.update(window.devicePixelRatio) else { return }
+        update(panX: pendingPanX, panY: pendingPanY, zoom: pendingZoom, viewportW: pendingVW, viewportH: pendingVH)
+      }
       if !images.isEmpty || !live {
         showNextImage()
         return
@@ -264,6 +271,20 @@
       readInfo()
     }
 
+    private func adopt(_ info: ServiceInfo) {
+      imageFormat = info.format
+      pyramid = TilePyramid(canvasWidth: frameW, canvasHeight: frameH, info: info)
+      // A guessed w, URL must not occupy the key for the advertised
+      // w,h URL or count its failure against that width after discovery.
+      isHandlingOutcome = true
+      dropTiles { [self] tile in
+        !tile.loaded && tile.wholeWidth > 0 && !pyramid.matchesWholeRequest(
+          service: serviceID, width: tile.wholeWidth, url: tile.url)
+      }
+      isHandlingOutcome = false
+      copyKeys = copyKeys.filter { tiles[$0] != nil }
+    }
+
     /// Whether this canvas's `info.json` is being read, and the generation it
     /// belongs to so a stale callback never clears a newer canvas's read.
     private var readingInfo = false
@@ -278,8 +299,7 @@
       let base = TilePyramid.base(serviceID)
       // Read by another canvas or view already: taken as it is.
       if let known = ImageServices.info(of: base) {
-        imageFormat = known.format
-        pyramid = TilePyramid(canvasWidth: frameW, canvasHeight: frameH, info: known)
+        adopt(known)
         return
       }
       readingInfo = true
@@ -290,15 +310,22 @@
         guard showing, stringEquals(TilePyramid.base(self.serviceID), base) else { return }
         switch outcome {
         case .success(let info):
-          imageFormat = info.format
-          pyramid = TilePyramid(canvasWidth: frameW, canvasHeight: frameH, info: info)
+          adopt(info)
           if flushed { flush() }
         case .terminalFailure:
           infoTerminal = true
+          retryFailedGuesses()
         case .transientFailure:
-          break
+          retryFailedGuesses()
         }
       }
+    }
+
+    private func retryFailedGuesses() {
+      guard flushed, tiles.values.contains(where: { $0.wholeWidth > 0 && $0.failed }) else { return }
+      // Discovery failed. Allow one normal fallback attempt without
+      // recursively starting another read on a closed metadata gate.
+      flush(readMetadata: false)
     }
 
     /// The next plain image, retaining temporarily cooling copies in `copyQueue`
@@ -444,9 +471,9 @@
     func update(panX: Double, panY: Double, zoom: Double, viewportW: Double, viewportH: Double) {
       // The image's corner on a device pixel: its edge is one sharp line,
       // never a blurred one a repaint leaves a ghost of.
-      let density = Self.devicePixelRatio
-      let left = (panX * density).rounded() / density
-      let top = (panY * density).rounded() / density
+      density.update(window.devicePixelRatio)
+      let left = (panX * density.value).rounded() / density.value
+      let top = (panY * density.value).rounded() / density.value
       container?.setAttribute(
         "transform", "translate(\(doubleToString(left)) \(doubleToString(top))) scale(\(doubleToString(zoom)))")
       pendingPanX = panX
@@ -509,6 +536,12 @@
     /// Shown again, it starts over from `setCanvas`.
     func clear() {
       showing = false
+      if densityListener >= 0 {
+        window.removeEventListener("resize", densityListener)
+        densityListener = -1
+      }
+      pendingVW = 0
+      pendingVH = 0
       if frameRequest >= 0 {
         window.cancelAnimationFrame(frameRequest)
         frameRequest = -1
@@ -580,13 +613,6 @@
       window.devicePixelRatio > 0 ? window.devicePixelRatio : 1
     }
 
-    private static func safeCeilInt(_ value: Double) -> Int {
-      guard value.isFinite, value > 0 else { return 0 }
-      let rounded = value.rounded(.up)
-      if rounded >= Double(Int.max) { return Int.max }
-      return Int(rounded)
-    }
-
     /// The first copies' widths, the one to show first first: the size
     /// below the fit's, then the fit's—the narrowest the host serves at
     /// least as wide as the fit shows on this screen.
@@ -594,7 +620,7 @@
       pyramid: TilePyramid, viewportW: Double, viewportH: Double, health: HostHealth, now: Double
     ) -> [Int] {
       let fit = min(viewportW / Double(pyramid.canvasWidth), viewportH / Double(pyramid.canvasHeight))
-      let fitNeeded = safeCeilInt(fit * devicePixelRatio * Double(pyramid.canvasWidth))
+      let fitNeeded = pyramid.neededWidth(zoom: fit, density: devicePixelRatio)
       guard let fitWidth = pyramid.wholeWidth(atLeast: fitNeeded, unusable: { health.isBad(width: $0, now: now) })
       else { return [] }
       var widths = [fitWidth]
@@ -614,12 +640,12 @@
 
     /// Asks for what the view needs now and lets go of the requests it no
     /// longer needs.
-    private func flush() {
+    private func flush(readMetadata: Bool = true) {
       guard showing, drawsService, frameW > 0, frameH > 0, pendingZoom > 0, pendingVW > 0,
         pendingVH > 0, let health
       else { return }
       flushed = true
-      readInfo()
+      if readMetadata { readInfo() }
       let now = ImageServices.now
       let zoom = pendingZoom
       let unusable: (Int) -> Bool = { health.isBad(width: $0, now: now) }
@@ -632,7 +658,7 @@
           copyKeys.append(requestWhole(width: width, health: health, isCopy: true))
         }
       }
-      let neededWidth = Self.safeCeilInt(zoom * Self.devicePixelRatio * Double(frameW))
+      let neededWidth = pyramid.neededWidth(zoom: zoom, density: Self.devicePixelRatio)
       let inView =
         (Double(frameW) * zoom).rounded() <= pendingVW.rounded()
         && (Double(frameH) * zoom).rounded() <= pendingVH.rounded()
@@ -645,14 +671,12 @@
       let wholeEnough = whole.map { $0 >= neededWidth } ?? false
       if (inView && wholeEnough) || !pyramid.hasTiles {
         // The whole image, at the size the view shows (or the widest the
-        // host serves, where it advertises no tiles; `max` on IIIF v3
+        // host serves, where it advertises no tiles; full/max on
         // level-0 services without advertised sizes).
         if let whole {
           wanted.append(requestWhole(width: whole, health: health, isCopy: false))
           rank = whole
-        } else if let info = pyramid.info, !info.hasInvalidMaxLimit, info.version == .v3,
-          !info.supportsArbitrarySizes, pyramid.wholeSizeLadder.isEmpty, pyramid.serves(width: pyramid.width)
-        {
+        } else if pyramid.canRequestWholeMax {
           wanted.append(requestWholeMax(health: health, isCopy: false))
           rank = pyramid.width
         }
@@ -755,7 +779,7 @@
     /// again (whether to ask again is the host's breaker's to say).
     private func ensure(_ tile: Tile) {
       if let held = tiles[tile.key] {
-        guard held.failed else { return }
+        guard held.failed, !pyramid.awaitDiscovery(wholeWidth: held.wholeWidth, readingInfo: readingInfo) else { return }
         release(held)
         tiles.removeValue(forKey: tile.key)
       }
@@ -831,6 +855,14 @@
       let now = ImageServices.now
       let elapsed = now - tile.startedAt
       finishRequest(tile)
+      if pyramid.awaitDiscovery(wholeWidth: tile.wholeWidth, readingInfo: readingInfo) {
+        tile.failed = true
+        isHandlingOutcome = true
+        tile.health.cancelled(tile.kind, probe: tile.probe)
+        isHandlingOutcome = false
+        tile.probe = false
+        return
+      }
       tile.attempts += 1
       if timedOut && tile.suspect && tile.attempts == 1 {
         // Out with as many others as a browser sends to a host at once, it
@@ -959,6 +991,7 @@
           break
         }
       }
+      if readingInfo && !anyLoaded && tiles.values.contains(where: { $0.failed }) { return }
       if copyShown || isSettled { setSpinner(false) }
       if anyLoaded { onLoadFailure?(false) }
       guard isSettled else { return }

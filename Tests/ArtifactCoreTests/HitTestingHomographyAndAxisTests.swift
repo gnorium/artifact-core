@@ -18,6 +18,66 @@ import XCTest
 /// - Multi-column `scanBlock` row/band partitioning & RTL justified
 ///   paragraph-final alignment (`lastLinesStart`).
 final class HitTestingHomographyAndAxisTests: XCTestCase {
+  func testBorderInteriorFallsThroughToPaintedElement() {
+    let elements = OverlayRegistration.parseElementZones(
+      "1:0,0 100,0 100,100 0,100;2:10,10 90,10 90,90 10,90")
+    func hit(_ x: Double) -> Int? {
+      let result = OverlayRegistration.resolveElementHit(point: (x, 50), elements: elements) { id, u, v in
+        id == 1 || u < 0.05 || u > 0.95 || v < 0.05 || v > 0.95
+      }
+      return result?.elementIndex
+    }
+    XCTAssertEqual(hit(50), 1)
+    XCTAssertEqual(hit(12), 2)
+    XCTAssertNil(OverlayRegistration.resolveElementHit(
+      point: (50, 50), elements: elements, acceptsPaint: { _, _, _ in false }))
+  }
+
+  func testBandClipIsRelativeToTheFragmentAndFollowsThePolygon() {
+    XCTAssertEqual(
+      OverlayRegistration.bandClip([10, 20, 30, 20, 20, 40], box: [10, 20, 30, 40]),
+      "polygon(0% 0%, 100% 0%, 50% 100%)")
+    XCTAssertNil(OverlayRegistration.bandClip([0, 0, 0, 1, 0, 2], box: [0, 0, 0, 2]))
+  }
+
+  func testEdgeDoesNotMakeADegenerateOrNonfinitePolygonHittable() {
+    XCTAssertFalse(OverlayRegistration.pointInPolygon(x: 0, y: 0, polygon: [0, 0, 1, 0, .nan, 1, 0, 2]))
+    XCTAssertFalse(OverlayRegistration.pointInPolygon(x: 1, y: 1, polygon: [0, 0, 1, 1, 2, 2]))
+    XCTAssertTrue(OverlayRegistration.pointInPolygon(x: 1, y: 1, polygon: [0, 0, 1, 1, 0, 2]))
+  }
+
+  func testVerticalFragmentsCompareWidthsOfUnequalLengthGlyphs() {
+    let layout = OverlayRegistration.scanLayout(
+      "line - - 0 0 10 0 10 40 0 40;word - a 0 0 10 0 10 30 0 30;word - b 0 30 10 30 10 40 0 40")
+    let zones = OverlayRegistration.wordPolygons(layout)
+    XCTAssertEqual(OverlayRegistration.wordFragments(["a", "b"], in: zones).count, 2)
+    let vertical = OverlayRegistration.wordFragments(["a", "b"], in: zones, vertical: true)
+    XCTAssertEqual(vertical.count, 1)
+    XCTAssertEqual(vertical.first?.box, [0, 0, 10, 40])
+    XCTAssertNil(vertical.first?.bandClip)
+  }
+
+  func testScaledViewportUsesLayoutUnitsForPanAndRejectsClippedPointers() throws {
+    func point(_ x: Double, width: Double = 400) -> (x: Double, y: Double)? {
+      FrameCoordinates.spacePoint(
+        clientX: x, clientY: 70, viewportX: 10, viewportY: 20, viewportWidth: 200, viewportHeight: 100,
+        panX: -50, panY: -30, zoom: 0.5, frameWidth: 1000, frameHeight: 1000,
+        layoutWidth: width, layoutHeight: 300)
+    }
+    let center = try XCTUnwrap(point(110))
+    XCTAssertEqual(center.x, 500)
+    XCTAssertEqual(center.y, 360)
+    XCTAssertNil(point(9))
+    XCTAssertNil(point(110, width: 0))
+  }
+
+  func testHomographyRejectsProjectionPoleInsidePage() {
+    let square: [Double] = [0, 0, 100, 0, 100, 100, 0, 100]
+    XCTAssertNil(Homography(from: square, to: [0, 0, 100, 100, 100, 0, 0, 100]))
+    XCTAssertNil(Homography(from: square, to: [0, 0, 100, 0, 100, .nan, 0, 100]))
+    XCTAssertNotNil(Homography(from: square, to: [100, 0, 0, 0, 0, 100, 100, 100]))
+  }
+
   // MARK: - Overlapping word polygons (Hamlet Q1 p. 6 `(385, 218)`)
 
   func testHamletQ1Page6OverlappingPolygonsResolvePoint385_218ToFoodNotVp() throws {

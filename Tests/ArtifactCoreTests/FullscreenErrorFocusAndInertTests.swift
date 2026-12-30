@@ -10,6 +10,53 @@ import XCTest
 /// - `inert` passive `.artifact-compare-frame` and `FrameInteractivity` gating
 /// - unclipped dual-tone inset `.frame-viewport:focus-visible` with zero `box-shadow`
 final class FullscreenErrorFocusAndInertTests: XCTestCase {
+  func testTemporaryInertnessDoesNotDisableFrameGesturesPermanently() {
+    let passive = FrameInteractivity.permanentlyPassive(requested: false, comparison: false)
+    XCTAssertFalse(passive)
+    XCTAssertNil(FrameInteractivity.viewportTabIndex(
+      passive: passive, locked: false, active: true, inPassiveContainer: true))
+    XCTAssertEqual(FrameInteractivity.viewportTabIndex(
+      passive: passive, locked: false, active: true, inPassiveContainer: false), "0")
+    XCTAssertFalse(FrameInteractivity.isInteractive(
+      passive: passive, locked: false, active: false, inPassiveContainer: false))
+    XCTAssertTrue(FrameInteractivity.permanentlyPassive(requested: false, comparison: true))
+    XCTAssertTrue(FrameInteractivity.permanentlyPassive(requested: true, comparison: false))
+  }
+
+  func testFocusTrapFiltersEverySelectorBranch() {
+    XCTAssertFalse(FrameInteractivity.canTab(disabled: true, hidden: false, tabIndex: "0"))
+    XCTAssertFalse(FrameInteractivity.canTab(disabled: false, hidden: true, tabIndex: nil))
+    XCTAssertFalse(FrameInteractivity.canTab(disabled: false, hidden: false, tabIndex: "-1"))
+    XCTAssertFalse(FrameInteractivity.canTab(disabled: false, hidden: false, tabIndex: " -2 "))
+    XCTAssertTrue(FrameInteractivity.canTab(disabled: false, hidden: false, tabIndex: nil))
+    XCTAssertTrue(FrameInteractivity.canTab(disabled: false, hidden: false, tabIndex: "0"))
+  }
+
+  func testStaleAndDuplicateRefusalsCannotCreateFullscreenPlaceholders() {
+    var transition = ArtifactFullscreenTransition()
+    let old = transition.beginRequest()
+    let latest = transition.beginRequest()
+    XCTAssertFalse(transition.takeFallback(old, granted: false, fullscreen: false))
+    XCTAssertTrue(transition.takeFallback(latest, granted: false, fullscreen: false))
+    XCTAssertFalse(transition.takeFallback(latest, granted: false, fullscreen: false))
+    let granted = transition.beginRequest()
+    XCTAssertFalse(transition.takeFallback(granted, granted: false, fullscreen: true))
+    let detached = transition.beginRequest()
+    transition.invalidateRequest()
+    XCTAssertFalse(transition.takeFallback(detached, granted: false, fullscreen: false))
+  }
+
+  func testFullscreenSettlementConsumesBothRegionsTogetherEvenWithoutAnimation() {
+    var transition = ArtifactFullscreenTransition()
+    transition.primary = ViewerZoom.Region(centerX: 0.2, centerY: 0.3, scale: 2, maxScale: 4)
+    transition.comparison = ViewerZoom.Region(centerX: 0.7, centerY: 0.6, scale: 3, maxScale: 5)
+    let regions = transition.takeRegions()
+    XCTAssertEqual(regions.primary?.centerX, 0.2)
+    XCTAssertEqual(regions.comparison?.scale, 3)
+    XCTAssertNil(transition.primary)
+    XCTAssertNil(transition.comparison)
+  }
+
   private func elements(in node: DOM.Node) -> [DOM.Element] {
     guard let element = node as? DOM.Element else { return [] }
     return [element] + element.children.flatMap { elements(in: $0) }

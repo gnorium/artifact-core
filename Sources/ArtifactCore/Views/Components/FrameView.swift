@@ -1,3 +1,5 @@
+import EmbeddedSwiftUtilities
+
 /// Pure, platform-independent state machine for crop-box pointer gestures on
 /// ``FrameView``: tracks the visible rectangle, the committed crop state, and
 /// the pre-gesture snapshot so click-to-clear and `blur`/abort never let the
@@ -171,7 +173,8 @@ internal enum FrameCoordinates {
     clientX: Double, clientY: Double,
     viewportX: Double, viewportY: Double, viewportWidth: Double, viewportHeight: Double,
     panX: Double, panY: Double, zoom: Double,
-    frameWidth: Double, frameHeight: Double
+    frameWidth: Double, frameHeight: Double,
+    layoutWidth: Double? = nil, layoutHeight: Double? = nil
   ) -> (x: Double, y: Double)? {
     guard clientX.isFinite, clientY.isFinite,
       viewportX.isFinite, viewportY.isFinite, viewportWidth.isFinite, viewportHeight.isFinite,
@@ -179,8 +182,12 @@ internal enum FrameCoordinates {
       panX.isFinite, panY.isFinite, zoom.isFinite, zoom > 0,
       frameWidth.isFinite, frameHeight.isFinite, frameWidth > 0, frameHeight > 0
     else { return nil }
-    let x = (clientX - viewportX - panX) / zoom
-    let y = (clientY - viewportY - panY) / zoom
+    let dx = clientX - viewportX, dy = clientY - viewportY
+    guard dx >= 0, dx <= viewportWidth, dy >= 0, dy <= viewportHeight else { return nil }
+    let width = layoutWidth ?? viewportWidth, height = layoutHeight ?? viewportHeight
+    guard width.isFinite, width > 0, height.isFinite, height > 0 else { return nil }
+    let x = (dx * (width / viewportWidth) - panX) / zoom
+    let y = (dy * (height / viewportHeight) - panY) / zoom
     guard x.isFinite, y.isFinite, x >= 0, y >= 0, x <= frameWidth, y <= frameHeight else { return nil }
     let sx = x / frameWidth * zoneExtent
     let sy = y / frameHeight * zoneExtent
@@ -212,6 +219,17 @@ internal enum FrameCoordinates {
 /// passive comparison slots, inert/aria-hidden containers, overlay-locked
 /// viewers, and inactive canvases never claim a keyboard tab stop.
 internal enum FrameInteractivity {
+  // An inert ancestor can be temporary (e.g. a modal over the reader).
+  static func permanentlyPassive(requested: Bool, comparison: Bool) -> Bool {
+    requested || comparison
+  }
+
+  static func canTab(disabled: Bool, hidden: Bool, tabIndex: String?) -> Bool {
+    guard !disabled, !hidden else { return false }
+    if let tabIndex, let index = parseInt(stringTrim(tabIndex)) { return index >= 0 }
+    return true
+  }
+
   static func isInteractive(
     passive: Bool,
     locked: Bool,
@@ -569,7 +587,6 @@ internal enum FrameInteractivity {
 
 #if CLIENT
   import DOMBuilder
-  import EmbeddedSwiftUtilities
   import HTMLBuilder
   import WebAPIs
   import WebComponents
@@ -787,7 +804,8 @@ internal enum FrameInteractivity {
 
     init(root: DOM.Element, passive: Bool = false) {
       self.root = root
-      self.passive = passive || root.closest("[inert], [aria-hidden='true'], .artifact-compare-frame") != nil
+      self.passive = FrameInteractivity.permanentlyPassive(
+        requested: passive, comparison: root.closest(".artifact-compare-frame") != nil)
       serviceID = root.dataset["service-id"] ?? ""
       let vp = root.querySelector(".frame-viewport")
       viewport = vp
@@ -1044,6 +1062,9 @@ internal enum FrameInteractivity {
       {
         vp.setAttribute("tabindex", tabIndex)
       } else {
+        touchPinchStart = nil
+        touchPanStart = nil
+        zoomInput?.cancelPinch()
         transferFocusFromViewport(vp)
         vp.removeAttribute("tabindex")
       }
@@ -1051,9 +1072,9 @@ internal enum FrameInteractivity {
 
     private func isElementFocusable(_ el: DOM.Element) -> Bool {
       guard el.isConnected else { return false }
-      if el.hasAttribute("disabled") { return false }
-      if el.closest("[hidden], [inert]") != nil { return false }
-      if let tab = el.getAttribute("tabindex"), stringEquals(tab, "-1") { return false }
+      guard FrameInteractivity.canTab(
+        disabled: el.hasAttribute("disabled"), hidden: el.closest("[hidden], [inert], [aria-hidden='true']") != nil,
+        tabIndex: el.getAttribute("tabindex")) else { return false }
       if let rect = el.getBoundingClientRect(), rect.width == 0 && rect.height == 0 { return false }
       return true
     }
@@ -1244,7 +1265,8 @@ internal enum FrameInteractivity {
     /// the image is panned and zoomed; the image moved the least that
     /// brings them all into view where they are outside it. None clears
     /// them.
-    func showWord(_ boxes: [[Double]], scrollIntoView: Bool = true) {
+    func showWord(_ boxes: [[Double]], scrollIntoView: Bool = true, clips: [String?] = []) {
+      wordClips = clips
       let boxes = boxes.filter { $0.count == 4 }
       guard !boxes.isEmpty, frameW > 0, frameH > 0 else {
         guard !wordBoxes.isEmpty else { return }
@@ -1252,20 +1274,24 @@ internal enum FrameInteractivity {
         drawWord()
         return
       }
-      wordBoxes = boxes.map { box in
+      wordBoxes = imageBoxes(boxes)
+      if scrollIntoView { revealBoxes(wordBoxes) } else { drawWord() }
+    }
+
+    private func imageBoxes(_ boxes: [[Double]]) -> [[Double]] {
+      boxes.map { box in
         [
           box[0] / Self.zoneExtent * Double(frameW), box[1] / Self.zoneExtent * Double(frameH),
           box[2] / Self.zoneExtent * Double(frameW), box[3] / Self.zoneExtent * Double(frameH),
         ]
       }
-      guard scrollIntoView else {
-        drawWord()
-        return
-      }
+    }
+
+    private func revealBoxes(_ boxes: [[Double]]) {
       // Into view: each axis moved by the least that shows the word's
       // zones, their near edge first where they are larger than the view.
-      var reach = wordBoxes[0]
-      for box in wordBoxes {
+      guard var reach = boxes.first else { return }
+      for box in boxes {
         reach = [min(reach[0], box[0]), min(reach[1], box[1]), max(reach[2], box[2]), max(reach[3], box[3])]
       }
       let left = panX + reach[0] * zoom
@@ -1316,6 +1342,7 @@ internal enum FrameInteractivity {
     /// The word's zones in image pixels (each left, top, right, bottom);
     /// empty for none.
     private var wordBoxes: [[Double]] = []
+    private var wordClips: [String?] = []
     /// One band a zone, made as they are first needed.
     private var wordBands: [DOM.Element] = []
 
@@ -1327,6 +1354,11 @@ internal enum FrameInteractivity {
           continue
         }
         let box = wordBoxes[index]
+        if index < wordClips.count, let clip = wordClips[index] {
+          band.style.setProperty("clip-path", clip)
+        } else {
+          _ = band.style.removeProperty("clip-path")
+        }
         place(band, x: box[0], y: box[1], width: box[2] - box[0], height: box[3] - box[1])
       }
     }
@@ -1414,13 +1446,29 @@ internal enum FrameInteractivity {
         clientX: clientX, clientY: clientY,
         viewportX: rect.x, viewportY: rect.y, viewportWidth: rect.width, viewportHeight: rect.height,
         panX: panX, panY: panY, zoom: zoom,
-        frameWidth: Double(frameW), frameHeight: Double(frameH))
+        frameWidth: Double(frameW), frameHeight: Double(frameH), layoutWidth: viewportW, layoutHeight: viewportH)
     }
 
     /// The space a zone's corners are in, over the whole image.
     private static let zoneExtent = FrameCoordinates.zoneExtent
 
     // MARK: - Hovered element zone
+
+    /// Drawing zones include the empty interior of ornamental frames.
+    /// Outline their extent without tinting every word inside the frame.
+    func showLinkedElement(
+      _ zone: OverlayRegistration.ParsedElementZone, drawing: Bool, scrollIntoView: Bool
+    ) {
+      if drawing {
+        showWord([], scrollIntoView: false)
+        showElementBoxes(zone.boxes)
+        if scrollIntoView { revealBoxes(imageBoxes(zone.boxes)) }
+      } else {
+        clearElement()
+        let clips = zone.polygons.indices.map { OverlayRegistration.bandClip(zone.polygons[$0], box: zone.boxes[$0]) }
+        showWord(zone.boxes, scrollIntoView: scrollIntoView, clips: clips)
+      }
+    }
 
     /// Encoded zone fragments on the image (each `[minX, minY, maxX, maxY]` in
     /// 0–1000 space) outlined independently in neutral `borderColorBase` while
@@ -2147,7 +2195,9 @@ internal enum FrameInteractivity {
 
     /// Single-finger pan and two-finger pinch-zoom on the scan viewport.
     private func handleTouchStart(_ event: Event) {
-      if locked {
+      if !isInteractive {
+        touchPinchStart = nil
+        touchPanStart = nil
         event.preventDefault()
         return
       }
@@ -2167,7 +2217,9 @@ internal enum FrameInteractivity {
     }
 
     private func handleTouchMove(_ event: Event) {
-      if locked {
+      if !isInteractive {
+        touchPinchStart = nil
+        touchPanStart = nil
         event.preventDefault()
         return
       }
@@ -2198,6 +2250,11 @@ internal enum FrameInteractivity {
     }
 
     private func handleTouchEnd(_ event: Event) {
+      guard isInteractive else {
+        touchPinchStart = nil
+        touchPanStart = nil
+        return
+      }
       if event.touchCount < 2 { touchPinchStart = nil }
       if event.touchCount == 1 {
         touchPanStart = (event.touchClientX(0), event.touchClientY(0), panX, panY)
@@ -2222,9 +2279,9 @@ internal enum FrameInteractivity {
         ("touchcancel", vp.addEventListener("touchcancel", { [self] event in handleTouchEnd(event) }, capture: false, passive: true)))
 
       viewportListeners.append(("mousedown", vp.addEventListener(.mousedown) { [self] e in
-        guard e.button == 0 else { return }
+        guard e.button == 0, isInteractive else { return }
         e.preventDefault()
-        if !editing && isInteractive { vp.focus(DOM.FocusOptions(preventScroll: true)) }
+        if !editing { vp.focus(DOM.FocusOptions(preventScroll: true)) }
         endDrag()
         if cropping, frameW > 0, frameH > 0 {
           // Focused above without a scroll; a second focus scrolled the
@@ -2246,7 +2303,6 @@ internal enum FrameInteractivity {
             return
           }
         }
-        guard !locked else { return }
         readout?.setAttribute(.hidden, "")
         dragStartX = e.clientX
         dragStartY = e.clientY
@@ -2294,12 +2350,11 @@ internal enum FrameInteractivity {
 
       // The wheel, and Safari's trackpad pinch (WebKit's gesture events, not
       // the ctrl+wheel other browsers send, which the wheel zooms by): the
-      // model every image zoomed where it stands shares. Always taken: the
-      // page never scrolls or zooms over the image.
+      // model every image zoomed where it stands shares.
       zoomInput = ViewerZoom.Input(
-        on: vp, takes: { true }, current: { [self] in zoom },
+        on: vp, takes: { [self] in isInteractive }, current: { [self] in zoom },
         zoomTo: { [self] value, x, y in
-          guard frameW > 0, frameH > 0, !locked else { return }
+          guard frameW > 0, frameH > 0, isInteractive else { return }
           zoom(to: value, aboutX: x, y: y)
         })
 
@@ -2314,13 +2369,13 @@ internal enum FrameInteractivity {
         vp.setAttribute("aria-label", accessibleLabel)
       }
       viewportListeners.append(("keydown", vp.addEventListener(.keydown) { [self] e in
-        if e.metaKey || e.ctrlKey || e.altKey { return }
+        if !isInteractive || e.metaKey || e.ctrlKey || e.altKey { return }
         if cropKey(e.key, shift: e.shiftKey) {
           e.preventDefault()
           e.stopPropagation()
           return
         }
-        guard frameW > 0, frameH > 0, !locked else { return }
+        guard frameW > 0, frameH > 0, isInteractive else { return }
         guard let command = ViewerZoom.command(forKey: e.key) else { return }
         switch command {
         case .zoomIn, .zoomOut:

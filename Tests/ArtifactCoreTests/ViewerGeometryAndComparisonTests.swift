@@ -24,6 +24,23 @@ import XCTest
 /// - Rule color fingerprinting and `currentColor` resolution.
 /// - Strict `< 1.5` px visual-comparison equality threshold.
 final class ViewerGeometryAndComparisonTests: XCTestCase {
+  func testExplicitCanvasIndexWinsOverPositionWithoutServiceMarkers() {
+    let panes = [
+      ArtifactPaneMatcher.PaneIdentity(position: 0, serviceID: "", pageIndex: 2, occurrence: nil),
+      ArtifactPaneMatcher.PaneIdentity(position: 1, serviceID: "", pageIndex: nil, occurrence: nil),
+    ]
+    let services = ["first", "second", "third"]
+    for windowed in [true, false] {
+      XCTAssertNil(ArtifactPaneMatcher.matchPane(
+        targetIndex: 0, targetService: services[0], serviceIDs: services, panes: panes, windowed: windowed))
+      XCTAssertEqual(ArtifactPaneMatcher.canvasIndex(
+        for: panes[0], occurrence: 0, in: services, windowed: windowed), 2)
+      XCTAssertEqual(ArtifactPaneMatcher.matchPane(
+        targetIndex: 1, targetService: services[1], serviceIDs: services, panes: panes, windowed: windowed),
+        windowed ? nil : 1)
+    }
+  }
+
   private func elements(in node: DOM.Node) -> [DOM.Element] {
     guard let element = node as? DOM.Element else { return [] }
     return [element] + element.children.flatMap { elements(in: $0) }

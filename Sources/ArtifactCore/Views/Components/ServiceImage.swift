@@ -227,6 +227,18 @@ struct ServiceImageLoadState: Sendable {
   private(set) var hasLoaded = false
   private(set) var terminated = false
   private(set) var hasExhausted = false
+  private(set) var generation = 0
+  private var waitingForWidth = false
+
+  /// Invalidates callbacks already queued by a shared info read or an
+  /// earlier image request, even if retry has cleared the stopped flag.
+  mutating func invalidateCallbacks() {
+    generation &+= 1
+  }
+
+  func accepts(_ ticket: Int) -> Bool {
+    ticket == generation && !hasLoaded && !hasExhausted
+  }
 
   init(maxAttemptsPerLoad: Int = ServiceImageLoadState.defaultMaxAttemptsPerLoad) {
     self.maxAttemptsPerLoad = max(1, maxAttemptsPerLoad)
@@ -237,15 +249,18 @@ struct ServiceImageLoadState: Sendable {
     nextIndex = 0
     attemptsUsed = 0
     cooldownRestarts = 0
+    waitingForWidth = false
     hasLoaded = false
     terminated = false
     hasExhausted = false
   }
 
   mutating func beginExplicitRetry() {
+    invalidateCallbacks()
     nextIndex = 0
     attemptsUsed = 0
     cooldownRestarts = 0
+    waitingForWidth = false
     hasLoaded = false
     terminated = false
     hasExhausted = false
@@ -267,21 +282,21 @@ struct ServiceImageLoadState: Sendable {
     if nextIndex >= candidateCount {
       // Allow at most one cooldown pass on measured transient failures so a
       // permanently unavailable single-size service cannot restart forever.
-      if measured, candidateCount > 0, cooldownRestarts == 0,
-        attemptsUsed > 0, attemptsUsed < maxAttemptsPerLoad,
+      if measured, candidateCount > 0, cooldownRestarts == 0 || waitingForWidth,
         let delay = nextChangeDelay, delay.isFinite, delay >= 0
       {
-        cooldownRestarts += 1
+        // Another viewer may have cooled every width before this load
+        // began. Waiting for its first attempt is not a restart.
+        waitingForWidth = true
+        if attemptsUsed > 0 { cooldownRestarts = 1 }
         nextIndex = 0
         return .wait(delayMs: delay)
       }
       return markExhausted()
     }
     if measured && gateClosed {
-      if cooldownRestarts >= maxAttemptsPerLoad {
-        return markExhausted()
-      }
-      cooldownRestarts += 1
+      // Host listeners also wake for unrelated tile and info transitions.
+      // A wake without a request consumes neither a retry nor an attempt.
       if let delay = nextChangeDelay, delay.isFinite, delay >= 0 {
         return .wait(delayMs: delay)
       }
@@ -291,6 +306,7 @@ struct ServiceImageLoadState: Sendable {
   }
 
   mutating func recordAttemptStarted() {
+    waitingForWidth = false
     attemptsUsed += 1
   }
 
@@ -532,9 +548,7 @@ struct ServiceImageLoadState: Sendable {
           list = chosen.map {
             RequestCandidate(width: $0.width, path: pyramid.wholePath(size: $0, format: format))
           }
-        } else if !info.hasInvalidMaxLimit && !info.supportsArbitrarySizes
-          && pyramid.serves(width: info.width)
-        {
+        } else if pyramid.canRequestWholeMax {
           list = [RequestCandidate(width: 0, path: pyramid.wholeMaxPath(format: format))]
         }
       } else {
@@ -567,8 +581,9 @@ struct ServiceImageLoadState: Sendable {
     }
 
     private func beginLargestLoad() {
+      let ticket = loadState.generation
       ImageServices.readOutcome(base) { [self] outcome in
-        guard !stopped else { return }
+        guard !stopped, loadState.accepts(ticket) else { return }
         switch outcome {
         case .terminalFailure(let status):
           if loadState.recordFailure(.terminal(status: status)) {
@@ -584,9 +599,7 @@ struct ServiceImageLoadState: Sendable {
             list = ladder.map {
               RequestCandidate(width: $0.width, path: pyramid.wholePath(size: $0, format: format))
             }
-          } else if !info.hasInvalidMaxLimit && !info.supportsArbitrarySizes
-            && pyramid.serves(width: info.width)
-          {
+          } else if pyramid.canRequestWholeMax {
             list = [RequestCandidate(width: 0, path: pyramid.wholeMaxPath(format: format))]
           }
           candidates = list
@@ -630,6 +643,7 @@ struct ServiceImageLoadState: Sendable {
     /// Lets go of its request, its listeners and its timer.
     public func stop() {
       stopped = true
+      loadState.invalidateCallbacks()
       if active {
         active = false
         if measured { ImageServices.health(forURL: base).cancelled(.whole, probe: probe) }
@@ -648,8 +662,9 @@ struct ServiceImageLoadState: Sendable {
       if let previous = healthListenerHost, previous === target { return }
       unobserveHealth()
       healthListenerHost = target
+      let ticket = loadState.generation
       healthListenerToken = target.registerListener { [self] in
-        guard !stopped, !active else { return }
+        guard !stopped, !active, loadState.accepts(ticket) else { return }
         if timer >= 0 {
           window.clearTimeout(timer)
           timer = -1
@@ -680,7 +695,9 @@ struct ServiceImageLoadState: Sendable {
     }
 
     private func next() {
-      guard !stopped else { return }
+      guard !stopped, !active else { return }
+      loadState.invalidateCallbacks()
+      let ticket = loadState.generation
       // Stop cleanly if the `<img>` was removed from the DOM so recursive retry
       // timers and event listeners do not retain `self` indefinitely.
       guard document.body.contains(image) else {
@@ -715,6 +732,7 @@ struct ServiceImageLoadState: Sendable {
       case .wait(let delayMs):
         observeHealth(health)
         timer = window.setTimeout(HostHealth.clampedDelay(delayMs)) { [self] in
+          guard loadState.accepts(ticket) else { return }
           timer = -1
           next()
         }
@@ -732,8 +750,8 @@ struct ServiceImageLoadState: Sendable {
         health.began(.whole, probe: probe)
         if !probe, let limit = health.timeout(.whole) {
           timer = window.setTimeout(HostHealth.clampedDelay(limit)) { [self] in
+            guard !stopped, active, loadState.accepts(ticket) else { return }
             timer = -1
-            guard !stopped, active else { return }
             image.removeAttribute("src")
             finish(answered: false)
           }
@@ -743,8 +761,12 @@ struct ServiceImageLoadState: Sendable {
       }
       loadState.recordAttemptStarted()
       activeCandidateIndex = candidateIndex
-      loadListener = image.addEventListener(.load) { [self] _ in finish(answered: true) }
-      errorListener = image.addEventListener(.error) { [self] _ in finish(answered: false) }
+      loadListener = image.addEventListener(.load) { [self] _ in
+        if loadState.accepts(ticket) { finish(answered: true) }
+      }
+      errorListener = image.addEventListener(.error) { [self] _ in
+        if loadState.accepts(ticket) { finish(answered: false) }
+      }
       image.setAttribute("src", TileURL.appendingPath(candidates[candidateIndex].path, to: base))
     }
 

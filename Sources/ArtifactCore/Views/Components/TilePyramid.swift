@@ -719,8 +719,8 @@ struct TilePyramid: Sendable {
     var candidates: [AdvertisedSize] = []
     if let info, !info.advertisedSizes.isEmpty {
       candidates = info.advertisedSizes
-    } else if let info, !info.supportsArbitrarySizes {
-      // Level-0 service without advertised `sizes`: do not synthesize unsupported `w,` sizes.
+    } else if let info, !info.supportsArbitrarySizes && !info.supportsSizeByWh {
+      // Level-0 without either sizing feature requires a listed pair or full/max.
       return []
     } else {
       candidates.reserveCapacity(scaleFactors.count)
@@ -745,6 +745,49 @@ struct TilePyramid: Sendable {
       }
     }
     return ladder
+  }
+
+  /// A level-0 service without sizes can still serve its native image.
+  var canRequestWholeMax: Bool {
+    guard let info, !info.supportsArbitrarySizes, wholeSizeLadder.isEmpty else { return false }
+    return serves(width: width)
+  }
+
+  /// A failed guess while info.json is outstanding cannot establish
+  /// that the advertised size is bad. Retry it once discovery settles.
+  func awaitDiscovery(wholeWidth: Int, readingInfo: Bool) -> Bool {
+    guard readingInfo, wholeWidth > 0, case .none = info else { return false }
+    return true
+  }
+
+  /// Before info.json arrives we speculate with width-only JPEGs. The
+  /// same width can name a different request once the service is known.
+  func matchesWholeRequest(service: String, width: Int, url: String) -> Bool {
+    guard let info, let pair = advertisedSize(forWidth: width) else { return false }
+    return stringEquals(url, wholeURL(service: service, size: pair, format: info.format))
+  }
+
+  /// A display change can leave the CSS viewport exactly the same size.
+  struct DisplayDensity {
+    private(set) var value = 1.0
+
+    @discardableResult
+    mutating func update(_ density: Double) -> Bool {
+      let previous = value
+      value = density.isFinite && density > 0 ? density : 1
+      return previous != value
+    }
+  }
+
+  /// Express both displayed axes in native-width pixels. On a canvas
+  /// stretched vertically, using its width alone undersamples the image.
+  func neededWidth(zoom: Double, density: Double) -> Int {
+    guard zoom.isFinite, zoom > 0 else { return 0 }
+    let ratio = density.isFinite && density > 0 ? density : 1
+    let across = Double(canvasWidth)
+    let down = Double(canvasHeight) * Double(width) / Double(height)
+    let pixels = (max(across, down) * zoom * ratio).rounded(.up)
+    return pixels >= Double(Int.max) ? Int.max : Int(pixels)
   }
 
   /// The matching advertised `(width, height)` pair for `w` if present in `wholeSizeLadder`.

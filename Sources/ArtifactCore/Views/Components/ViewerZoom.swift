@@ -33,6 +33,135 @@ public enum ViewerZoom {
     /// over its fit), which the text mirrors while matched.
     let maxScale: Double
   }
+  /// Only one pane can lead a pending match. A layout pass can request a
+  /// refresh, but must leave an already queued reader gesture in charge.
+  struct PendingMatch {
+    enum Source {
+      case parse
+      case peer(Region?)
+    }
+
+    private(set) var source: Source?
+    private var peerLed = false
+    var fromParse: Bool {
+      if case .parse? = source { return true }
+      return false
+    }
+
+    mutating func enqueue(_ next: Source, layout: Bool = false) {
+      if layout, case .some = source { return }
+      source = next
+    }
+
+    mutating func take() -> Source? {
+      guard let next = source else { return nil }
+      peerLed = !fromParse
+      source = nil
+      return next
+    }
+
+    // A short follower can clamp its scroll position. Reading that
+    // position back on resize would move the taller pane the reader used.
+    mutating func refreshComparison() {
+      enqueue(peerLed ? .peer(nil) : .parse, layout: true)
+    }
+  }
+
+  /// WebKit reports cumulative gesture scale. A change belongs only to
+  /// the surface that accepted the start, and only until that surface leaves.
+  struct Pinch {
+    private var start: Double?
+    private var overlay = false
+
+    mutating func begin(zoom: Double, overlay: Bool = false) {
+      self.overlay = overlay
+      start = zoom.isFinite && zoom > 0 ? zoom : nil
+    }
+
+    mutating func cancel() { start = nil }
+
+    func zoom(scale: Double, overlay: Bool = false) -> Double? {
+      guard let start, self.overlay == overlay, scale.isFinite, scale > 0 else { return nil }
+      let value = start * scale
+      return value.isFinite && value > 0 ? value : nil
+    }
+  }
+
+  /// Resize callbacks can arrive after navigation. offsetWidth and
+  /// offsetHeight are integral, while the fitted dimensions are fractional.
+  static func leafNeedsRefit(
+    observed: Int32, current: Int32, measured: (width: Double, height: Double),
+    fitted: (width: Double, height: Double)
+  ) -> Bool {
+    observed == current && measured.width > 0 && measured.height > 0
+      && (abs(measured.width - fitted.width) > 1 || abs(measured.height - fitted.height) > 1)
+  }
+
+  /// A DOM rectangle is in screen pixels. Scroll offsets and client
+  /// dimensions are in layout pixels, including during a fullscreen move.
+  struct PageAxis {
+    let origin: Double
+    let length: Double
+    let viewport: Double
+
+    init(offset: Double, extent: Double, screenScale: Double, inset: Double, viewport: Double) {
+      origin = offset / screenScale - inset
+      length = extent / screenScale
+      self.viewport = viewport
+    }
+
+    // A registered short leaf can be offset by its ink alignment.
+    var projectedCenter: Double { (viewport / 2 - origin) / length }
+    var center: Double { length > viewport ? projectedCenter : 0.5 }
+
+    func scroll(to fraction: Double, current: Double) -> Double {
+      guard length > viewport else { return 0 }
+      let start = origin + current
+      return max(0, min(start + length - viewport, start + fraction * length - viewport / 2))
+    }
+  }
+
+  static func pagePoint(
+    offset: (x: Double, y: Double), screen: (x: Double, y: Double),
+    anchor: (x: Double, y: Double)?, zoom: Double
+  ) -> (Double, Double)? {
+    guard let anchor, zoom > 0, screen.x > 0, screen.y > 0 else { return nil }
+    return ((anchor.x - offset.x) / screen.x / zoom, (anchor.y - offset.y) / screen.y / zoom)
+  }
+
+  static func pageScroll(
+    fits: Bool, previous: (x: Double, y: Double), current: (x: Double, y: Double),
+    offset: (x: Double, y: Double)?, screen: (x: Double, y: Double),
+    anchor: (x: Double, y: Double)?, point: (Double, Double)?, zoom: Double
+  ) -> (x: Double, y: Double) {
+    if fits { return (0, 0) }
+    guard let offset, let anchor, let point else { return previous }
+    return (
+      current.x + (offset.x - anchor.x) / screen.x + point.0 * zoom,
+      current.y + (offset.y - anchor.y) / screen.y + point.1 * zoom)
+  }
+
+  static func textScaleFactor(
+    paneWidth: Double, frameWidth: Double, frameFit: Double, textFit: Double, scanPerText: Double
+  ) -> Double {
+    (paneWidth / frameWidth) * (frameFit / textFit) * scanPerText
+  }
+
+  /// Explicit choices in Compare take precedence over Parse's session
+  /// default, including a reset to actual size (nil zoom, false fit).
+  static func pageZoom(
+    requested: Double?, atFit: Bool?, inherited: (zoom: Double?, atFit: Bool),
+    fit: Double, maximum: @autoclosure () -> Double, previous: Double, span: Double, anchored: Bool
+  ) -> Double {
+    if !anchored && (atFit ?? inherited.atFit) { return fit }
+    let value = (atFit == nil ? inherited.zoom : requested) ?? actualSize
+    let zoom = max(fit, min(maximum(), value))
+    // Allow small inward wheel steps to accumulate. Snap only when
+    // approaching fit from above, or restoring an imprecise saved value.
+    if (!anchored || zoom <= previous) && (zoom - fit) * span < 1 { return fit }
+    return zoom
+  }
+
   /// `value` (CSS pixels) rounded down to layout's own unit, a 64th of a
   /// pixel: a size set at it is laid out as set, never rounded up a unit
   /// past the room it was fitted to (a leaf at its fit, user 2026-10-31,
@@ -308,7 +437,7 @@ public enum ViewerZoom {
       private let current: @Sendable () -> Double
       private let zoomTo: @Sendable (Double, Double, Double) -> Void
       /// The zoom a Safari pinch began at (WebKit's `gesturestart`).
-      private var gestureStartZoom = 1.0
+      private var pinch = Pinch()
       private var wheelListener: Int32 = -1
       private var gestureListeners: [Int32] = []
 
@@ -350,9 +479,10 @@ public enum ViewerZoom {
         let start = element.addEventListener(
           "gesturestart",
           { [self] e in
+            pinch.cancel()
             guard takes() else { return }
             e.preventDefault()
-            gestureStartZoom = current()
+            pinch.begin(zoom: current())
           }, capture: false, passive: false)
         let change = element.addEventListener(
           "gesturechange",
@@ -364,16 +494,19 @@ public enum ViewerZoom {
             // surface's middle.
             let x = e.clientX == e.clientX ? e.clientX - (box?.x ?? 0) : (box?.width ?? 0) / 2
             let y = e.clientY == e.clientY ? e.clientY - (box?.y ?? 0) : (box?.height ?? 0) / 2
-            zoomTo(gestureStartZoom * e.webKitGestureScale, x, y)
+            if let zoom = pinch.zoom(scale: e.webKitGestureScale) { zoomTo(zoom, x, y) }
           }, capture: false, passive: false)
         let end = element.addEventListener(
           "gestureend",
           { [self] e in
+            pinch.cancel()
             guard takes() else { return }
             e.preventDefault()
           }, capture: false, passive: false)
         gestureListeners = [start, change, end]
       }
+
+      func cancelPinch() { pinch.cancel() }
 
       /// Lets go of the listeners (and their callbacks): the surface left
       /// the page.

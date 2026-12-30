@@ -484,6 +484,12 @@ enum OverlayRegistration {
     let baseline: [Double]
     /// Constituent scan word polygons (each 8 doubles) and their index in `zones`.
     var polygons: [(zoneIndex: Int, polygon: [Double], box: [Double])]
+
+    var bandClip: String? {
+      // Letter-spaced words intentionally keep a continuous band.
+      guard polygons.count == 1 else { return nil }
+      return OverlayRegistration.bandClip(polygons[0].polygon, box: box)
+    }
   }
 
   /// Groups a word's scan zone IDs into visual fragments (matching `wordBoxes`'s
@@ -491,7 +497,7 @@ enum OverlayRegistration {
   /// zone's exact polygon, physical block, scan line, baseline, and 0-based
   /// distinct-line `fragmentIndex` for split-word fragment navigation.
   static func wordFragments(
-    _ ids: [String], in zones: [ScanWordZone], index: StringIndexTable? = nil
+    _ ids: [String], in zones: [ScanWordZone], index: StringIndexTable? = nil, vertical: Bool = false
   ) -> [WordFragment] {
     let table: StringIndexTable
     if let index {
@@ -506,7 +512,8 @@ enum OverlayRegistration {
     for id in ids {
       guard let zoneIndex = table.value(for: id) else { continue }
       let zone = zones[zoneIndex]
-      let zh = zone.box[3] - zone.box[1]
+      let cross = vertical ? 0 : 1
+      let zh = zone.box[cross + 2] - zone.box[cross]
       let lineOrdinal: Int
       if let existingLine = seenLines.firstIndex(of: zone.line) {
         lineOrdinal = existingLine
@@ -516,7 +523,7 @@ enum OverlayRegistration {
       }
       if let fragIndex = fragments.indices.first(where: { i in
         guard fragments[i].line == zone.line && fragments[i].block == zone.block else { return false }
-        let bh = fragments[i].box[3] - fragments[i].box[1]
+        let bh = fragments[i].box[cross + 2] - fragments[i].box[cross]
         let shorter = min(bh, zh)
         let taller = max(bh, zh)
         return shorter > 0 && taller <= 1.5 * shorter
@@ -590,6 +597,9 @@ enum OverlayRegistration {
   /// polygons with fewer than 3 vertices.
   static func pointInPolygon(x: Double, y: Double, polygon: [Double]) -> Bool {
     guard x.isFinite, y.isFinite, polygon.count >= 6, polygon.count % 2 == 0 else { return false }
+    // Check the entire polygon before returning a hit on its first edge.
+    let area = polygonArea(polygon)
+    guard area.isFinite, area > 0 else { return false }
     let n = polygon.count / 2
     let eps = 1e-6
     let epsSq = eps * eps
@@ -638,7 +648,7 @@ enum OverlayRegistration {
       let xj = polygon[2 * j]
       let yj = polygon[2 * j + 1]
       guard xi.isFinite, yi.isFinite, xj.isFinite, yj.isFinite else { return Double.infinity }
-      sum += (xj + xi) * (yj - yi)
+      sum += (xj - polygon[0]) * (yi - polygon[1]) - (xi - polygon[0]) * (yj - polygon[1])
       j = i
     }
     return abs(sum) / 2.0
@@ -757,13 +767,29 @@ enum OverlayRegistration {
     return result
   }
 
+  /// Clip a band's paint to its hit polygon in box-relative percentages.
+  static func bandClip(_ polygon: [Double], box: [Double]) -> String? {
+    guard box.count == 4, polygon.count >= 6, polygon.count % 2 == 0 else { return nil }
+    let width = box[2] - box[0], height = box[3] - box[1]
+    guard width > 0, height > 0 else { return nil }
+    var vertices: [String] = []
+    for i in 0..<(polygon.count / 2) {
+      let x = (polygon[2 * i] - box[0]) / width * 100
+      let y = (polygon[2 * i + 1] - box[1]) / height * 100
+      guard x.isFinite, y.isFinite else { return nil }
+      vertices.append(stringJoin([doubleToString(x), "% ", doubleToString(y), "%"], separator: ""))
+    }
+    return stringJoin(["polygon(", stringJoin(vertices, separator: ", "), ")"], separator: "")
+  }
+
   /// Resolves an element hit by testing each fragment polygon independently
   /// (AABB pre-filter + strict `pointInPolygon`), never unioning disjoint zones.
   /// Ties break by smallest fragment polygon area, then `elementIndex`,
   /// then `polygonIndex`.
   static func resolveElementHit(
     point: (x: Double, y: Double),
-    elements: [ParsedElementZone]
+    elements: [ParsedElementZone],
+    acceptsPaint: (_ index: Int, _ xFraction: Double, _ yFraction: Double) -> Bool = { _, _, _ in true }
   ) -> ElementHit? {
     guard point.x.isFinite, point.y.isFinite else { return nil }
     var best: (hit: ElementHit, area: Double)?
@@ -776,7 +802,11 @@ enum OverlayRegistration {
           point.y >= box[1] - 1e-6, point.y <= box[3] + 1e-6
         else { continue }
         let polygon = element.polygons[polyIndex]
-        guard pointInPolygon(x: point.x, y: point.y, polygon: polygon) else { continue }
+        guard box[2] > box[0], box[3] > box[1],
+          pointInPolygon(x: point.x, y: point.y, polygon: polygon),
+          acceptsPaint(element.elementIndex,
+            (point.x - box[0]) / (box[2] - box[0]), (point.y - box[1]) / (box[3] - box[1]))
+        else { continue }
         let area = polygonArea(polygon)
         let hit = ElementHit(elementIndex: element.elementIndex, polygonIndex: polyIndex)
         if let current = best {

@@ -53,7 +53,18 @@ struct Homography {
     }
     var solved: [Double] = []
     for row in 0..<unknowns {
-      solved.append(rows[row][unknowns] / rows[row][row])
+      let coefficient = rows[row][unknowns] / rows[row][row]
+      guard coefficient.isFinite else { return nil }
+      solved.append(coefficient)
+    }
+    // Crossed corners can solve all eight equations but put a projection
+    // pole inside the page. The affine denominator must keep its sign.
+    var positive: Bool?
+    for corner in 0..<4 {
+      let w = solved[6] * source[2 * corner] + solved[7] * source[2 * corner + 1] + 1
+      guard w.isFinite, abs(w) > Self.singular else { return nil }
+      if let positive, positive != (w > 0) { return nil }
+      positive = w > 0
     }
     values = solved + [1]
   }

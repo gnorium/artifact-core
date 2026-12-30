@@ -311,7 +311,8 @@
     /// collapses to zero area/extent or leaves the enclosing surface.
     func validatedWriting(vertex: Int, toX px: Int, y py: Int) -> String? {
       let moved = movedRawPoints(vertex: vertex, toX: px, y: py)
-      guard vertex >= 0, vertex * 2 + 1 < moved.count else { return nil }
+      guard vertex >= 0, vertex < moved.count / 2, (0...1000).contains(px), (0...1000).contains(py)
+      else { return nil }
       let surface = Surface(
         ulx: surfaceULX, uly: surfaceULY, lrx: surfaceLRX, lry: surfaceLRY,
         isValid: MarkupRegion.validSpan(surfaceULX, surfaceLRX) != nil
@@ -334,8 +335,8 @@
           index += 2
         }
       }
-      if vertex >= 0, vertex * 2 + 1 < moved.count {
-        let hasPoint = vertex * 2 + 1 < points.count
+      if vertex >= 0, vertex < moved.count / 2 {
+        let hasPoint = vertex < points.count / 2
         if !hasPoint || px != points[vertex * 2] {
           moved[vertex * 2] = editedSurfaceX(Double(px))
         }
@@ -418,7 +419,9 @@
         let xj = values[2 * j]
         let yj = values[2 * j + 1]
         guard xi.isFinite, yi.isFinite, xj.isFinite, yj.isFinite else { return 0 }
-        sum += (xj * yi) - (xi * yj)
+        // Translate before multiplying so small zones on offset surfaces
+        // retain their area when the absolute coordinates are large.
+        sum += (xj - values[0]) * (yi - values[1]) - (xi - values[0]) * (yj - values[1])
         j = i
       }
       return sum.isFinite ? abs(sum) : 0
@@ -835,7 +838,9 @@
         var candidates: [(tag: Tag, depth: Int, nsScopes: [NamespaceScope])] = []
         var onTag = false
         for tag in tags {
-          if caret >= tag.start && caret <= tag.end + 1 {
+          // At adjacent tags the opening '<' belongs to the next tag.
+          if caret >= tag.start && (caret <= tag.end ||
+            (caret == tag.end + 1 && (caret == text.count || text[caret] != 60))) {
             switch tag.kind {
             case .open, .empty:
               var tagScopes = nsScopes

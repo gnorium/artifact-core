@@ -10,6 +10,65 @@ import XCTest
 /// - Immediate fallback execution in `ArtifactNearObserver`
 ///   (`whenNear`) when `IntersectionObserver` registration returns `< 0`.
 final class ArtifactCacheAndLifecycleTests: XCTestCase {
+  func testSharedWidthCooldownDoesNotExhaustNewLoadBeforeFirstRequest() {
+    var load = ServiceImageLoadState(maxAttemptsPerLoad: 2)
+    load.configure(candidateCount: 1)
+    XCTAssertEqual(load.nextStep(measured: true, isBad: { _ in true },
+      gateClosed: false, nextChangeDelay: 120), .wait(delayMs: 120))
+    XCTAssertFalse(load.hasExhausted)
+    XCTAssertEqual(load.cooldownRestarts, 0)
+    XCTAssertEqual(load.nextStep(measured: true, isBad: { _ in false },
+      gateClosed: false, nextChangeDelay: nil), .loadCandidate(index: 0))
+    load.recordAttemptStarted()
+    XCTAssertFalse(load.recordFailure(.transient))
+    XCTAssertEqual(load.nextStep(measured: true, isBad: { _ in true },
+      gateClosed: false, nextChangeDelay: 40), .wait(delayMs: 40))
+    XCTAssertEqual(load.cooldownRestarts, 1)
+  }
+
+  func testRetryInvalidatesEarlierWaitersOnSharedInfoRead() {
+    var load = ServiceImageLoadState()
+    let original = load.generation
+    load.invalidateCallbacks()
+    XCTAssertFalse(load.accepts(original))
+    load.beginExplicitRetry()
+    let retry = load.generation
+    XCTAssertFalse(load.accepts(original))
+    XCTAssertTrue(load.accepts(retry))
+    load.configure(candidateCount: 2)
+    load.invalidateCallbacks()
+    let first = load.generation
+    load.recordAttemptStarted()
+    XCTAssertFalse(load.recordFailure(.transient))
+    load.invalidateCallbacks()
+    XCTAssertFalse(load.accepts(first))
+    XCTAssertFalse(load.accepts(retry))
+    XCTAssertTrue(load.accepts(load.generation))
+    load.recordSuccess()
+    XCTAssertFalse(load.accepts(load.generation))
+  }
+
+  func testUnrelatedHostTransitionsCannotConsumeWholeImageRetry() {
+    var load = ServiceImageLoadState(maxAttemptsPerLoad: 2)
+    load.configure(candidateCount: 1)
+    for _ in 0..<4 {
+      XCTAssertEqual(load.nextStep(measured: true, isBad: { _ in false },
+        gateClosed: true, nextChangeDelay: nil), .waitForTransition)
+    }
+    XCTAssertEqual(load.attemptsUsed, 0)
+    load.recordAttemptStarted()
+    XCTAssertFalse(load.recordFailure(.transient))
+    for delay in [100.0, 50.0] {
+      XCTAssertEqual(load.nextStep(measured: true, isBad: { _ in true },
+        gateClosed: false, nextChangeDelay: delay), .wait(delayMs: delay))
+    }
+    XCTAssertEqual(load.cooldownRestarts, 1)
+    XCTAssertEqual(load.nextStep(measured: true, isBad: { _ in false },
+      gateClosed: false, nextChangeDelay: nil), .loadCandidate(index: 0))
+    load.recordAttemptStarted()
+    XCTAssertTrue(load.recordFailure(.transient))
+  }
+
   // MARK: - Group 1: Manifest non-2xx HTTP response gate
 
   func testNonSuccessManifestResponseIsRejectedAsUnreadAndNeverCached() {

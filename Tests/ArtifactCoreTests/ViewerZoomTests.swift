@@ -7,6 +7,148 @@ import XCTest
 /// model received them. From the image's fit to its actual size, the wheel in
 /// proportion to its travel, a zoom at the fit following its surface.
 final class ViewerZoomTests: XCTestCase {
+  func testLateLeafHeightChangeRefitsOnlyTheCurrentVisiblePage() {
+    let fitted = (width: 640.25, height: 900.75)
+    XCTAssertTrue(ViewerZoom.leafNeedsRefit(
+      observed: 12, current: 12, measured: (640, 1120), fitted: fitted))
+    XCTAssertFalse(ViewerZoom.leafNeedsRefit(
+      observed: 11, current: 12, measured: (640, 1120), fitted: fitted))
+    XCTAssertFalse(ViewerZoom.leafNeedsRefit(
+      observed: 12, current: 12, measured: (640, 901), fitted: fitted))
+    XCTAssertFalse(ViewerZoom.leafNeedsRefit(
+      observed: 12, current: 12, measured: (0, 0), fitted: fitted))
+  }
+
+  func testReflowZoomKeepsAnchorAfterMeasurementClampsScroll() throws {
+    let point = try XCTUnwrap(ViewerZoom.pagePoint(
+      offset: (0, -75), screen: (1, 0.5), anchor: (90, 25), zoom: 0.5))
+    XCTAssertEqual(point.1, 400)
+    let scroll = ViewerZoom.pageScroll(
+      fits: false, previous: (0, 150), current: (0, 0), offset: (0, 0),
+      screen: (1, 0.5), anchor: (90, 25), point: point, zoom: 0.75)
+    XCTAssertEqual(scroll.y, 250)
+    let restored = ViewerZoom.pageScroll(
+      fits: false, previous: (0, 150), current: (0, 0), offset: nil,
+      screen: (1, 0.5), anchor: nil, point: nil, zoom: 0.5)
+    XCTAssertEqual(restored.y, 150)
+  }
+
+  func testPinchCannotUseAnotherPagesOrOverlaysStartingZoom() {
+    var pinch = ViewerZoom.Pinch()
+    XCTAssertNil(pinch.zoom(scale: 1.2))
+    pinch.begin(zoom: 0.5)
+    XCTAssertEqual(pinch.zoom(scale: 1.2), 0.6)
+    XCTAssertNil(pinch.zoom(scale: 1.2, overlay: true))
+    pinch.cancel()
+    XCTAssertNil(pinch.zoom(scale: 1.2))
+    pinch.begin(zoom: 0.25, overlay: true)
+    XCTAssertNil(pinch.zoom(scale: 1))
+    XCTAssertEqual(pinch.zoom(scale: 2, overlay: true), 0.5)
+    XCTAssertNil(pinch.zoom(scale: .nan, overlay: true))
+  }
+
+  func testCompareResizeDoesNotFeedShortFollowersClampedCenterBackToLeader() {
+    var pending = ViewerZoom.PendingMatch()
+    pending.enqueue(.peer(nil))
+    _ = pending.take()
+    pending.refreshComparison()
+    guard case .peer? = pending.take() else { return XCTFail("Lost Compare scroll direction") }
+    pending.enqueue(.parse)
+    pending.refreshComparison()
+    guard case .parse? = pending.take() else { return XCTFail("Lost newer Parse scroll") }
+    pending.refreshComparison()
+    guard case .parse? = pending.take() else { return XCTFail("Wrong resize direction") }
+  }
+
+  func testFitOnNarrowPageWinsOverAnchorAndOldScroll() {
+    let fit = ViewerZoom.Surface.fit(
+      frameWidth: 735, frameHeight: 1000, viewportWidth: 359, viewportHeight: 512)
+    let previous = fit * 1.2
+    let zoom = ViewerZoom.pageZoom(
+      requested: previous * ViewerZoom.wheelFactor(40), atFit: false, inherited: (nil, false),
+      fit: fit, maximum: 2, previous: previous, span: 1000, anchored: true)
+    XCTAssertEqual(zoom, fit)
+    let scroll = ViewerZoom.pageScroll(
+      fits: zoom <= fit, previous: (50, 80), current: (50, 80), offset: (-50, -68),
+      screen: (1, 1), anchor: (20, 30), point: (70 / previous, 110 / previous), zoom: zoom)
+    XCTAssertEqual(scroll.x, 0)
+    XCTAssertEqual(scroll.y, 0)
+    let turned = ViewerZoom.pageScroll(
+      fits: true, previous: (50, 80), current: (0, 0), offset: nil,
+      screen: (1, 1), anchor: nil, point: nil, zoom: 0.35)
+    XCTAssertEqual(turned.x, 0)
+    XCTAssertEqual(turned.y, 0)
+  }
+
+  func testSmallWheelStepsCanLeaveFitAndReturnExactly() {
+    let fit = 0.36
+    var zoom = fit
+    for _ in 0..<10 {
+      zoom = ViewerZoom.pageZoom(
+        requested: zoom * ViewerZoom.wheelFactor(-0.2), atFit: false, inherited: (nil, true),
+        fit: fit, maximum: 2, previous: zoom, span: 1000, anchored: true)
+    }
+    XCTAssertGreaterThan(zoom, fit + 0.003)
+    XCTAssertEqual(ViewerZoom.pageZoom(
+      requested: fit + 0.0004, atFit: false, inherited: (nil, false),
+      fit: fit, maximum: 2, previous: zoom, span: 1000, anchored: true), fit)
+  }
+
+  func testCompareChoiceSurvivesUnsetParseAndResetsIndependently() {
+    func laid(_ zoom: Double?, _ atFit: Bool?, inherited: (Double?, Bool)) -> Double {
+      ViewerZoom.pageZoom(requested: zoom, atFit: atFit, inherited: inherited,
+        fit: 0.45, maximum: 2, previous: 0.6, span: 800, anchored: false)
+    }
+    XCTAssertEqual(laid(0.6, false, inherited: (nil, true)), 0.6)
+    XCTAssertEqual(laid(nil, false, inherited: (1.5, false)), 1)
+    XCTAssertEqual(laid(nil, nil, inherited: (0.8, false)), 0.8)
+    XCTAssertEqual(laid(0.6, true, inherited: (1.5, false)), 0.45)
+  }
+
+  func testPageTurnConsumesLatestFitBeforeNextCanvasIsLaid() {
+    var pending = ViewerZoom.PendingMatch()
+    var frame = surface()
+    frame.zoom(to: 1, aboutX: 0, y: 0)
+    pending.enqueue(.peer(frame.region))
+    pending.enqueue(.parse)
+    pending.enqueue(.peer(frame.region), layout: true)
+    guard case .parse? = pending.take() else { return XCTFail("Lost Parse zoom-out") }
+    frame.show(region: .init(centerX: 0.5, centerY: 0.5, scale: 1, maxScale: 2))
+    let saved = frame.scale
+    frame.lay(viewportWidth: 360, viewportHeight: 512, fit: 0.36, scale: saved)
+    XCTAssertTrue(frame.atFit)
+    XCTAssertNil(pending.take())
+    pending.enqueue(.parse)
+    pending.enqueue(.peer(nil))
+    pending.enqueue(.parse, layout: true)
+    guard case .peer? = pending.take() else { return XCTFail("Resize overwrote Compare gesture") }
+    XCTAssertNil(pending.take())
+  }
+
+  func testCompareScrollUsesEachPanesLayoutAndClampsShortAxes() {
+    let tall = ViewerZoom.PageAxis(offset: -149, extent: 600, screenScale: 0.5, inset: 2, viewport: 300)
+    XCTAssertEqual(tall.center, 0.375)
+    let other = ViewerZoom.PageAxis(offset: -120, extent: 1800, screenScale: 1.5, inset: 0, viewport: 360)
+    XCTAssertEqual(other.scroll(to: tall.center, current: 80), 270)
+    XCTAssertEqual(other.scroll(to: 1, current: 80), 840)
+    let short = ViewerZoom.PageAxis(offset: 10, extent: 200, screenScale: 1, inset: 0, viewport: 360)
+    XCTAssertEqual(short.center, 0.5)
+    XCTAssertEqual(short.scroll(to: 0.9, current: 0), 0)
+    let anchored = ViewerZoom.pageScroll(
+      fits: false, previous: (20, 40), current: (20, 40), offset: (-10, -20),
+      screen: (0.5, 0.5), anchor: (50, 50), point: (120, 140), zoom: 1.5)
+    XCTAssertEqual(anchored.x, 80)
+    XCTAssertEqual(anchored.y, 110)
+  }
+
+  func testRegisteredZoomCeilingDoesNotDependOnPreviousFit() {
+    for fit in [0.36, 0.72] {
+      let factor = ViewerZoom.textScaleFactor(
+        paneWidth: 360, frameWidth: 360, frameFit: 0.18, textFit: fit, scanPerText: 2)
+      XCTAssertEqual(fit * factor * (1 / 0.18), 2, accuracy: 1e-9)
+    }
+  }
+
   /// 1000 by 800 pixels in a 500 by 400 surface: a fit of 0.5.
   private func surface(
     frame: (Double, Double) = (1000, 800), viewport: (Double, Double) = (500, 400)

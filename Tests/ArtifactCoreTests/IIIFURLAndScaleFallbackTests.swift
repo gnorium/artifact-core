@@ -8,6 +8,71 @@ import XCTest
 /// - Coarser advertised `scaleFactors` fallback when the ideal tile grid
 ///   exceeds `ServiceInfo.maxVisibleTiles`.
 final class IIIFURLAndScaleFallbackTests: XCTestCase {
+  func testDensityChangeRefreshesLevelEvenAtUnchangedViewportSize() {
+    var display = TilePyramid.DisplayDensity()
+    let pyramid = TilePyramid(width: 2000, height: 1200)
+    XCTAssertFalse(display.update(1))
+    XCTAssertEqual(pyramid.neededWidth(zoom: 0.25, density: display.value), 500)
+    XCTAssertTrue(display.update(2))
+    XCTAssertEqual(pyramid.neededWidth(zoom: 0.25, density: display.value), 1000)
+    XCTAssertFalse(display.update(2))
+    XCTAssertTrue(display.update(.infinity))
+    XCTAssertEqual(display.value, 1)
+  }
+
+  func testGuessedWidthFailureWaitsForDiscoveryBeforePenalizingHost() {
+    let provisional = TilePyramid(width: 1000, height: 800)
+    XCTAssertTrue(provisional.awaitDiscovery(wholeWidth: 500, readingInfo: true))
+    XCTAssertFalse(provisional.awaitDiscovery(wholeWidth: 0, readingInfo: true))
+    XCTAssertFalse(provisional.awaitDiscovery(wholeWidth: 500, readingInfo: false))
+    let exact = TilePyramid(canvasWidth: 1000, canvasHeight: 800, info:
+      ServiceInfo(width: 1000, height: 800, sizes: [500], supportsArbitrarySizes: false))
+    XCTAssertFalse(exact.awaitDiscovery(wholeWidth: 500, readingInfo: true))
+  }
+
+  func testLevelZeroWithoutSizesCanLoadNativeV2ButRespectsLimits() throws {
+    let info = try XCTUnwrap(ServiceInfo.parse(
+      #"{"profile":["http://iiif.io/api/image/2/level0.json"],"width":1200,"height":800}"#))
+    let pyramid = TilePyramid(canvasWidth: 600, canvasHeight: 400, info: info)
+    XCTAssertTrue(pyramid.canRequestWholeMax)
+    XCTAssertEqual(pyramid.wholeMaxPath(format: info.format), "full/full/0/default.jpg")
+    let limited = ServiceInfo(width: 1200, height: 800, maxWidth: 600, supportsArbitrarySizes: false)
+    XCTAssertFalse(TilePyramid(canvasWidth: 600, canvasHeight: 400, info: limited).canRequestWholeMax)
+  }
+
+  func testWidthAndHeightOnlyServiceCanSupplySmallerThanNativeCopy() throws {
+    let info = ServiceInfo(version: .v3, width: 3000, height: 2000, maxWidth: 800,
+      supportsArbitrarySizes: false, supportsSizeByWh: true)
+    let pyramid = TilePyramid(canvasWidth: 1500, canvasHeight: 1000, info: info)
+    let size = try XCTUnwrap(pyramid.wholeSizeLadder.first)
+    XCTAssertEqual(pyramid.wholePath(size: size, format: "jpg"), "full/750,500/0/default.jpg")
+  }
+
+  func testProvisionalCopyCannotMaskAnAdvertisedRequestOfSameWidth() {
+    let service = "https://example.org/scan?version=2"
+    let provisional = TilePyramid(width: 1000, height: 800)
+    let url = provisional.wholeURL(service: service, width: 500, format: "jpg")
+    let exact = TilePyramid(canvasWidth: 1000, canvasHeight: 800, info:
+      ServiceInfo(version: .v3, width: 1000, height: 800, sizes: [500], supportsArbitrarySizes: false))
+    XCTAssertFalse(exact.matchesWholeRequest(service: service, width: 500, url: url))
+    XCTAssertTrue(exact.matchesWholeRequest(service: service, width: 500,
+      url: exact.wholeURL(service: service, width: 500, format: "jpg")))
+    let webp = TilePyramid(canvasWidth: 1000, canvasHeight: 800, info:
+      ServiceInfo(width: 1000, height: 800, sizes: [500], format: "webp"))
+    XCTAssertFalse(webp.matchesWholeRequest(service: service, width: 500, url: url))
+  }
+
+  func testStretchedCanvasChoosesResolutionForBothAxesAndDeviceDensity() {
+    let info = ServiceInfo(width: 4000, height: 2000, tileWidth: 512, scaleFactors: [1, 2, 4, 8])
+    let pyramid = TilePyramid(canvasWidth: 1000, canvasHeight: 1000, info: info)
+    let needed = pyramid.neededWidth(zoom: 0.5, density: 2)
+    XCTAssertEqual(needed, 2000)
+    XCTAssertEqual(pyramid.tileScale(needed: needed), 2)
+    XCTAssertEqual(pyramid.wholeWidth(atLeast: needed, unusable: { _ in false }), 2000)
+    XCTAssertEqual(pyramid.neededWidth(zoom: 0.5, density: .nan), 1000)
+    XCTAssertEqual(pyramid.neededWidth(zoom: .greatestFiniteMagnitude, density: 2), Int.max)
+  }
+
   // MARK: - Query/fragment-preserving IIIF URLs
 
   func testInfoURLAndNormalizedServiceBasePreserveQueryAndFragment() {

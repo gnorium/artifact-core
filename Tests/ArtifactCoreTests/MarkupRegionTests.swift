@@ -6,6 +6,28 @@ import XCTest
 /// that writes `points` (a polygon), or only points elsewhere (a `facs`, a
 /// `sameAs`, its own id among the facsimile's zones).
 final class MarkupRegionTests: XCTestCase {
+  func testCaretAtAdjacentTagStartEditsTheSecondZone() throws {
+    let text = #"<zone points="0,0 10,0 10,10"/><zone points="20,20 40,20 40,40"/>"#
+    let found = try XCTUnwrap(region(text, caretAt: #"<zone points="20"#))
+    XCTAssertEqual(slice(text, found), "20,20 40,20 40,40")
+    XCTAssertEqual(found.x, 20)
+  }
+
+  func testValidatedVertexRejectsInvalidIndexAndOffSurfaceEdits() throws {
+    let found = try XCTUnwrap(region(polygon, caretAt: "points"))
+    XCTAssertNil(found.validatedWriting(vertex: Int.max, toX: 0, y: 0))
+    XCTAssertNil(found.validatedWriting(vertex: 1, toX: 1001, y: 100))
+    XCTAssertNil(found.validatedWriting(vertex: 1, toX: 300, y: -1))
+    XCTAssertNotNil(found.validatedWriting(vertex: 1, toX: 1000, y: 0))
+  }
+
+  func testSmallPolygonRetainsAreaAtLargeSurfaceOrigin() throws {
+    let text = #"<surface ulx="9000000" uly="9000000" lrx="9000001" lry="9000001"><zone points="9000000,9000000 9000000.01,9000000 9000000,9000000.01"/></surface>"#
+    let found = try XCTUnwrap(region(text, caretAt: "points"))
+    XCTAssertEqual(found.points, [0, 0, 10, 0, 0, 10])
+    XCTAssertEqual(MarkupRegion.doubledPolygonArea(found.rawPoints), 0.0001, accuracy: 1e-9)
+  }
+
   private func region(_ text: String, caretAt needle: String, zones: String = "") -> MarkupRegion? {
     let bytes = Array(text.utf8)
     let caret = text.range(of: needle).map { text.utf8.distance(from: text.utf8.startIndex, to: $0.lowerBound) } ?? 0
