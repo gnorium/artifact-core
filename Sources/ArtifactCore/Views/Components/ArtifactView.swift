@@ -1304,6 +1304,12 @@ import EmbeddedSwiftUtilities
         borderInlineEnd(.none).important()
         borderBlockEnd(.none).important()
       }
+      selector(
+        "&:not([data-raw='true']):not([data-reflow='true']):not([data-overlay-active='true']):not([data-overlay-registered='true']) .artifact-markup[data-at-fit='true']",
+        "&:not([data-raw='true']):not([data-reflow='true']):not([data-overlay-active='true']):not([data-overlay-registered='true']) .artifact-compare-parse[data-at-fit='true']"
+      ) {
+        overflow(.hidden)
+      }
       // The switch is in the header and the layers are in the pane, so the
       // rule that ties them lives on the viewer, where both are in scope.
       selector("&:has(.artifact-xml-toggle[data-pressed='true']) .artifact-markup [data-layer='rendering']") {
@@ -6579,6 +6585,7 @@ public enum ArtifactCropMode {
       _ layer: DOM.Element, scaleBox: DOM.Element, in pane: DOM.Element, natural: (width: Double, height: Double),
       room: (x: Double, y: Double, width: Double, height: Double), fit: Double, resting: Double
     ) {
+      setPaneAtFit(pane, false)
       guard let paneBox = pane.getBoundingClientRect() else { return }
       overlayRoom = room
       let viewport = overlayViewport(layer: layer, natural: natural, in: (room.width, room.height))
@@ -7712,18 +7719,42 @@ public enum ArtifactCropMode {
       return (transform, (layer.offsetWidth, height), ((ink[1] + ink[3]) / 2, scanY))
     }
 
+    /// Scrollbar-free content width of `pane` in CSS pixels (`paneBox - borders - padding`),
+    /// falling back to `pane.clientWidth` when geometry is unavailable.
+    private func scrollbarFreePaneWidth(_ pane: DOM.Element) -> Double {
+      guard let paneBox = pane.getBoundingClientRect(), paneBox.width > 0 else { return Double(pane.clientWidth) }
+      let screen = screenScale(of: pane, box: paneBox)
+      let style = window.getComputedStyle(pane)
+      let borderX = pixels(style.getPropertyValue("border-left-width")) + pixels(style.getPropertyValue("border-right-width"))
+      let paddingX = pixels(style.getPropertyValue("padding-left")) + pixels(style.getPropertyValue("padding-right"))
+      let width = ViewerZoom.layoutFloor(paneBox.width / screen.x - borderX - paddingX)
+      return width > 0 ? width : Double(pane.clientWidth)
+    }
+
+    private func setPaneAtFit(_ pane: DOM.Element, _ atFit: Bool) {
+      if atFit {
+        if !stringEquals(pane.getAttribute(data("at-fit")) ?? "", "true") {
+          pane.setAttribute(data("at-fit"), "true")
+        }
+      } else if pane.hasAttribute(data("at-fit")) {
+        pane.removeAttribute(data("at-fit"))
+      }
+    }
+
     /// A region of the text (fractions of its layer, its zoom over its fit)
     /// as the image's: mapped through the registered projective homography
     /// (`syncBlocks`) with local Jacobian zoom scale at the anchor (`F24`).
     private func frameTerms(_ text: ViewerZoom.Region, synced: SyncBlocks?) -> ViewerZoom.Region {
       guard let synced, let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
-        pane.clientWidth > 0, text.scale > 0
+        text.scale > 0
       else { return text }
+      let paneW = scrollbarFreePaneWidth(pane)
+      guard paneW > 0 else { return text }
       let (transform, layer, figureY) = synced
       guard let mapped = transform.mapTextToScan(
         x: text.centerX * layer.width, y: text.centerY * layer.height)
       else { return text }
-      let factor = (sizing.viewportWidth / Double(pane.clientWidth)) * (lastFit / sizing.fit) / mapped.scale
+      let factor = (sizing.viewportWidth / paneW) * (lastFit / sizing.fit) / mapped.scale
       guard factor.isFinite, factor > 0 else { return text }
       // The text at its fit is the image at its fit, as `textTerms` has it
       // the other way: a mode, never a number. The leaf fills its pane and
@@ -7733,8 +7764,8 @@ public enum ArtifactCropMode {
       // its own, a scrollbar across.
       let textSpan = max(layer.width, layer.height)
       let atFit = text.scale <= Self.wholeScale || (text.scale - 1) * lastFit * textSpan < 1
-      let mappedScale = atFit ? 1 : 1 + (text.scale - 1) * factor
-      let mappedMax = max(1, 1 + (max(1, text.maxScale) - 1) * factor)
+      let mappedScale = atFit ? 1 : max(1, text.scale * factor)
+      let mappedMax = max(1, max(1, text.maxScale) * factor)
       var centerY = mapped.y / sizing.height
       let zoom = text.scale * lastFit
       if let figureY, !atFit, layer.height * zoom <= pane.clientHeight {
@@ -7753,13 +7784,15 @@ public enum ArtifactCropMode {
     /// exact inverse homography and local Jacobian at the mapped anchor, `F24`).
     private func textTerms(_ frame: ViewerZoom.Region) -> ViewerZoom.Region {
       guard let synced = syncBlocks(), let sizing = shownFrame?.sizing, let pane = parsePane, lastFit > 0,
-        pane.clientWidth > 0, frame.scale > 0
+        frame.scale > 0
       else { return frame }
+      let paneW = scrollbarFreePaneWidth(pane)
+      guard paneW > 0 else { return frame }
       let (transform, layer, figureY) = synced
       guard let mapped = transform.mapScanToText(
         x: frame.centerX * sizing.width, y: frame.centerY * sizing.height)
       else { return frame }
-      let factor = (Double(pane.clientWidth) / sizing.viewportWidth) * (sizing.fit / lastFit) * mapped.scale
+      let factor = (paneW / sizing.viewportWidth) * (sizing.fit / lastFit) * mapped.scale
       guard factor.isFinite, factor > 0 else { return frame }
       // The image at its fit is the text at its fit, each its whole in
       // its pane: a mode, never a number. Mapped as a number, it was
@@ -7768,8 +7801,8 @@ public enum ArtifactCropMode {
       // user 2026-10-31) opened at that zoom, its leaf cut off.
       let frameSpan = max(sizing.width, sizing.height)
       let atFit = frame.scale <= Self.wholeScale || (frame.scale - 1) * sizing.fit * frameSpan < 1
-      let mappedScale = atFit ? 1 : 1 + (frame.scale - 1) * factor
-      let mappedMax = max(1, 1 + (max(1, frame.maxScale) - 1) * factor)
+      let mappedScale = atFit ? 1 : max(1, frame.scale * factor)
+      let mappedMax = max(1, max(1, frame.maxScale) * factor)
       var centerY = mapped.y / layer.height
       let zoom = mappedScale * lastFit
       if let figureY, !atFit, layer.height * zoom <= pane.clientHeight {
@@ -8025,6 +8058,7 @@ public enum ArtifactCropMode {
           if paneWidth > 0, paneHeight > 0 {
             let scaleBoxWidth = ViewerZoom.layoutFloor(box.width / screen.x)
             let scaleBoxHeight = ViewerZoom.layoutFloor(box.height / screen.y)
+            setPaneAtFit(pane, scaleBoxWidth <= paneWidth && scaleBoxHeight <= paneHeight)
             setScaleBoxMargin(
               scaleBox, property: "margin-inline-start",
               value: ViewerZoom.layoutFloor(max(0, (paneWidth - scaleBoxWidth) / 2)))
@@ -8032,6 +8066,8 @@ public enum ArtifactCropMode {
               scaleBox, property: "margin-block-start",
               value: ViewerZoom.layoutFloor(max(0, (paneHeight - scaleBoxHeight) / 2)))
           }
+        } else {
+          setPaneAtFit(pane, true)
         }
         pane.scrollLeft = 0
         pane.scrollTop = 0
@@ -8060,9 +8096,11 @@ public enum ArtifactCropMode {
       guard paneWidth > 0, paneHeight > 0 else { return }
       let scaleBoxWidth = ViewerZoom.layoutFloor(boxWidth)
       let scaleBoxHeight = ViewerZoom.layoutFloor(boxHeight)
+      let fitsPane = scaleBoxWidth <= paneWidth && scaleBoxHeight <= paneHeight
+      setPaneAtFit(pane, fitsPane)
       let roomWidth: Double
       let roomHeight: Double
-      if scaleBoxWidth <= paneWidth && scaleBoxHeight <= paneHeight {
+      if fitsPane {
         roomWidth = paneWidth
         roomHeight = paneHeight
       } else {
@@ -8396,6 +8434,7 @@ public enum ArtifactCropMode {
       {
         natural = fittedLeaf
       } else {
+        setPaneAtFit(pane, true)
         layer.style.setProperty("zoom", "1")
         layer.style.setProperty("position", "absolute")
         layer.style.setProperty("inset", "0 auto auto 0")
@@ -8482,13 +8521,15 @@ public enum ArtifactCropMode {
       scaleBox.style.setProperty("width", stringJoin([doubleToString(scaleBoxWidth), "px"], separator: ""))
       scaleBox.style.setProperty("height", stringJoin([doubleToString(scaleBoxHeight), "px"], separator: ""))
       layer.style.setProperty("transform", stringJoin(["scale(", doubleToString(zoom), ")"], separator: ""))
+      let fitsPane = !animatingOverlay && scaleBoxWidth <= paneWidth && scaleBoxHeight <= paneHeight
+      setPaneAtFit(pane, fitsPane)
       // At or below fit, no scrollbars remain, so center within the scrollbar-free
       // pane room directly. Only when one axis still overflows after resizing
       // `scaleBox` read the live post-resize client box so a persistent classic
       // scrollbar on that axis does not push the non-overflowing axis off-center.
       let centerWidth: Double
       let centerHeight: Double
-      if scaleBoxWidth <= paneWidth && scaleBoxHeight <= paneHeight {
+      if fitsPane {
         centerWidth = paneWidth
         centerHeight = paneHeight
       } else {
@@ -8600,6 +8641,7 @@ public enum ArtifactCropMode {
     private func applyZoomLayout(about anchor: (x: Double, y: Double)?, matching: Bool = false) {
       guard let pane = parsePane, let layer = shownLayer() else { return }
       if codeLayerShown {
+        setPaneAtFit(pane, false)
         // Source code has one readable size on every page, independent of
         // scan proportions, rendered fit, and old session zoom settings.
         let left = pane.scrollLeft, top = pane.scrollTop
@@ -8624,6 +8666,7 @@ public enum ArtifactCropMode {
       // alone (`typedZoom`), never the session's, which pages' fits set,
       // nor the image's: typed text is no page laid out to match it by.
       if typedLayerShown {
+        setPaneAtFit(pane, false)
         let left = pane.scrollLeft, top = pane.scrollTop
         let previous = parseDouble(layer.getAttribute(data("zoom")) ?? "") ?? ViewerZoom.actualSize
         let oldBox = layer.getBoundingClientRect(), paneBox = pane.getBoundingClientRect()
@@ -8658,6 +8701,7 @@ public enum ArtifactCropMode {
         applyPageScale(layer, in: pane, about: anchor, matching: matching)
         return
       }
+      setPaneAtFit(pane, false)
       restoreFlow(of: layer)
       // Capture the point before measuring changes layout or clamps scroll.
       // It belongs to the layer, whose centering margin changes with zoom.
@@ -14198,6 +14242,7 @@ public enum ArtifactCropMode {
     private func applyCompareZoom(about anchor: (x: Double, y: Double)?, matching: Bool = false) {
       guard compareActive, !codeShown, let pane = compareParsePane, let layer = shownCompareLayer() else { return }
       if typedParse {
+        setPaneAtFit(pane, false)
         let left = pane.scrollLeft, top = pane.scrollTop
         let previous = currentCompareZoom()
         let oldBox = layer.getBoundingClientRect(), paneBox = pane.getBoundingClientRect()
@@ -14226,6 +14271,7 @@ public enum ArtifactCropMode {
         applyComparePageScale(layer, in: pane, about: anchor, matching: matching)
         return
       }
+      setPaneAtFit(pane, false)
       restoreFlow(of: layer)
       guard let paneBox = pane.getBoundingClientRect() else { return }
       let screen = screenScale(of: pane, box: paneBox)
@@ -14320,6 +14366,7 @@ public enum ArtifactCropMode {
       {
         natural = (compareFittedLeaf.width, compareFittedLeaf.height)
       } else {
+        setPaneAtFit(pane, true)
         layer.style.setProperty("zoom", "1")
         layer.style.setProperty("position", "absolute")
         layer.style.setProperty("inset", "0 auto auto 0")
@@ -14347,16 +14394,18 @@ public enum ArtifactCropMode {
       }
       let span = max(natural.width, natural.height)
       if (resting - fit) * span < 1 { resting = fit }
-      let settled = (previous - fit) * span >= 1 && abs(resting - previous) * span < 1
+      let settled = anchor == nil && (previous - fit) * span >= 1 && abs(resting - previous) * span < 1
       let zoom = settled ? previous : resting
       let scaleBoxWidth = ViewerZoom.layoutFloor(natural.width * zoom)
       let scaleBoxHeight = ViewerZoom.layoutFloor(natural.height * zoom)
       scaleBox.style.setProperty("width", stringJoin([doubleToString(scaleBoxWidth), "px"], separator: ""))
       scaleBox.style.setProperty("height", stringJoin([doubleToString(scaleBoxHeight), "px"], separator: ""))
       layer.style.setProperty("transform", stringJoin(["scale(", doubleToString(zoom), ")"], separator: ""))
+      let fitsPane = scaleBoxWidth <= paneWidth && scaleBoxHeight <= paneHeight
+      setPaneAtFit(pane, fitsPane)
       let centerWidth: Double
       let centerHeight: Double
-      if scaleBoxWidth <= paneWidth && scaleBoxHeight <= paneHeight {
+      if fitsPane {
         centerWidth = paneWidth
         centerHeight = paneHeight
       } else {
