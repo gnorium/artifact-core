@@ -325,7 +325,19 @@ public enum ViewerZoom {
     /// scales with its surface, at its fit or zoomed in alike; at its fit,
     /// it follows the fit.
     public mutating func resize(viewportWidth width: Double, viewportHeight height: Double, fit: Double) {
+      resize(frameWidth: frameWidth, frameHeight: frameHeight, viewportWidth: width, viewportHeight: height, fit: fit)
+    }
+
+    /// Updates frame and viewport geometry together after a content reflow or
+    /// container resize while preserving the normalized focus region and scale
+    /// whenever zoomed past fit, and keeping `atFit` and pan bounds synchronized.
+    public mutating func resize(
+      frameWidth newFrameWidth: Double, frameHeight newFrameHeight: Double,
+      viewportWidth width: Double, viewportHeight height: Double, fit: Double
+    ) {
       let kept = region
+      frameWidth = newFrameWidth
+      frameHeight = newFrameHeight
       viewportWidth = width
       viewportHeight = height
       guard frameWidth > 0, frameHeight > 0 else { return }
@@ -337,6 +349,7 @@ public enum ViewerZoom {
         panY = viewportHeight / 2 - kept.centerY * frameHeight * zoom
       } else {
         zoom = minZoom
+        atFit = true
         panX = (viewportWidth - frameWidth * zoom) / 2
         panY = (viewportHeight - frameHeight * zoom) / 2
       }

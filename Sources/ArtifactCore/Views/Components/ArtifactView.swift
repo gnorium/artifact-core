@@ -14116,7 +14116,8 @@ public enum ArtifactCropMode {
         "gesturestart",
         { [self] e in
           self.compareGesture.cancel()
-          guard !self.rawVisible else { return }
+          guard !self.rawVisible, !self.codeShown, !self.parseDiffOverlayActive, !self.parseDiffOverlayLeaving
+          else { return }
           e.preventDefault()
           guard !self.overlayFlipActive else { return }
           if self.frameDiffOverlayActive {
@@ -14129,7 +14130,9 @@ public enum ArtifactCropMode {
       _ = pane.addEventListener(
         "gesturechange",
         { [self] e in
-          guard !self.rawVisible, let pane = self.compareParsePane, let box = pane.getBoundingClientRect() else { return }
+          guard !self.rawVisible, !self.codeShown, !self.parseDiffOverlayActive, !self.parseDiffOverlayLeaving,
+            let pane = self.compareParsePane, let box = pane.getBoundingClientRect()
+          else { return }
           e.preventDefault()
           guard !self.overlayFlipActive else { return }
           let x = e.clientX == e.clientX ? e.clientX - box.x : box.width / 2
@@ -14145,7 +14148,9 @@ public enum ArtifactCropMode {
         }, capture: false, passive: false)
       _ = pane.addEventListener("gestureend", { [self] e in
         self.compareGesture.cancel()
-        if !self.rawVisible { e.preventDefault() }
+        if !self.rawVisible && !self.codeShown && !self.parseDiffOverlayActive && !self.parseDiffOverlayLeaving {
+          e.preventDefault()
+        }
       }, capture: false, passive: false)
     }
 

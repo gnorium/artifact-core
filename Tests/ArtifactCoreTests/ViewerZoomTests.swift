@@ -413,4 +413,53 @@ final class ViewerZoomTests: XCTestCase {
     XCTAssertEqual(surface.zoom, 0.75, accuracy: 1e-12)
     XCTAssertEqual(ViewerZoom.Surface.fit(frameWidth: 0, frameHeight: 800, viewportWidth: 500, viewportHeight: 400), 1)
   }
+
+  func testResizeWithUpdatedFrameGeometrySyncsViewportAndAtFit() {
+    var graph = ViewerZoom.Surface()
+    graph.zoomCeiling = 4.0
+    graph.frameWidth = 1000
+    graph.frameHeight = 600
+    let initialFit = min(1.0, min(500.0 / 1000.0, 300.0 / 600.0))
+    graph.lay(viewportWidth: 500, viewportHeight: 300, fit: initialFit)
+    XCTAssertTrue(graph.atFit)
+
+    // Zoom in to 2x fit while centered off-axis, then reflow to taller frame & wider viewport.
+    graph.zoom(to: initialFit * 2.0, aboutX: 150, y: 100)
+    XCTAssertFalse(graph.atFit)
+    let beforeRegion = graph.region
+    XCTAssertNotNil(beforeRegion)
+
+    let nextW = 1000.0
+    let nextH = 750.0
+    let nextVW = 600.0
+    let nextVH = 375.0
+    let nextFit = min(1.0, min(nextVW / nextW, nextVH / nextH))
+    graph.resize(frameWidth: nextW, frameHeight: nextH, viewportWidth: nextVW, viewportHeight: nextVH, fit: nextFit)
+
+    XCTAssertEqual(graph.frameWidth, nextW, accuracy: 1e-12)
+    XCTAssertEqual(graph.frameHeight, nextH, accuracy: 1e-12)
+    XCTAssertEqual(graph.viewportWidth, nextVW, accuracy: 1e-12)
+    XCTAssertEqual(graph.viewportHeight, nextVH, accuracy: 1e-12)
+    XCTAssertEqual(graph.minZoom, nextFit, accuracy: 1e-12)
+    XCTAssertFalse(graph.atFit)
+    XCTAssertEqual(graph.scale, 2.0, accuracy: 1e-9)
+    let afterRegion = graph.region
+    XCTAssertEqual(afterRegion?.centerX ?? 0, beforeRegion?.centerX ?? 1, accuracy: 1e-9)
+    XCTAssertEqual(afterRegion?.centerY ?? 0, beforeRegion?.centerY ?? 1, accuracy: 1e-9)
+
+    // When a reflow/resize grows fit up to the zoom ceiling, atFit returns to true cleanly.
+    var bounded = ViewerZoom.Surface()
+    bounded.frameWidth = 1000
+    bounded.frameHeight = 800
+    bounded.lay(viewportWidth: 500, viewportHeight: 400, fit: 0.5)
+    bounded.zoom(to: 0.8, aboutX: 250, y: 200)
+    XCTAssertFalse(bounded.atFit)
+    bounded.resize(frameWidth: 800, frameHeight: 600, viewportWidth: 800, viewportHeight: 600, fit: 1.0)
+    XCTAssertTrue(bounded.atFit)
+    XCTAssertEqual(bounded.zoom, 1.0, accuracy: 1e-12)
+    XCTAssertEqual(bounded.viewportWidth, 800, accuracy: 1e-12)
+    XCTAssertEqual(bounded.viewportHeight, 600, accuracy: 1e-12)
+    XCTAssertEqual(bounded.panX, 0, accuracy: 1e-9)
+    XCTAssertEqual(bounded.panY, 0, accuracy: 1e-9)
+  }
 }
