@@ -149,6 +149,29 @@ internal struct CropInteractionState: Sendable {
     }
   }
 
+  /// Populates a committed crop box from normalized `0–1000` coordinates
+  /// without emitting a crop-change callback (used when restoring saved crops).
+  /// Returns `false` if coordinates or frame dimensions are invalid.
+  @discardableResult
+  mutating func setCommitted(
+    normalizedX x: Int, y: Int, width w: Int, height h: Int,
+    frameWidth: Double, frameHeight: Double
+  ) -> Bool {
+    guard x >= 0, x <= 999, y >= 0, y <= 999,
+      w >= 1, w <= 1000 - x, h >= 1, h <= 1000 - y,
+      frameWidth.isFinite, frameHeight.isFinite, frameWidth > 0, frameHeight > 0
+    else { return false }
+    activeDrag = nil
+    previousCrop = nil
+    box = Rect(
+      x: Double(x) / 1000.0 * frameWidth,
+      y: Double(y) / 1000.0 * frameHeight,
+      width: Double(w) / 1000.0 * frameWidth,
+      height: Double(h) / 1000.0 * frameHeight)
+    hasCommittedCrop = true
+    return true
+  }
+
   @discardableResult
   mutating func clear() -> Bool {
     let had = hasCommittedCrop || box.width > 0
@@ -157,6 +180,19 @@ internal struct CropInteractionState: Sendable {
     activeDrag = nil
     box = .zero
     return had
+  }
+}
+
+/// Snapshot of editable region box geometry taken on `beginCrop` when `editing`
+/// is active so an aborted drag (`blur` / `endDrag`) restores both the pixel
+/// crop handle box and normalized `0–1000` region box cleanly.
+internal struct RegionEditDragSnapshot: Equatable, Sendable {
+  let crop: CropInteractionState.Rect
+  let region: CropInteractionState.Rect
+
+  init(crop: CropInteractionState.Rect, region: CropInteractionState.Rect) {
+    self.crop = crop
+    self.region = region
   }
 }
 
@@ -726,6 +762,8 @@ internal enum FrameInteractivity {
     private var blurListener: Int32 = -1
     private var dragEditing = false
     private var dragMoved = false
+    private var editCropSnapshot: RegionEditDragSnapshot? = nil
+    private var pendingCrop1000: (x: Int, y: Int, width: Int, height: Int)? = nil
     private var isClickable = false
     private var resizeHandle: Int32 = -1
     private var viewportListeners: [(type: StaticString, id: Int32)] = []
@@ -870,6 +908,12 @@ internal enum FrameInteractivity {
       hiddenByHost = false
       frameW = width
       frameH = height
+      if width > 0, height > 0, let pending = pendingCrop1000 {
+        pendingCrop1000 = nil
+        _ = cropState.setCommitted(
+          normalizedX: pending.x, y: pending.y, width: pending.width, height: pending.height,
+          frameWidth: Double(width), frameHeight: Double(height))
+      }
       lastImages = images
       lastLive = live
       guard width > 0, height > 0 else {
@@ -1786,6 +1830,7 @@ internal enum FrameInteractivity {
     /// A drag draws a crop box (and the box can be moved and resized with
     /// the keys), or pans, as it always did.
     func setCropping(_ on: Bool) {
+      if on { stopEditing() }
       cropping = on
       viewport?.setAttribute(data("cropping"), on ? "true" : "false")
       if on {
@@ -1796,13 +1841,36 @@ internal enum FrameInteractivity {
       drawCrop()
     }
 
-    /// The box taken away, and said so.
-    func clearCrop() {
+    /// Populates a committed crop box in the 0–1000 space without firing `onCrop`
+    /// so restored crops render through the single interactive `cropBox`.
+    func setCrop(x: Int, y: Int, width: Int, height: Int) {
+      guard x >= 0, x <= 999, y >= 0, y <= 999,
+        width >= 1, width <= 1000 - x, height >= 1, height <= 1000 - y
+      else { return }
+      stopEditing()
+      if cropState.isDragging { endDrag() }
+      guard frameW > 0, frameH > 0 else {
+        pendingCrop1000 = (x, y, width, height)
+        return
+      }
+      pendingCrop1000 = nil
+      if cropState.setCommitted(
+        normalizedX: x, y: y, width: width, height: height,
+        frameWidth: Double(frameW), frameHeight: Double(frameH))
+      {
+        drawCrop()
+      }
+    }
+
+    /// The box taken away, and said so unless `notify` is `false`.
+    func clearCrop(notify: Bool = true) {
       let wasCropDragging = cropState.isDragging
-      let had = cropState.clear()
+      let hadPending = pendingCrop1000 != nil
+      pendingCrop1000 = nil
+      let had = cropState.clear() || hadPending
       if wasCropDragging { endDrag() }
       drawCrop()
-      if had { onCrop?(serviceID) }
+      if notify && had { onCrop?(serviceID) }
     }
 
     /// The box in the 0–1000 space, rounded, kept inside it.
@@ -2034,6 +2102,9 @@ internal enum FrameInteractivity {
       anchorX = ax
       anchorY = ay
       if editing {
+        editCropSnapshot = RegionEditDragSnapshot(
+          crop: cropState.box,
+          region: CropInteractionState.Rect(x: regionX, y: regionY, width: regionW, height: regionH))
         if case .draw = dragKind {
           cropX = start.x
           cropY = start.y
@@ -2041,6 +2112,7 @@ internal enum FrameInteractivity {
           cropH = 0
         }
       } else {
+        editCropSnapshot = nil
         cropState.beginDrag(kind: dragKind, startX: start.x, startY: start.y, anchorX: ax, anchorY: ay)
       }
       dragEditing = editing
@@ -2074,6 +2146,7 @@ internal enum FrameInteractivity {
       mouseUpListener = window.addEventListener(.mouseup) { [self] _ in
         if editing {
           let moved = dragMoved
+          editCropSnapshot = nil
           dragEditing = false
           endDrag()
           if moved {
@@ -2171,10 +2244,27 @@ internal enum FrameInteractivity {
       mouseUpListener = -1
       blurListener = -1
       let abortedEdit = dragEditing
+      let savedEditSnapshot = editCropSnapshot
+      editCropSnapshot = nil
       dragEditing = false
       dragMoved = false
       viewport?.setAttribute(data("dragging"), "false")
-      if abortedEdit { onEditCancel?() }
+      if abortedEdit {
+        if let snapshot = savedEditSnapshot {
+          cropX = snapshot.crop.x
+          cropY = snapshot.crop.y
+          cropW = snapshot.crop.width
+          cropH = snapshot.crop.height
+          regionX = snapshot.region.x
+          regionY = snapshot.region.y
+          regionW = snapshot.region.width
+          regionH = snapshot.region.height
+          drawCrop()
+          drawRegion()
+          if editing { drawVertices() }
+        }
+        onEditCancel?()
+      }
       if cropState.isDragging {
         switch cropState.abortDrag() {
         case .none:

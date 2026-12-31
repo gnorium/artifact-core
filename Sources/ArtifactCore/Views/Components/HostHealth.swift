@@ -420,6 +420,22 @@ final class HostHealth: @unchecked Sendable {
     for entry in badWidths { consider(entry.until) }
     return soonest
   }
+
+  /// Earliest finite `nextChange(now:)` across a primary host and any
+  /// additional observed hosts (such as multi-host deferred archived copies).
+  static func soonestChange(primary: HostHealth?, additional: [HostHealth], now: Double) -> Double? {
+    var soonest: Double?
+    func consider(_ time: Double?) {
+      guard let time, time.isFinite, time > now else { return }
+      if let current = soonest, current <= time { return }
+      soonest = time
+    }
+    consider(primary?.nextChange(now: now))
+    for host in additional {
+      consider(host.nextChange(now: now))
+    }
+    return soonest
+  }
 }
 
 /// Retains archived plain-image copies whose hosts are temporarily cooling down

@@ -2300,6 +2300,33 @@ public enum ArtifactPageInput {
     return page > total ? total : page
   }
 
+  /// Pure, WASM-safe gate deciding whether a global `window` `keydown` event
+  /// should turn viewer pages on `ArrowLeft`/`ArrowRight`.
+  ///
+  /// Rejects modified shortcuts (including `Shift+Arrow` selection extension),
+  /// editable controls, pane-self focus, non-collapsed selections inside a
+  /// parse/compare pane, and focused interactive/code descendants inside a pane.
+  public static func shouldHandlePageTurnKey(
+    key: String,
+    metaKey: Bool,
+    ctrlKey: Bool,
+    altKey: Bool,
+    shiftKey: Bool,
+    inEditableControl: Bool,
+    targetIsPane: Bool,
+    targetInsidePane: Bool,
+    targetIsInteractiveInPane: Bool,
+    hasExpandedSelectionInPane: Bool
+  ) -> Bool {
+    guard !metaKey && !ctrlKey && !altKey && !shiftKey else { return false }
+    guard stringEquals(key, "ArrowLeft") || stringEquals(key, "ArrowRight") else { return false }
+    if inEditableControl { return false }
+    if targetIsPane { return false }
+    if hasExpandedSelectionInPane { return false }
+    if targetInsidePane && targetIsInteractiveInPane { return false }
+    return true
+  }
+
   /// Pure, WASM-safe parser for non-negative 0-based frame indices carried in
   /// `data-current-frame-index`, `data-page-index`, or `data-start-canvas`.
   /// Rejects negative strings (including `Int.min`), empty strings, and
@@ -2531,6 +2558,16 @@ internal enum ArtifactPaneMatcher {
     let serviceID: String
     let pageIndex: Int?
     let occurrence: Int?
+  }
+
+  /// Resolves a pane's original SSR-drawn service ID, preferring
+  /// `data-drawn-service-id` (preserved before `parseFollowsFrame` updates
+  /// `data-service-id`) and falling back to `data-service-id`.
+  static func drawnServiceID(drawnAttribute: String?, serviceAttribute: String?) -> String {
+    if let drawn = drawnAttribute {
+      return drawn
+    }
+    return serviceAttribute ?? ""
   }
 
   static func occurrenceOf(service: String, atIndex index: Int, in serviceIDs: [String]) -> Int {
@@ -2788,6 +2825,42 @@ internal enum ArtifactComparison {
       }
     }
     return lo
+  }
+
+  /// Computes `translate` CSS px offsets compensating for both `screenScale`
+  /// and an element's own CSS `zoom` (since `zoom` multiplies `<length>`
+  /// values inside `transform: translate*()` on the same element).
+  static func overlayTranslateOffset(
+    deltaScreenX: Double, deltaScreenY: Double,
+    screenScaleX: Double, screenScaleY: Double,
+    elementZoom: Double
+  ) -> (x: Double, y: Double) {
+    let z = (elementZoom.isFinite && elementZoom > 0) ? elementZoom : 1.0
+    let sx = (screenScaleX.isFinite && screenScaleX > 0) ? screenScaleX : 1.0
+    let sy = (screenScaleY.isFinite && screenScaleY > 0) ? screenScaleY : 1.0
+    return (deltaScreenX / (sx * z), deltaScreenY / (sy * z))
+  }
+
+  /// Computes the updated `translate` CSS px position on the scroll-only fast
+  /// path for an overlay target scaled by `elementZoom`.
+  static func overlayScrollTranslate(
+    originX: Double, originY: Double,
+    scrollDeltaX: Double, scrollDeltaY: Double,
+    elementZoom: Double
+  ) -> (x: Double, y: Double) {
+    let z = (elementZoom.isFinite && elementZoom > 0) ? elementZoom : 1.0
+    return (originX - scrollDeltaX / z, originY - scrollDeltaY / z)
+  }
+
+  /// Projects physical rows into logical `(inline, block)` space for `axis`
+  /// before calling `StructurePairing.pair`, preserving indices into the
+  /// physical arrays across horizontal, `vertical-lr`, and `vertical-rl`.
+  static func pairRows(
+    edition: [StructureRow], scan: [StructureRow], leading: Double, axis: InkExtent.WritingAxis
+  ) -> [StructurePairing.Match]? {
+    let logicalEdition = edition.map { OverlayRegistration.logicalRow($0, axis: axis) }
+    let logicalScan = scan.map { OverlayRegistration.logicalRow($0, axis: axis) }
+    return StructurePairing.pair(edition: logicalEdition, scan: logicalScan, leading: leading)
   }
 }
 
@@ -3869,7 +3942,7 @@ public enum ArtifactCropMode {
         parseBlurListener = -1
       }
       cancelPaneGestures()
-      cancelDrag()
+      cancelDrag(redraw: false)
       let root = self.root
       nearObserver.cancel { handle in
         root.unobserveIntersection(handle)
@@ -4040,9 +4113,13 @@ public enum ArtifactCropMode {
           }
           self.restoredCrops = nextRestored
           for (_, canvas) in self.frameViews {
-            canvas.clearCrop()
-            canvas.setCropping(self.mayCrop(canvas.serviceID))
-            self.syncRestoredCrop(on: canvas)
+            let allowed = self.mayCrop(canvas.serviceID)
+            canvas.setCropping(allowed)
+            if allowed, let box = self.restoredCrop(for: canvas.serviceID) {
+              canvas.setCrop(x: box.x, y: box.y, width: box.w, height: box.h)
+            } else {
+              canvas.clearCrop(notify: false)
+            }
           }
         } else {
           var nextRestored: [ArtifactCropMode.Entry] = []
@@ -4058,8 +4135,9 @@ public enum ArtifactCropMode {
             canvas.setCropping(allowed)
             if !allowed {
               canvas.clearCrop()
+            } else if let box = self.restoredCrop(for: canvas.serviceID) {
+              canvas.setCrop(x: box.x, y: box.y, width: box.w, height: box.h)
             }
-            self.syncRestoredCrop(on: canvas)
           }
         }
       }
@@ -4071,7 +4149,6 @@ public enum ArtifactCropMode {
         }
         for (_, canvas) in self.frameViews
         where stringIsEmpty(event.detail) || stringEquals(canvas.serviceID, event.detail) {
-          self.syncRestoredCrop(on: canvas)
           canvas.clearCrop()
         }
       }
@@ -4130,7 +4207,7 @@ public enum ArtifactCropMode {
         for pane in self.parsePanes {
           let index = parseInt(pane.dataset["page-index"] ?? "") ?? -1
           if self.manifestFailed, index >= 0, index < self.serviceIDs.count, stringIsEmpty(self.serviceIDs[index]) {
-            self.serviceIDs[index] = pane.dataset["service-id"] ?? ""
+            self.serviceIDs[index] = self.drawnServiceID(of: pane)
           }
         }
         if case .some = root.querySelector(".artifact-markup [data-layer='translated-rendering']") {
@@ -4474,6 +4551,28 @@ public enum ArtifactCropMode {
     /// into a box of their own beside the edition's (`artifact-xml-handoff`,
     /// laid out where they will rest), gone once it has landed and the
     /// column shows the page's own.
+    /// Strips duplicate IDs, form-control `name`s, `contenteditable`, and
+    /// interactivity from a deep-cloned XML handoff node so a temporary visual
+    /// fade-in box can never submit duplicate form fields or trap focus.
+    private func sanitizeHandoffClone(_ clone: DOM.Element) {
+      clone.removeAttribute("id")
+      clone.removeAttribute("name")
+      clone.removeAttribute("contenteditable")
+      for el in clone.querySelectorAll("[id]") {
+        el.removeAttribute("id")
+      }
+      for el in clone.querySelectorAll("[name]") {
+        el.removeAttribute("name")
+      }
+      for el in clone.querySelectorAll("[contenteditable]") {
+        el.removeAttribute("contenteditable")
+      }
+      for el in clone.querySelectorAll("input, textarea, select, button, fieldset") {
+        el.setAttribute("disabled", "")
+        el.setAttribute("tabindex", "-1")
+      }
+    }
+
     private func xmlHandoff(_ on: Bool) {
       for old in root.querySelectorAll(".artifact-xml-handoff") {
         old.remove()
@@ -4487,7 +4586,9 @@ public enum ArtifactCropMode {
       let box = document.createElement("div")
       box.setAttribute("class", "artifact-xml-handoff")
       box.setAttribute("aria-hidden", "true")
+      box.setAttribute("inert", "")
       let copy = code.cloneNode(deep: true)
+      sanitizeHandoffClone(copy)
       copy.style.display(.block)
       box.appendChild(copy)
       // Into the column where the code stands.
@@ -4839,16 +4940,17 @@ public enum ArtifactCropMode {
       write(value, node: node, start: start, length: originalLength)
     }
 
-    private func cancelDrag() {
-      guard let node = dragNode else { return }
-      markupRegionCache = nil
-      node.replaceData(dragStart, dragLength, dragOriginal)
+    private func cancelDrag(redraw: Bool = true) {
+      if let node = dragNode {
+        markupRegionCache = nil
+        node.replaceData(dragStart, dragLength, dragOriginal)
+      }
       dragNode = nil
       dragRegion = nil
       dragOriginal = ""
       dragStart = 0
       dragLength = 0
-      drawRegion()
+      if redraw { drawRegion() }
     }
 
     /// The arrows, with the caret in an editor's bbox value: validates that
@@ -4992,6 +5094,7 @@ public enum ArtifactCropMode {
       // proportionally from 50% to 100% width across the CSS `overlayTransition` clock.
       if !shown && frameDiffOverlayActive {
         cancelHardFlip()
+        xmlHandoff(false)
         overlayMotion += 1
         overlayLeaving = false
         overlayZoomBegan = 0
@@ -5554,6 +5657,9 @@ public enum ArtifactCropMode {
     ) {
       cancelHardFlip()
       clearCorrespondence()
+      if on || !stringEquals(root.getAttribute(data("overlay-put-away")) ?? "", "true") {
+        xmlHandoff(false)
+      }
       if !on && (exitingFrameDiffOverlay || frameDiffOverlayActive || (overlayOn && frameShown && compareShown)) {
         // Exiting `Before (Frame+Parse) | After (Frame+Parse)` via `[Overlay]` OFF
         // (or via XML/Header/Reflow put-away) lands cleanly with `[Frame]` off
@@ -7653,6 +7759,7 @@ public enum ArtifactCropMode {
         let box = pane.getBoundingClientRect()
       else { return }
       let key = event.key
+      if event.shiftKey && stringStartsWith(key, "Arrow") { return }
       let middle = (box.width / 2, box.height / 2)
       if overlayLocked {
         // The overlay at rest: its keys move the text and its structure as one.
@@ -9213,7 +9320,7 @@ public enum ArtifactCropMode {
         for _ in 0..<max(count, 0) { services.append("") }
         for pane in parsePanes {
           let index = parseInt(pane.dataset["page-index"] ?? "") ?? -1
-          if index >= 0, index < services.count { services[index] = pane.dataset["service-id"] ?? "" }
+          if index >= 0, index < services.count { services[index] = drawnServiceID(of: pane) }
         }
         for service in services {
           serviceIDs.append(service)
@@ -9223,7 +9330,7 @@ public enum ArtifactCropMode {
         }
       } else {
         for pane in parsePanes {
-          serviceIDs.append(pane.dataset["service-id"] ?? "")
+          serviceIDs.append(drawnServiceID(of: pane))
           frameWidths.append(0)
           frameHeights.append(0)
           frameLabels.append("")
@@ -9471,7 +9578,6 @@ public enum ArtifactCropMode {
       shownFrame = canvas
       canvas.setAccessibleLabel(label(of: idx))
       canvas.show(width: frameWidths[idx], height: frameHeights[idx], images: images, live: live)
-      syncRestoredCrop(on: canvas)
       if let parseRegion = matchingParse, syncs {
         // Opening Frame from Parse diff or Parse alone: bring the scan to where
         // the reader is already inspecting Parse instead of pulling Parse back
@@ -9581,7 +9687,6 @@ public enum ArtifactCropMode {
       canvas.onCrop = { [self] detail in
         guard !self.suppressingCropChange else { return }
         _ = self.clearRestoredCrop(for: service)
-        self.syncRestoredCrop(on: canvas)
         viewer.dispatchEvent(CustomEvent(type: "artifact-crop-change", detail: detail))
       }
       canvas.onRegionEdit = { [self] x, y, width, height, done in
@@ -9603,15 +9708,16 @@ public enum ArtifactCropMode {
           self.scheduleZoom()
         }
       }
-      canvas.setCropping(mayCrop(service))
-      syncRestoredCrop(on: canvas)
+      let allowed = mayCrop(service)
+      canvas.setCropping(allowed)
+      if allowed, let box = restoredCrop(for: service) {
+        canvas.setCrop(x: box.x, y: box.y, width: box.w, height: box.h)
+      }
       canvas.onRegion = { [self] region in
         guard self.shownFrame?.root.id == canvas.root.id else { return }
-        self.syncRestoredCrop(on: canvas)
         self.matchText(to: region)
       }
       canvas.onResize = { [self] in
-        self.syncRestoredCrop(on: canvas)
         if self.overlayOn && !self.overlayFlipActive {
           self.scheduleZoom()
         } else if !self.overlayOn && !self.overlayLeaving && self.syncs,
@@ -9724,6 +9830,7 @@ public enum ArtifactCropMode {
     private var compareOverlayShiftOrigin: (x: Double, y: Double)? = nil
     private var compareOverlayScrollOrigin: (x: Double, y: Double)? = nil
     private var compareOverlayShiftTarget: DOM.Element? = nil
+    private var compareOverlayShiftZoom = 1.0
 
     private func clearCompareOverlayTransform() {
       compareOverlayPanState = nil
@@ -9731,6 +9838,7 @@ public enum ArtifactCropMode {
       compareOverlayShiftOrigin = nil
       compareOverlayScrollOrigin = nil
       compareOverlayShiftTarget = nil
+      compareOverlayShiftZoom = 1.0
       for scaleBox in root.querySelectorAll(".artifact-compare-parse [data-page-scale='true']") {
         _ = scaleBox.style.removeProperty("transform")
         _ = scaleBox.style.removeProperty("transform-origin")
@@ -9800,12 +9908,15 @@ public enum ArtifactCropMode {
         let scrollOrigin = compareOverlayScrollOrigin,
         let target = compareOverlayShiftTarget, target.isConnected
       {
-        let dx = shiftOrigin.x - (pane.scrollLeft - scrollOrigin.x)
-        let dy = shiftOrigin.y - (pane.scrollTop - scrollOrigin.y)
-        compareOverlayShift = (dx, dy)
+        let next = ArtifactComparison.overlayScrollTranslate(
+          originX: shiftOrigin.x, originY: shiftOrigin.y,
+          scrollDeltaX: pane.scrollLeft - scrollOrigin.x,
+          scrollDeltaY: pane.scrollTop - scrollOrigin.y,
+          elementZoom: compareOverlayShiftZoom)
+        compareOverlayShift = next
         target.style.setProperty(
           "transform",
-          stringJoin(["translate3d(", doubleToString(dx), "px, ", doubleToString(dy), "px, 0)"], separator: ""))
+          stringJoin(["translate3d(", doubleToString(next.x), "px, ", doubleToString(next.y), "px, 0)"], separator: ""))
         return
       }
       guard let comparePane = compareParsePane,
@@ -9833,10 +9944,15 @@ public enum ArtifactCropMode {
         comparePane.scrollLeft = 0
         comparePane.scrollTop = 0
         if scrollOnly, let prevBox = compareLayer.getBoundingClientRect() {
-          let dx = compareOverlayShift.x + (propBox.x - prevBox.x) / screen.x
-          let dy = compareOverlayShift.y + (propBox.y - prevBox.y) / screen.y
+          let delta = ArtifactComparison.overlayTranslateOffset(
+            deltaScreenX: propBox.x - prevBox.x, deltaScreenY: propBox.y - prevBox.y,
+            screenScaleX: screen.x, screenScaleY: screen.y, elementZoom: propZoom)
+          let dx = compareOverlayShift.x + delta.x
+          let dy = compareOverlayShift.y + delta.y
           compareOverlayShift = (dx, dy)
-          compareLayer.style.setProperty("transform", stringJoin(["translate(", doubleToString(dx), "px, ", doubleToString(dy), "px)"], separator: ""))
+          compareLayer.style.setProperty(
+            "transform",
+            stringJoin(["translate3d(", doubleToString(dx), "px, ", doubleToString(dy), "px, 0)"], separator: ""))
           return
         }
         _ = compareLayer.style.removeProperty("transform")
@@ -9853,17 +9969,22 @@ public enum ArtifactCropMode {
           targetX = from.x + (backX - from.x) * progress
           targetY = from.y + (backY - from.y) * progress
         }
-        let dx = (targetX - base.x) / screen.x
-        let dy = (targetY - base.y) / screen.y
+        let offset = ArtifactComparison.overlayTranslateOffset(
+          deltaScreenX: targetX - base.x, deltaScreenY: targetY - base.y,
+          screenScaleX: screen.x, screenScaleY: screen.y, elementZoom: propZoom)
+        let dx = offset.x
+        let dy = offset.y
         compareOverlayShift = (dx, dy)
         if overlayOn && progress >= 1 && !overlayLeaving {
           compareOverlayShiftOrigin = (dx, dy)
           compareOverlayScrollOrigin = (pane.scrollLeft, pane.scrollTop)
           compareOverlayShiftTarget = compareLayer
+          compareOverlayShiftZoom = propZoom
         } else {
           compareOverlayShiftOrigin = nil
           compareOverlayScrollOrigin = nil
           compareOverlayShiftTarget = nil
+          compareOverlayShiftZoom = 1.0
         }
         compareLayer.style.setProperty(
           "transform",
@@ -9994,10 +10115,12 @@ public enum ArtifactCropMode {
           compareOverlayShiftOrigin = (dx, dy)
           compareOverlayScrollOrigin = (pane.scrollLeft, pane.scrollTop)
           compareOverlayShiftTarget = scaleBox
+          compareOverlayShiftZoom = 1.0
         } else {
           compareOverlayShiftOrigin = nil
           compareOverlayScrollOrigin = nil
           compareOverlayShiftTarget = nil
+          compareOverlayShiftZoom = 1.0
         }
         scaleBox.style.setProperty(
           "transform",
@@ -10040,47 +10163,6 @@ public enum ArtifactCropMode {
       }
       restoredCrops = remaining
       return removed
-    }
-
-    private func syncRestoredCrop(on canvas: FrameView) {
-      guard let vp = canvas.root.querySelector(".frame-viewport") else { return }
-      let existing = vp.querySelector(".frame-crop[data-restored='true']")
-      guard mayCrop(canvas.serviceID), let box = restoredCrop(for: canvas.serviceID) else {
-        if let existing {
-          existing.remove()
-          existing.forgetIfDetached()
-        }
-        return
-      }
-      guard let placement = canvas.placement, placement.width > 0, placement.height > 0, placement.zoom > 0 else {
-        existing?.setAttribute(.hidden, "")
-        return
-      }
-      let overlay: DOM.Element
-      if let existing {
-        overlay = existing
-      } else {
-        overlay = document.createElement(.div)
-        overlay.className = "frame-crop"
-        overlay.setAttribute("aria-hidden", "true")
-        overlay.setAttribute(data("restored"), "true")
-        for corner in ["nw", "ne", "sw", "se"] {
-          let handle = document.createElement(.div)
-          handle.className = "frame-crop-handle"
-          handle.setAttribute(data("corner"), corner)
-          overlay.appendChild(handle)
-        }
-        vp.appendChild(overlay)
-      }
-      let pxX = Double(box.x) / 1000.0 * placement.width
-      let pxY = Double(box.y) / 1000.0 * placement.height
-      let pxW = Double(box.w) / 1000.0 * placement.width
-      let pxH = Double(box.h) / 1000.0 * placement.height
-      overlay.removeAttribute(.hidden)
-      overlay.style.setProperty("left", stringJoin([doubleToString(placement.panX + pxX * placement.zoom), "px"], separator: ""))
-      overlay.style.setProperty("top", stringJoin([doubleToString(placement.panY + pxY * placement.zoom), "px"], separator: ""))
-      overlay.style.setProperty("width", stringJoin([doubleToString(pxW * placement.zoom), "px"], separator: ""))
-      overlay.style.setProperty("height", stringJoin([doubleToString(pxH * placement.zoom), "px"], separator: ""))
     }
 
     private func updateUI() {
@@ -10148,7 +10230,7 @@ public enum ArtifactCropMode {
       let host = stringTrim(root.dataset["printed-page"] ?? "")
       if count == 1, !stringIsEmpty(host) { return [host] }
       for (position, pane) in parsePanes.enumerated() {
-        let service = pane.dataset["service-id"] ?? ""
+        let service = drawnServiceID(of: pane)
         let pageIdx = ArtifactPageInput.parseNonNegativeIndex(pane.dataset["page-index"] ?? "")
         let occ = ArtifactPageInput.parseNonNegativeIndex(pane.getAttribute(data("service-occurrence")) ?? "")
         let identity = ArtifactPaneMatcher.PaneIdentity(
@@ -10156,7 +10238,7 @@ public enum ArtifactCropMode {
         var seenForService = 0
         if !stringIsEmpty(service) {
           for earlier in 0..<position
-          where stringEquals(parsePanes[earlier].dataset["service-id"] ?? "", service) {
+          where stringEquals(drawnServiceID(of: parsePanes[earlier]), service) {
             seenForService += 1
           }
         }
@@ -10358,8 +10440,9 @@ public enum ArtifactCropMode {
           trapFillsWindowTab(e)
           return
         }
-        // Ignore modified shortcuts (Cmd/Ctrl/Alt + Arrow for browser history or word jump).
-        if e.metaKey || e.ctrlKey || e.altKey { return }
+        // Ignore modified shortcuts (Cmd/Ctrl/Alt/Shift + Arrow for browser history,
+        // word jump, or selection extension) and non-arrow keys.
+        guard stringEquals(e.key, "ArrowLeft") || stringEquals(e.key, "ArrowRight") else { return }
         if !fillsWindow && !isRootFullscreen {
           if externalModal || document.fullscreenElement != nil { return }
           if let activeFills = document.querySelector(".artifact-view[data-fills-window='true']"),
@@ -10368,16 +10451,38 @@ public enum ArtifactCropMode {
             return
           }
         }
-        // An arrow typed in a field moves its caret, never the pages: a
-        // form may hold a viewer among its fields.
-        // (Text typed in is `plaintext-only`: a quote's pane, a page's code.)
-        if let _ = e.target?.closest("input, textarea, select, [contenteditable='true'], [contenteditable='plaintext-only']") {
-          return
-        }
-        // A focused pane's arrows pan it, as its own keys do.
-        if let target = e.target, let pane = target.closest(".artifact-markup, .artifact-compare-parse, .frame-viewport"), pane.id == target.id {
-          return
-        }
+        let inEditableControl =
+          e.target?.closest("input, textarea, select, [contenteditable='true'], [contenteditable='plaintext-only']") != nil
+        let targetPane = e.target?.closest(".artifact-markup, .artifact-compare-parse, .frame-viewport")
+        let targetIsPane = if let target = e.target, let pane = targetPane { pane.id == target.id } else { false }
+        let targetInsidePane = targetPane != nil
+        let targetIsInteractiveInPane: Bool = {
+          guard let target = e.target, let pane = targetPane,
+            let interactive = target.closest(
+              "a[href], button, summary, [role='button'], [role='link'], [tabindex], .code-code, .tei-word, [data-gloss-element]")
+          else { return false }
+          return interactive.id != pane.id
+        }()
+        let hasExpandedSelectionInPane: Bool = {
+          guard let selection = window.getSelection(), !selection.isCollapsed else { return false }
+          for pane in [parsePane, compareParsePane].compactMap({ $0 }) {
+            if let anchor = selection.anchorNode, pane.contains(anchor) { return true }
+            if let focus = selection.focusNode, pane.contains(focus) { return true }
+          }
+          return false
+        }()
+        guard ArtifactPageInput.shouldHandlePageTurnKey(
+          key: e.key,
+          metaKey: e.metaKey,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+          inEditableControl: inEditableControl,
+          targetIsPane: targetIsPane,
+          targetInsidePane: targetInsidePane,
+          targetIsInteractiveInPane: targetIsInteractiveInPane,
+          hasExpandedSelectionInPane: hasExpandedSelectionInPane)
+        else { return }
         // Scope page-turn arrows to the active viewer: never react to arrow
         // keys originating from unrelated controls elsewhere on the page, even
         // when only one viewer exists.
@@ -10713,6 +10818,12 @@ public enum ArtifactCropMode {
       fullscreenButton?.setAttribute("aria-label", entered ? "Exit full screen" : "Enter full screen")
     }
 
+    private func drawnServiceID(of pane: DOM.Element) -> String {
+      ArtifactPaneMatcher.drawnServiceID(
+        drawnAttribute: pane.getAttribute(data("drawn-service-id")),
+        serviceAttribute: pane.getAttribute(data("service-id")))
+    }
+
     /// Where an image service sits among the pages, honoring occurrence order
     /// when a service repeats across canvases.
     private func frameIndex(ofService service: String, occurrence: Int? = nil) -> Int? {
@@ -10724,7 +10835,7 @@ public enum ArtifactCropMode {
       guard serviceIDs.isEmpty else { return nil }
       let wanted = occurrence ?? 0
       var seen = 0
-      for (position, pane) in parsePanes.enumerated() where stringEquals(pane.dataset["service-id"] ?? "", service) {
+      for (position, pane) in parsePanes.enumerated() where stringEquals(drawnServiceID(of: pane), service) {
         if seen == wanted {
           return windowed ? (ArtifactPageInput.parseNonNegativeIndex(pane.dataset["page-index"] ?? "") ?? position) : position
         }
@@ -10737,7 +10848,7 @@ public enum ArtifactCropMode {
       panes.enumerated().map { position, pane in
         ArtifactPaneMatcher.PaneIdentity(
           position: position,
-          serviceID: pane.dataset["service-id"] ?? "",
+          serviceID: drawnServiceID(of: pane),
           pageIndex: ArtifactPageInput.parseNonNegativeIndex(pane.dataset["page-index"] ?? ""),
           occurrence: ArtifactPageInput.parseNonNegativeIndex(pane.getAttribute(data("service-occurrence")) ?? ""))
       }
@@ -10765,6 +10876,8 @@ public enum ArtifactCropMode {
         if frameToggle != nil { reflectFrameShown() }
         return
       }
+      self.wordLinks = nil
+      self.compareWordLinks = nil
       if parseFollowsFrame {
         let frames = parseFrames
         let shown = frames.isEmpty || frames.contains(safeIndex + 1)
@@ -10772,36 +10885,32 @@ public enum ArtifactCropMode {
           if case .none = pane.getAttribute(data("drawn-service-id")) {
             pane.setAttribute(data("drawn-service-id"), pane.getAttribute(data("service-id")) ?? "")
           }
-          pane.setAttribute(data("service-id"), service)
+          if !stringIsEmpty(service) {
+            pane.setAttribute(data("service-id"), service)
+          }
           pane.setAttribute(data("active"), shown ? "true" : "false")
         }
         parsePane?.removeAttribute(data("missing-parse"))
         root.removeAttribute(data("unmatched-canvas"))
         root.setAttribute(data("markup-shown"), shown ? "true" : "false")
-        root.dispatchEvent(CustomEvent(type: "artifact-canvas-change", detail: service))
-        reflectPageParse()
-        applyZoom(about: nil)
-        scheduleZoom()
-        return
-      }
-      self.wordLinks = nil
-      self.compareWordLinks = nil
-      let matchedPosition = ArtifactPaneMatcher.matchPane(
-        targetIndex: safeIndex,
-        targetService: service,
-        serviceIDs: serviceIDs,
-        panes: paneIdentities(of: panes),
-        windowed: windowed)
-      for (position, pane) in panes.enumerated() {
-        pane.setAttribute(data("active"), matchedPosition == position ? "true" : "false")
-      }
-      if matchedPosition == nil {
-        parsePane?.setAttribute(data("missing-parse"), "true")
-        root.setAttribute(data("unmatched-canvas"), "true")
-        root.dispatchEvent(CustomEvent(type: "artifact-parse-unmatched", detail: service))
       } else {
-        parsePane?.removeAttribute(data("missing-parse"))
-        root.removeAttribute(data("unmatched-canvas"))
+        let matchedPosition = ArtifactPaneMatcher.matchPane(
+          targetIndex: safeIndex,
+          targetService: service,
+          serviceIDs: serviceIDs,
+          panes: paneIdentities(of: panes),
+          windowed: windowed)
+        for (position, pane) in panes.enumerated() {
+          pane.setAttribute(data("active"), matchedPosition == position ? "true" : "false")
+        }
+        if matchedPosition == nil {
+          parsePane?.setAttribute(data("missing-parse"), "true")
+          root.setAttribute(data("unmatched-canvas"), "true")
+          root.dispatchEvent(CustomEvent(type: "artifact-parse-unmatched", detail: service))
+        } else {
+          parsePane?.removeAttribute(data("missing-parse"))
+          root.removeAttribute(data("unmatched-canvas"))
+        }
       }
       // Whoever drew the markup may have work to do when it changes—syntax
       // coloring a page of markup, say, which is worth doing for the page on
@@ -11678,7 +11787,7 @@ public enum ArtifactCropMode {
       }
       func extractGroup(
         in rootEl: DOM.Element, box: DOM.Rect, scale: Double, excludeColumns: Bool = false
-      ) -> (rows: [StructureRow], sigs: [String], isVertical: Bool) {
+      ) -> (rows: [StructureRow], sigs: [String], axis: InkExtent.WritingAxis) {
         let axis = writingAxis(of: rootEl)
         struct Piece {
           let inlinePos: Double
@@ -11706,7 +11815,7 @@ public enum ArtifactCropMode {
         for spacer in rootEl.querySelectorAll(".tei-run-space") {
           guard budget.charge(1) else {
             parseDiffUnavailable = true
-            return ([], [], axis.isVertical)
+            return ([], [], axis)
           }
           if excludeColumns, case .some = spacer.closest(".tei-column") { continue }
           if case .some = spacer.closest(".tei-drop-initial") { continue }
@@ -11721,7 +11830,7 @@ public enum ArtifactCropMode {
         while let next = walker.nextNode() {
           guard budget.charge(1) else {
             parseDiffUnavailable = true
-            return ([], [], axis.isVertical)
+            return ([], [], axis)
           }
           guard let node = next as? DOM.Text, let parent = node.parentElement else { continue }
           if excludeColumns, case .some = parent.closest(".tei-column") { continue }
@@ -11787,7 +11896,7 @@ public enum ArtifactCropMode {
         }
         guard items.count <= 1 || budget.charge(items.count * max(1, items.count.bitWidth - items.count.leadingZeroBitCount)) else {
           parseDiffUnavailable = true
-          return ([], [], axis.isVertical)
+          return ([], [], axis)
         }
         // Strict transitive total order before tolerance-based grouping.
         if axis.isVertical {
@@ -11822,7 +11931,7 @@ public enum ArtifactCropMode {
         if !spaces.isEmpty && !grouped.isEmpty {
           guard budget.charge(spaces.count) else {
             parseDiffUnavailable = true
-            return ([], [], axis.isVertical)
+            return ([], [], axis)
           }
           if axis.isVertical {
             let rtl = axis.isRightToLeftColumns
@@ -11851,7 +11960,7 @@ public enum ArtifactCropMode {
               while pos < orderedIndices.count {
                 guard budget.charge(1) else {
                   parseDiffUnavailable = true
-                  return ([], [], axis.isVertical)
+                  return ([], [], axis)
                 }
                 let rowIndex = orderedIndices[pos]
                 let b = grouped[rowIndex].box
@@ -11876,7 +11985,7 @@ public enum ArtifactCropMode {
               while i < grouped.count {
                 guard budget.charge(1) else {
                   parseDiffUnavailable = true
-                  return ([], [], axis.isVertical)
+                  return ([], [], axis)
                 }
                 let b = grouped[i].box
                 if b.top > sp.midY { break }
@@ -11942,7 +12051,7 @@ public enum ArtifactCropMode {
           }
           sigs.append(stringJoin(parts, separator: "\u{1E}"))
         }
-        return (rows, sigs, axis.isVertical)
+        return (rows, sigs, axis)
       }
 
       struct VisualBox {
@@ -12063,20 +12172,22 @@ public enum ArtifactCropMode {
 
       func compareGroup(propRoot: DOM.Element?, prevRoot: DOM.Element?, excludeColumns: Bool = false) {
         guard !parseDiffUnavailable else { return }
-        let prop: (rows: [StructureRow], sigs: [String], isVertical: Bool) = propRoot.map {
+        let prop: (rows: [StructureRow], sigs: [String], axis: InkExtent.WritingAxis) = propRoot.map {
           extractGroup(in: $0, box: propBox, scale: propScale, excludeColumns: excludeColumns)
-        } ?? ([], [], false)
+        } ?? ([], [], .horizontal)
         guard !parseDiffUnavailable else { return }
-        let prevRaw: (rows: [StructureRow], sigs: [String], isVertical: Bool) = {
-          guard let prevRoot, let pb = prevBoxOpt else { return ([], [], false) }
+        let prevRaw: (rows: [StructureRow], sigs: [String], axis: InkExtent.WritingAxis) = {
+          guard let prevRoot, let pb = prevBoxOpt else { return ([], [], prop.axis) }
           return extractGroup(in: prevRoot, box: pb, scale: prevScale, excludeColumns: excludeColumns)
         }()
         guard !parseDiffUnavailable else { return }
-        let prevMapped = prevRaw.rows.map { mapPrev($0, vertical: prevRaw.isVertical) }
+        let prevMapped = prevRaw.rows.map { mapPrev($0, vertical: prevRaw.axis.isVertical) }
+        let pairAxis = propRoot != nil ? prop.axis : prevRaw.axis
         guard let cellCost = StructurePairing.requiredCells(
           editionCount: prop.rows.count, scanCount: prevMapped.count),
           budget.charge(cellCost),
-          let matches = StructurePairing.pair(edition: prop.rows, scan: prevMapped, leading: leading)
+          let matches = ArtifactComparison.pairRows(
+            edition: prop.rows, scan: prevMapped, leading: leading, axis: pairAxis)
         else {
           parseDiffUnavailable = true
           return
@@ -13318,6 +13429,7 @@ public enum ArtifactCropMode {
       cancelHardFlip()
       clearCorrespondence()
       cancelPaneGestures()
+      xmlHandoff(false)
       if !overlayOn {
         let current = activePageKey
         if let preserved = preservedSnapshot {
@@ -13400,6 +13512,7 @@ public enum ArtifactCropMode {
       cancelHardFlip()
       clearCorrespondence()
       cancelPaneGestures()
+      xmlHandoff(false)
       overlayMotion += 1
       overlayLeaving = false
       overlayZoomBegan = 0
@@ -13885,7 +13998,9 @@ public enum ArtifactCropMode {
           if case .none = pane.getAttribute(data("drawn-service-id")) {
             pane.setAttribute(data("drawn-service-id"), pane.getAttribute(data("service-id")) ?? "")
           }
-          pane.setAttribute(data("service-id"), service)
+          if !stringIsEmpty(service) {
+            pane.setAttribute(data("service-id"), service)
+          }
           pane.setAttribute(data("active"), shown ? "true" : "false")
         }
         return
@@ -14241,6 +14356,7 @@ public enum ArtifactCropMode {
         let box = pane.getBoundingClientRect()
       else { return }
       let key = event.key
+      if event.shiftKey && stringStartsWith(key, "Arrow") { return }
       let middle = (box.width / 2, box.height / 2)
       if frameDiffOverlayActive {
         guard compareOverlayRests else { return }

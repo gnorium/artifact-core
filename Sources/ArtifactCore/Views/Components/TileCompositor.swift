@@ -335,6 +335,11 @@
       guard showing else { return }
       unobserveDeferredHosts()
       waitingOnDeferredCopy = nil
+      if changeTimer >= 0 {
+        window.clearTimeout(changeTimer)
+        changeTimer = -1
+      }
+      changeAt = -1
       dropTiles { _ in true }
       copyKeys = []
       queue = []
@@ -916,12 +921,21 @@
       tile.errorListener = -1
     }
 
-    /// The view asked again when the host's next wait is over (a breaker's
-    /// cool-down, a width left alone), so a view at rest recovers too.
+    /// The view asked again when the soonest wait across the active host and
+    /// any observed deferred hosts is over (a breaker's cool-down, a width left
+    /// alone), so a view at rest recovers without starving behind a probing or
+    /// slower host.
     private func scheduleChange() {
-      guard showing, let health else { return }
+      guard showing else { return }
       let now = ImageServices.now
-      guard let then = health.nextChange(now: now) else { return }
+      var observedHosts: [HostHealth] = []
+      observedHosts.reserveCapacity(deferredHealthListeners.count)
+      for entry in deferredHealthListeners {
+        observedHosts.append(entry.host)
+      }
+      guard let then = HostHealth.soonestChange(primary: health, additional: observedHosts, now: now) else {
+        return
+      }
       if changeTimer >= 0 {
         guard then < changeAt else { return }
         window.clearTimeout(changeTimer)
@@ -930,7 +944,13 @@
       changeTimer = window.setTimeout(HostHealth.clampedDelay(then - now)) { [self] in
         changeTimer = -1
         changeAt = -1
-        if drawsService { flush() } else { pump() }
+        if drawsService {
+          flush()
+        } else if case .some = waitingOnDeferredCopy {
+          hostDidTransition()
+        } else {
+          pump()
+        }
       }
     }
 
