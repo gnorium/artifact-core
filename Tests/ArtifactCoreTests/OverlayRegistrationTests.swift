@@ -365,4 +365,34 @@ final class OverlayRegistrationTests: XCTestCase {
       OverlayRegistration.agreeing(laid.matches, edition: edition, scan: here, leading: leading),
       OverlayRegistration.agreeing(low, edition: edition, scan: lowered(lower), leading: leading) + 20)
   }
+
+  func testLaidAxesScaleVerticalSpansAndAnchorVerticalRLAndHorizontalRTLToRight() {
+    // 1000x1000 scan, text block zone 100..500 in X (across = 400), 100..900 in Y (down = 800).
+    let zone = [100.0, 100.0, 500.0, 100.0, 500.0, 900.0, 100.0, 900.0]
+    let size = (width: 1000.0, height: 1000.0)
+    // Rendered box: width = 300 (x: 50..350), height = 400 (y: 20..420).
+    let box = [50.0, 20.0, 350.0, 420.0]
+
+    // Vertical-RL spanning: scale = (420 - 20) / 800 = 0.5 -> width = 400 * 0.5 = 200, anchored right -> x: 150..350.
+    let vRL = OverlayRegistration.laid(
+      box, zone: zone, size: size, spans: true, typeScale: 0, anchor: .center, axis: .verticalRL)
+    XCTAssertEqual(vRL[0], 150, accuracy: 1e-9)
+    XCTAssertEqual(vRL[1], 20, accuracy: 1e-9)
+    XCTAssertEqual(vRL[2], 350, accuracy: 1e-9)
+    XCTAssertEqual(vRL[3], 420, accuracy: 1e-9)
+
+    // Vertical-LR spanning: same scale 0.5 -> width = 200, anchored left -> x: 50..250.
+    let vLR = OverlayRegistration.laid(
+      box, zone: zone, size: size, spans: true, typeScale: 0, anchor: .center, axis: .verticalLR)
+    XCTAssertEqual(vLR[0], 50, accuracy: 1e-9)
+    XCTAssertEqual(vLR[2], 250, accuracy: 1e-9)
+    XCTAssertEqual(vLR[3], 420, accuracy: 1e-9)
+
+    // Horizontal-RTL spanning with typeScale 0: scale = 300 / 400 = 0.75, anchored right -> x: 50..350, height = 600.
+    let hRTL = OverlayRegistration.laid(
+      box, zone: zone, size: size, spans: true, typeScale: 0, anchor: .left, axis: .horizontalRTL)
+    XCTAssertEqual(hRTL[0], 50, accuracy: 1e-9)
+    XCTAssertEqual(hRTL[2], 350, accuracy: 1e-9)
+    XCTAssertEqual(hRTL[3], 620, accuracy: 1e-9)
+  }
 }

@@ -37,18 +37,27 @@ final class VerticalMeasurementTests: XCTestCase {
     XCTAssertEqual(InkExtent.WritingAxis.from(cssWritingMode: "vertical-lr"), .verticalLR)
     XCTAssertEqual(InkExtent.WritingAxis.from(cssWritingMode: "sideways-rl"), .verticalRL)
     XCTAssertEqual(InkExtent.WritingAxis.from(cssWritingMode: "sideways-lr"), .verticalLR)
-    XCTAssertEqual(InkExtent.WritingAxis.from(cssWritingMode: "horizontal-tb"), .horizontal)
-    XCTAssertEqual(InkExtent.WritingAxis.from(cssWritingMode: ""), .horizontal)
+    XCTAssertEqual(InkExtent.WritingAxis.from(cssWritingMode: "horizontal-tb"), .horizontalLTR)
+    XCTAssertEqual(InkExtent.WritingAxis.from(cssWritingMode: ""), .horizontalLTR)
+    XCTAssertEqual(InkExtent.WritingAxis.from(cssWritingMode: "horizontal-tb", direction: "rtl"), .horizontalRTL)
+    XCTAssertEqual(InkExtent.WritingAxis.from(cssWritingMode: "", direction: " RTL "), .horizontalRTL)
     XCTAssertEqual(InkExtent.WritingAxis.from(cssWritingMode: "  VERTICAL-RL  "), .verticalRL)
     XCTAssertEqual(InkExtent.WritingAxis.from(cssWritingMode: "  Vertical-LR "), .verticalLR)
 
     XCTAssertTrue(InkExtent.WritingAxis.verticalRL.isVertical)
     XCTAssertTrue(InkExtent.WritingAxis.verticalLR.isVertical)
-    XCTAssertFalse(InkExtent.WritingAxis.horizontal.isVertical)
+    XCTAssertFalse(InkExtent.WritingAxis.horizontalLTR.isVertical)
+    XCTAssertFalse(InkExtent.WritingAxis.horizontalRTL.isVertical)
 
     XCTAssertTrue(InkExtent.WritingAxis.verticalRL.isRightToLeftColumns)
     XCTAssertFalse(InkExtent.WritingAxis.verticalLR.isRightToLeftColumns)
-    XCTAssertFalse(InkExtent.WritingAxis.horizontal.isRightToLeftColumns)
+    XCTAssertFalse(InkExtent.WritingAxis.horizontalLTR.isRightToLeftColumns)
+    XCTAssertFalse(InkExtent.WritingAxis.horizontalRTL.isRightToLeftColumns)
+
+    XCTAssertTrue(InkExtent.WritingAxis.horizontalRTL.isHorizontalRTL)
+    XCTAssertFalse(InkExtent.WritingAxis.horizontalLTR.isHorizontalRTL)
+    XCTAssertFalse(InkExtent.WritingAxis.verticalRL.isHorizontalRTL)
+    XCTAssertFalse(InkExtent.WritingAxis.verticalLR.isHorizontalRTL)
   }
 
   // MARK: - 2. Single-column vertical text preserves all intermediate glyphs
@@ -69,7 +78,7 @@ final class VerticalMeasurementTests: XCTestCase {
     // satisfy horizontal isSingleLine, which caused the original character drop).
     XCTAssertTrue(InkExtent.isSingleLine(rects, axis: .verticalRL))
     XCTAssertTrue(InkExtent.isSingleLine(rects, axis: .verticalLR))
-    XCTAssertFalse(InkExtent.isSingleLine(rects, axis: .horizontal))
+    XCTAssertFalse(InkExtent.isSingleLine(rects, axis: .horizontalLTR))
     XCTAssertFalse(InkExtent.isSingleLine([], axis: .verticalRL))
 
     let (bytes, glyphs) = Self.glyphTuples(for: text, rects: rects)
@@ -98,7 +107,7 @@ final class VerticalMeasurementTests: XCTestCase {
     // Vertical isSingleLine detects 2 columns; horizontal Y-overlap would
     // mistakenly classify them as a single line.
     XCTAssertFalse(InkExtent.isSingleLine([col1Client, col2Client], axis: .verticalRL))
-    XCTAssertTrue(InkExtent.isSingleLine([col1Client, col2Client], axis: .horizontal))
+    XCTAssertTrue(InkExtent.isSingleLine([col1Client, col2Client], axis: .horizontalLTR))
 
     let glyphRects = [
       InkExtent.MeasuredRect(left: 200, top: 10, right: 220, bottom: 30),
@@ -128,7 +137,7 @@ final class VerticalMeasurementTests: XCTestCase {
       InkExtent.MeasuredRect(left: 20, top: 44, right: 30, bottom: 60),
     ]
     let (hBytes, hGlyphs) = Self.glyphTuples(for: "abcd", rects: horizRects)
-    let hRuns = InkExtent.groupGlyphs(hGlyphs, axis: .horizontal)
+    let hRuns = InkExtent.groupGlyphs(hGlyphs, axis: .horizontalLTR)
     XCTAssertEqual(hRuns.count, 2)
     XCTAssertEqual(String(decoding: hBytes[hRuns[0].from..<hRuns[0].to], as: UTF8.self), "ab")
     XCTAssertEqual(String(decoding: hBytes[hRuns[1].from..<hRuns[1].to], as: UTF8.self), "cd")
@@ -248,5 +257,42 @@ final class VerticalMeasurementTests: XCTestCase {
     XCTAssertEqual(lrColumns[0].left, 120)
     XCTAssertEqual(lrColumns[1].left, 160)
     XCTAssertEqual(lrColumns[2].left, 200)
+  }
+
+  // MARK: - 5. Grapheme clusters & complex shaping detection
+
+  func testGraphemeClustersKeepCombiningMarksConjunctsAndZWJIntact() {
+    // Decomposed Latin e + combining acute + plain x: 2 clusters, not 3 scalars.
+    let decomposed = "e\u{0301}x"
+    let decomposedClusters = InkExtent.graphemeClusters(in: decomposed)
+    XCTAssertEqual(decomposedClusters.count, 2)
+    let decomposedBytes = Array(decomposed.utf8)
+    XCTAssertEqual(String(decoding: decomposedBytes[decomposedClusters[0].from..<decomposedClusters[0].to], as: UTF8.self), "e\u{0301}")
+    XCTAssertEqual(String(decoding: decomposedBytes[decomposedClusters[1].from..<decomposedClusters[1].to], as: UTF8.self), "x")
+
+    // Devanagari virama conjunct क्ष (क + ् + ष) forms one cluster.
+    let conjunct = "\u{0915}\u{094D}\u{0937}"
+    let conjunctClusters = InkExtent.graphemeClusters(in: conjunct)
+    XCTAssertEqual(conjunctClusters.count, 1)
+
+    // Arabic base + harakat stays one cluster per letter.
+    let arabic = "س\u{064E}ل\u{064E}"
+    let arabicClusters = InkExtent.graphemeClusters(in: arabic)
+    XCTAssertEqual(arabicClusters.count, 2)
+
+    // Spaces separate clusters without being emitted.
+    let spaced = "a\u{0300} b"
+    XCTAssertEqual(InkExtent.graphemeClusters(in: spaced).count, 2)
+  }
+
+  func testRequiresComplexShapingFlagsComplexScriptsAndPreservesPlainLatinAndCJK() {
+    XCTAssertFalse(BidiRunMeasurement.requiresComplexShaping(Array("Hello, world! 1603".utf8)))
+    XCTAssertFalse(BidiRunMeasurement.requiresComplexShaping(Array("天地玄黄".utf8)))
+    XCTAssertTrue(BidiRunMeasurement.requiresComplexShaping(Array("مرحبا".utf8)))
+    XCTAssertTrue(BidiRunMeasurement.requiresComplexShaping(Array("שלום".utf8)))
+    XCTAssertTrue(BidiRunMeasurement.requiresComplexShaping(Array("नमस्ते".utf8)))
+    XCTAssertTrue(BidiRunMeasurement.requiresComplexShaping(Array("ภาษาไทย".utf8)))
+    XCTAssertTrue(BidiRunMeasurement.requiresComplexShaping(Array("ᠮᠠᠨᠵᡠ".utf8)))
+    XCTAssertTrue(BidiRunMeasurement.requiresComplexShaping(Array("e\u{0301}".utf8)))
   }
 }

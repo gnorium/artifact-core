@@ -843,7 +843,7 @@ import EmbeddedSwiftUtilities
       // Raw at the footer's start, the pager and fullscreen at its end:
       // on wide readers the mode toggles sit inline (`display: contents` on
       // `.artifact-footer-menu` and `.artifact-footer-start-inner`); on narrow
-      // readers (< 504px container) `.artifact-footer-overflow-btn` animates
+      // readers (< 624px container) `.artifact-footer-overflow-btn` animates
       // a compact icon-only second footer row above the pager via CSS Grid
       // `0fr -> 1fr` inside `.artifact-footer-layout` (a descendant of the
       // container so the `@container` rule applies cleanly from frame 0).
@@ -883,7 +883,7 @@ import EmbeddedSwiftUtilities
       selector("& .artifact-footer-layout > *") {
         flexShrink(0)
       }
-      container("artifact-footer (max-width: 503.98px)") {
+      container("artifact-footer (max-width: 623.98px)") {
         descendant(".artifact-footer-layout") {
           flexWrap(.wrap)
           rowGap(px(0))
@@ -1349,14 +1349,16 @@ import EmbeddedSwiftUtilities
       }
       // Vertical-script quote and page layers expand horizontally across
       // columns even under Reflow; keep `[data-layer]` unconstrained so
-      // `.artifact-markup` scrolls on both axes without clipping columns.
+      // `.artifact-markup` and `.artifact-compare-parse` scroll on both axes
+      // without clipping columns.
       selector(
-        "& .artifact-markup [data-layer][style*='writing-mode: vertical']",
-        "& .artifact-markup [data-layer][style*='writing-mode:vertical']",
-        "& .artifact-markup [data-layer][data-writing-mode^='vertical']",
-        "& .artifact-markup [data-layer]:has([style*='writing-mode: vertical'])",
-        "& .artifact-markup [data-layer]:has([style*='writing-mode:vertical'])",
-        "& .artifact-markup [data-layer]:has([data-writing-mode^='vertical'])"
+        "& :is(.artifact-markup, .artifact-compare-parse) .tei-view[data-writing-mode^='vertical'] [data-layer='rendering']",
+        "& :is(.artifact-markup, .artifact-compare-parse) [data-layer][style*='writing-mode: vertical']",
+        "& :is(.artifact-markup, .artifact-compare-parse) [data-layer][style*='writing-mode:vertical']",
+        "& :is(.artifact-markup, .artifact-compare-parse) [data-layer][data-writing-mode^='vertical']",
+        "& :is(.artifact-markup, .artifact-compare-parse) [data-layer]:has([style*='writing-mode: vertical'])",
+        "& :is(.artifact-markup, .artifact-compare-parse) [data-layer]:has([style*='writing-mode:vertical'])",
+        "& :is(.artifact-markup, .artifact-compare-parse) [data-layer]:has([data-writing-mode^='vertical'])"
       ) {
         width(.maxContent).important()
         maxWidth(.none).important()
@@ -2518,6 +2520,213 @@ internal struct ArtifactNavigationTarget: Sendable {
   }
 }
 
+/// Pure, WASM-safe navigation state separating unresolved requested targets and
+/// saved canvas positions from provisional parse-only fallback state.
+internal struct ArtifactNavigationState: Sendable {
+  enum Source: Sendable, Equatable {
+    case initial
+    case programmatic
+    case manual
+  }
+
+  enum PageAuthority: Sendable, Equatable {
+    case unloaded
+    case provisional
+    case authoritative
+  }
+
+  enum MismatchBehavior: Sendable, Equatable {
+    case ignore
+    case fallbackInBoundsIndex
+    case clampCanvasIndex
+  }
+
+  struct Request: Sendable {
+    var target: ArtifactNavigationTarget
+    var source: Source
+    var mismatch: MismatchBehavior
+  }
+
+  enum ImmediateAction: Sendable, Equatable {
+    case load(index: Int, persist: Bool)
+    case loadProvisional(index: Int)
+    case deferUntilReady(displayIndex: Int?)
+    case ignore
+  }
+
+  var initialTarget: ArtifactNavigationTarget?
+  var pendingRequest: Request?
+  var savedIndex: Int
+  var authority: PageAuthority = .unloaded
+  var hasExplicitUserNavigation = false
+  var requestedIndex: Int?
+
+  init(
+    startService: String = "",
+    startOccurrence: Int? = nil,
+    startCanvas: Int? = nil,
+    savedIndex: Int = 0
+  ) {
+    let cleanSaved = max(0, savedIndex)
+    self.savedIndex = cleanSaved
+    if !stringIsEmpty(startService) || startCanvas != nil {
+      let target = ArtifactNavigationTarget(
+        serviceID: startService, occurrence: startOccurrence, canvasIndex: startCanvas)
+      self.initialTarget = target
+      self.pendingRequest = Request(target: target, source: .initial, mismatch: .clampCanvasIndex)
+      self.requestedIndex = startCanvas.map { max(0, $0) }
+    } else {
+      self.initialTarget = nil
+      self.pendingRequest = nil
+      self.requestedIndex = cleanSaved
+    }
+  }
+
+  func displayIndex(currentFrameIndex: Int) -> Int {
+    if authority != .authoritative, let req = requestedIndex {
+      return min(max(0, req), Int.max - 1)
+    }
+    return min(max(0, currentFrameIndex), Int.max - 1)
+  }
+
+  mutating func request(
+    _ target: ArtifactNavigationTarget,
+    source: Source,
+    mismatch: MismatchBehavior,
+    serviceIDs: [String],
+    pagesInitialized: Bool,
+    manifestPending: Bool,
+    parseFollowsFrame: Bool
+  ) -> ImmediateAction {
+    if source == .manual {
+      hasExplicitUserNavigation = true
+    }
+    let req = Request(target: target, source: source, mismatch: mismatch)
+    let isSettled = pagesInitialized && !serviceIDs.isEmpty && !manifestPending
+
+    if isSettled {
+      if let resolved = Self.resolve(req, in: serviceIDs) {
+        pendingRequest = nil
+        if authority == .authoritative || !parseFollowsFrame || source == .manual {
+          initialTarget = nil
+        }
+        requestedIndex = resolved
+        let persist = authority == .authoritative || !parseFollowsFrame
+        return .load(index: resolved, persist: persist)
+      }
+      if source == .manual {
+        pendingRequest = nil
+      }
+      return .ignore
+    }
+
+    pendingRequest = req
+    if let idx = target.canvasIndex {
+      requestedIndex = min(max(0, idx), Int.max - 1)
+    }
+    if source == .manual, authority == .provisional, !parseFollowsFrame,
+      !serviceIDs.isEmpty, let idx = target.canvasIndex, idx >= 0, idx < serviceIDs.count
+    {
+      let service = serviceIDs[idx]
+      if !stringIsEmpty(service) && stringIsEmpty(target.serviceID) {
+        let occ = ArtifactPaneMatcher.occurrenceOf(service: service, atIndex: idx, in: serviceIDs)
+        pendingRequest = Request(
+          target: ArtifactNavigationTarget(
+            serviceID: service, occurrence: occ, canvasIndex: idx,
+            requestedAtGeneration: target.requestedAtGeneration),
+          source: .manual,
+          mismatch: mismatch)
+      }
+      return .loadProvisional(index: idx)
+    }
+    return .deferUntilReady(displayIndex: source == .manual ? requestedIndex : nil)
+  }
+
+  mutating func prepareForAuthoritativeReload(
+    currentFrameIndex: Int, serviceIDs: [String], pagesInitialized: Bool
+  ) {
+    guard authority == .authoritative, pagesInitialized, case .none = pendingRequest else { return }
+    guard currentFrameIndex >= 0, currentFrameIndex < serviceIDs.count else { return }
+    let service = serviceIDs[currentFrameIndex]
+    let target: ArtifactNavigationTarget
+    if !stringIsEmpty(service) {
+      let occ = ArtifactPaneMatcher.occurrenceOf(
+        service: service, atIndex: currentFrameIndex, in: serviceIDs)
+      target = ArtifactNavigationTarget(
+        serviceID: service, occurrence: occ, canvasIndex: currentFrameIndex)
+    } else {
+      target = ArtifactNavigationTarget(serviceID: "", canvasIndex: currentFrameIndex)
+    }
+    pendingRequest = Request(target: target, source: .initial, mismatch: .clampCanvasIndex)
+  }
+
+  mutating func resolveOpen(
+    in serviceIDs: [String],
+    authoritative: Bool,
+    manifestSettled: Bool,
+    parseFollowsFrame: Bool
+  ) -> (index: Int, persist: Bool)? {
+    guard !serviceIDs.isEmpty else { return nil }
+    authority = authoritative ? .authoritative : .provisional
+    let shouldConsume = authoritative || (manifestSettled && !parseFollowsFrame)
+    let shouldPersist = authoritative || (manifestSettled && !parseFollowsFrame)
+
+    let resolvedIndex: Int
+    if let pending = pendingRequest {
+      if let matched = Self.resolve(pending, in: serviceIDs) {
+        resolvedIndex = matched
+      } else if let idx = pending.target.canvasIndex {
+        resolvedIndex = max(0, min(idx, serviceIDs.count - 1))
+      } else {
+        resolvedIndex = max(0, min(savedIndex, serviceIDs.count - 1))
+      }
+      if shouldConsume {
+        pendingRequest = nil
+        initialTarget = nil
+      }
+    } else if let initial = initialTarget {
+      if let matched = ArtifactPaneMatcher.resolveNavigationTarget(initial, in: serviceIDs) {
+        resolvedIndex = matched
+      } else if let idx = initial.canvasIndex {
+        resolvedIndex = max(0, min(idx, serviceIDs.count - 1))
+      } else {
+        resolvedIndex = max(0, min(savedIndex, serviceIDs.count - 1))
+      }
+      if shouldConsume {
+        initialTarget = nil
+      }
+    } else {
+      resolvedIndex = max(0, min(savedIndex, serviceIDs.count - 1))
+    }
+
+    if shouldConsume || manifestSettled {
+      requestedIndex = resolvedIndex
+    }
+    return (index: resolvedIndex, persist: shouldPersist)
+  }
+
+  private static func resolve(_ req: Request, in serviceIDs: [String]) -> Int? {
+    guard !serviceIDs.isEmpty else { return nil }
+    if let exact = ArtifactPaneMatcher.resolveNavigationTarget(req.target, in: serviceIDs) {
+      return exact
+    }
+    switch req.mismatch {
+    case .ignore:
+      return nil
+    case .fallbackInBoundsIndex:
+      if let idx = req.target.canvasIndex, idx >= 0, idx < serviceIDs.count {
+        return idx
+      }
+      return nil
+    case .clampCanvasIndex:
+      if let idx = req.target.canvasIndex {
+        return max(0, min(idx, serviceIDs.count - 1))
+      }
+      return nil
+    }
+  }
+}
+
 /// A refused native request may start the fallback once, while that
 /// request still owns the transition. Both panes share one snapshot.
 struct ArtifactFullscreenTransition {
@@ -2610,7 +2819,7 @@ struct ArtifactFindHighlightsPayload {
 /// explicit page index or `(serviceID, occurrence)` and permits positional
 /// fallback ONLY when pane identity is genuinely absent.
 internal enum ArtifactPaneMatcher {
-  struct PaneIdentity {
+  struct PaneIdentity: Sendable {
     let position: Int
     let serviceID: String
     let pageIndex: Int?
@@ -2729,6 +2938,160 @@ internal enum ArtifactPaneMatcher {
     let place = windowed ? (pane.pageIndex ?? -1) : pane.position
     return (place >= 0 && place < serviceIDs.count) ? place : nil
   }
+
+  struct PaneLabelEntry: Sendable {
+    let identity: PaneIdentity
+    let label: String
+  }
+
+  /// Whether a manifest canvas label is meaningful (non-empty and not a bare
+  /// hyphen, en-dash, or em-dash placeholder).
+  static func isMeaningfulLabel(_ raw: String) -> Bool {
+    let trimmed = stringTrim(raw)
+    return !stringIsEmpty(trimmed) && !stringEquals(trimmed, "-") && !stringEquals(trimmed, "–")
+      && !stringEquals(trimmed, "—")
+  }
+
+  /// Computes printed labels for all `count` canvases in a single O(N) pass:
+  /// indexes canvas occurrences per service ID once, then scans `panes` once
+  /// with O(1) service-occurrence counts (zero nested loops or String.hashValue).
+  static func printedLabels(
+    count: Int,
+    hostPrintedPage: String,
+    panes: [PaneLabelEntry],
+    serviceIDs: [String],
+    windowed: Bool
+  ) -> [String]? {
+    guard count > 0 else { return nil }
+    let host = stringTrim(hostPrintedPage)
+    if count == 1, !stringIsEmpty(host) { return [host] }
+
+    var serviceToCanvases = OverlayRegistration.StringIndexTable(capacity: serviceIDs.count)
+    var canvasLists: [[Int]] = []
+    for i in serviceIDs.indices {
+      let sid = serviceIDs[i]
+      guard !stringIsEmpty(sid) else { continue }
+      if let listIdx = serviceToCanvases.value(for: sid) {
+        canvasLists[listIdx].append(i)
+      } else {
+        serviceToCanvases.insert(sid, value: canvasLists.count)
+        canvasLists.append([i])
+      }
+    }
+
+    var labels = [String](repeating: "", count: count)
+    var paneServiceCounts = OverlayRegistration.StringIndexTable(capacity: panes.count)
+    var counts: [Int] = []
+
+    for entry in panes {
+      let identity = entry.identity
+      let service = identity.serviceID
+      let seenForService: Int
+      if !stringIsEmpty(service) {
+        if let countIdx = paneServiceCounts.value(for: service) {
+          seenForService = counts[countIdx]
+          counts[countIdx] = seenForService + 1
+        } else {
+          seenForService = 0
+          paneServiceCounts.insert(service, value: counts.count)
+          counts.append(1)
+        }
+      } else {
+        seenForService = 0
+      }
+
+      let place: Int?
+      if let pageIndex = identity.pageIndex {
+        if pageIndex >= 0, pageIndex < serviceIDs.count,
+          stringIsEmpty(service) || stringIsEmpty(serviceIDs[pageIndex])
+            || stringEquals(serviceIDs[pageIndex], service)
+        {
+          place = pageIndex
+        } else {
+          place = nil
+        }
+      } else if !stringIsEmpty(service) {
+        let wantedOcc = identity.occurrence ?? seenForService
+        if let listIdx = serviceToCanvases.value(for: service),
+          wantedOcc >= 0, wantedOcc < canvasLists[listIdx].count
+        {
+          place = canvasLists[listIdx][wantedOcc]
+        } else {
+          place = nil
+        }
+      } else {
+        let fallbackPlace = windowed ? -1 : identity.position
+        place = (fallbackPlace >= 0 && fallbackPlace < serviceIDs.count) ? fallbackPlace : nil
+      }
+
+      guard let resolved = place, resolved >= 0, resolved < count else { continue }
+      labels[resolved] = stringTrim(entry.label)
+    }
+
+    return labels.allSatisfy({ !stringIsEmpty($0) }) ? labels : nil
+  }
+
+  /// Resolves the complete label vector for `serviceIDs` once (manifest labels
+  /// when every canvas has a meaningful one; else complete printed pane labels
+  /// via lazy `fetchPanes`; else empty strings for text-only viewers without a
+  /// manifest URL, or 1-based ordinals).
+  static func resolveFrameLabels(
+    serviceIDs: [String],
+    frameLabels: [String],
+    manifestURL: String,
+    hostPrintedPage: String,
+    windowed: Bool,
+    fetchPanes: () -> [PaneLabelEntry]
+  ) -> [String] {
+    let count = serviceIDs.count
+    guard count > 0 else { return [] }
+    if frameLabels.count >= count {
+      var allMeaningful = true
+      for i in 0..<count {
+        if !isMeaningfulLabel(frameLabels[i]) {
+          allMeaningful = false
+          break
+        }
+      }
+      if allMeaningful {
+        var resolved: [String] = []
+        resolved.reserveCapacity(count)
+        for i in 0..<count {
+          resolved.append(stringTrim(frameLabels[i]))
+        }
+        return resolved
+      }
+    }
+    let host = stringTrim(hostPrintedPage)
+    if count == 1, !stringIsEmpty(host) { return [host] }
+    if let printed = printedLabels(
+      count: count,
+      hostPrintedPage: host,
+      panes: fetchPanes(),
+      serviceIDs: serviceIDs,
+      windowed: windowed)
+    {
+      return printed
+    }
+    if stringIsEmpty(manifestURL) {
+      var allTextOnly = true
+      for sid in serviceIDs {
+        if !stringIsEmpty(sid) && !stringStartsWith(sid, "#") {
+          allTextOnly = false
+          break
+        }
+      }
+      if allTextOnly {
+        return [String](repeating: "", count: count)
+      }
+    }
+    var ordinals: [String] = []
+    ordinals.reserveCapacity(count)
+    for i in 0..<count {
+      ordinals.append(intToString(i + 1))
+    }
+    return ordinals
+  }
 }
 
 /// Pure, WASI-safe helpers for bidirectional visual run measurement.
@@ -2769,6 +3132,64 @@ internal enum BidiRunMeasurement {
         || (scalar >= 0xFE70 && scalar <= 0xFEFC)
         || (scalar >= 0x10800 && scalar <= 0x10FFF)
         || (scalar >= 0x1EE00 && scalar <= 0x1EEFF)
+      {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// Returns `true` when UTF-8 `bytes` contain scripts or marks whose glyph
+  /// shaping depends on neighbor context (combining marks, RTL/cursive scripts,
+  /// Indic/Brahmic/Southeast Asian conjuncts and vowel signs, Mongolian/Manchu
+  /// contextual forms, Ethiopic, Hangul jamo, joiners, or variation selectors),
+  /// so isolated edge-scalar Canvas measurement cannot reflect shaped DOM ink.
+  static func requiresComplexShaping(_ bytes: [UInt8]) -> Bool {
+    var i = 0
+    let count = bytes.count
+    while i < count {
+      let b0 = bytes[i]
+      if b0 < 0x80 {
+        i += 1
+        continue
+      }
+      var scalar: UInt32 = 0
+      if (b0 & 0xE0) == 0xC0, i + 1 < count {
+        scalar = (UInt32(b0 & 0x1F) << 6) | UInt32(bytes[i + 1] & 0x3F)
+        i += 2
+      } else if (b0 & 0xF0) == 0xE0, i + 2 < count {
+        scalar = (UInt32(b0 & 0x0F) << 12) | (UInt32(bytes[i + 1] & 0x3F) << 6)
+          | UInt32(bytes[i + 2] & 0x3F)
+        i += 3
+      } else if (b0 & 0xF8) == 0xF0, i + 3 < count {
+        scalar = (UInt32(b0 & 0x07) << 18) | (UInt32(bytes[i + 1] & 0x3F) << 12)
+          | (UInt32(bytes[i + 2] & 0x3F) << 6) | UInt32(bytes[i + 3] & 0x3F)
+        i += 4
+      } else {
+        i += 1
+        continue
+      }
+      if (scalar >= 0x0300 && scalar <= 0x036F)
+        || (scalar >= 0x0590 && scalar <= 0x109F)
+        || (scalar >= 0x1100 && scalar <= 0x139F)
+        || (scalar >= 0x1700 && scalar <= 0x1AFF)
+        || (scalar >= 0x1B00 && scalar <= 0x1C4F)
+        || (scalar >= 0x1DC0 && scalar <= 0x1DFF)
+        || scalar == 0x200C || scalar == 0x200D
+        || scalar == 0x200E || scalar == 0x200F
+        || (scalar >= 0x202A && scalar <= 0x202E)
+        || (scalar >= 0x2066 && scalar <= 0x2069)
+        || (scalar >= 0x20D0 && scalar <= 0x20FF)
+        || (scalar >= 0x2D80 && scalar <= 0x2DDF)
+        || (scalar >= 0xA800 && scalar <= 0xA9DF)
+        || (scalar >= 0xAA00 && scalar <= 0xAB2F)
+        || (scalar >= 0xABC0 && scalar <= 0xABFF)
+        || (scalar >= 0xD7B0 && scalar <= 0xD7FF)
+        || (scalar >= 0xFB1D && scalar <= 0xFE2F)
+        || (scalar >= 0xFE70 && scalar <= 0xFEFC)
+        || (scalar >= 0x10800 && scalar <= 0x11FFF)
+        || (scalar >= 0x1EE00 && scalar <= 0x1EEFF)
+        || (scalar >= 0xE0100 && scalar <= 0xE01EF)
       {
         return true
       }
@@ -3789,19 +4210,17 @@ public enum ArtifactCropMode {
     private var blankPages: [Bool] = []
     private var frameHeights: [Int] = []
     private var frameLabels: [String] = []
+    /// Cached resolved label vector for `serviceIDs`; invalidated on manifest
+    /// replacement, markup insertion, rendering replacement, and detach.
+    private var cachedFrameLabels: [String]?
     private var frameIndex: Int = 0
 
     private var manifestURL: String = ""
     /// Whether the markup holds only some of its pages (`ArtifactView.windowed`).
     private var windowed = false
-    /// The canvas the page asked for, which outranks the one this reader was
-    /// last on: a link to a page of the object means that page.
-    private var startFrame: Int?
-    private var startService: String = ""
-    private var startOccurrence: Int?
-    /// Incoming `artifact-show-service` / navigation target held until the
-    /// matching manifest generation settles.
-    private var pendingNavigationTarget: ArtifactNavigationTarget?
+    /// Unified navigation state separating unresolved requested targets and
+    /// saved canvas positions from provisional parse-only fallback state.
+    private var navigation = ArtifactNavigationState()
     private var manifestLoaded = false
     private var manifestPending = false
     /// The markup's panes drawn now: a windowed reader's change as it is
@@ -3840,7 +4259,7 @@ public enum ArtifactCropMode {
     private var comparePanUpListener: Int32 = -1
     private var comparePanBlurListener: Int32 = -1
     private var comparePanMoved = false
-    private var comparePinchStart: (distance: Double, zoom: Double)?
+    private var comparePinchStart: ViewerZoom.TouchPinch?
     private var compareTouchStart: (x: Double, y: Double)?
     private var compareGesture = ViewerZoom.Pinch()
     private var compareSyncQueued = false
@@ -3881,10 +4300,16 @@ public enum ArtifactCropMode {
 
     private func storageKey() -> String { "gnorium:artifact-canvas:\(manifestURL)" }
     /// Where the reader was last on this manifest; markup paged without
-    /// one opens at its start.
+    /// one opens at its start. Suppresses persistence of provisional fallback
+    /// indices (and any `markupFollowsCanvas` fallback index).
     private func saveFrameIndex() {
       guard !stringIsEmpty(manifestURL) else { return }
+      guard navigation.authority == .authoritative
+        || (manifestLoaded && !manifestPending && !parseFollowsFrame)
+      else { return }
+      guard !(parseFollowsFrame && manifestFailed) else { return }
       localStorage.setItem(storageKey(), "\(frameIndex)")
+      navigation.savedIndex = frameIndex
     }
     private func savedFrameIndex() -> Int {
       guard !stringIsEmpty(manifestURL) else { return 0 }
@@ -4038,7 +4463,8 @@ public enum ArtifactCropMode {
       fullscreenTransition.invalidateRequest()
       if fillsWindow || leavesWindow { clearFillsWindow(restoreFocus: false, refit: false) }
       xmlHandoff(false)
-      pendingNavigationTarget = nil
+      navigation.pendingRequest = nil
+      invalidateFrameLabels()
       _ = fullscreenTransition.takeRegions()
       markupRegionCache = nil
       measureContext2D = nil
@@ -4062,8 +4488,11 @@ public enum ArtifactCropMode {
       // As drawn: text alone shows no image pane (user, 2026-11-03).
       if stringEquals(root.dataset["canvas-shown"] ?? "", "false") { frameShown = false }
       self.manifestURL = manifestURL
-      self.startFrame = startFrame
-      self.startService = startService
+      self.navigation = ArtifactNavigationState(
+        startService: startService,
+        startOccurrence: nil,
+        startCanvas: startFrame,
+        savedIndex: savedFrameIndex())
       windowed = stringEquals(root.dataset["windowed"] ?? "false", "true")
       editableCode = stringEquals(root.dataset["editable-code"] ?? "false", "true")
       object = root.querySelector(".artifact-object")
@@ -4107,6 +4536,7 @@ public enum ArtifactCropMode {
       // Live preview swaps replace `[data-layer='rendering']` in place: drop
       // cached word handles so correspondence and highlights bind to the fresh DOM.
       _ = root.addEventListener("artifact-rendering-replaced") { [self] _ in
+        self.invalidateFrameLabels()
         self.wordLinks = nil
         self.compareWordLinks = nil
         self.markupRegionCache = nil
@@ -4130,28 +4560,13 @@ public enum ArtifactCropMode {
         self.reflectSyncApplies()
       }
       // A host turns the reader to a page by its image service (a find
-      // bar's match): record `pendingNavigationTarget` BEFORE checking manifest
-      // readiness so events arriving mid-load are never dropped.
+      // bar's match): routed through `requestNavigation` so events arriving
+      // before manifest readiness are queued and resolved once ready.
       _ = root.addEventListener("artifact-show-service") { [self] (event: Event) in
         guard let target = ArtifactNavigationTarget.parse(
           event.detail, requestedAtGeneration: self.manifestGeneration)
         else { return }
-        self.pendingNavigationTarget = target
-        if !stringIsEmpty(target.serviceID) {
-          self.startService = target.serviceID
-          self.startOccurrence = target.occurrence
-          self.startFrame = target.canvasIndex
-        } else if let idx = target.canvasIndex {
-          self.startService = ""
-          self.startOccurrence = nil
-          self.startFrame = idx
-        }
-        let ready = self.pagesInitialized && !self.serviceIDs.isEmpty && !self.manifestPending
-        guard ready else { return }
-        if let index = ArtifactPaneMatcher.resolveNavigationTarget(target, in: self.serviceIDs) {
-          self.pendingNavigationTarget = nil
-          self.loadFrame(index)
-        }
+        self.requestNavigation(target, source: .programmatic, mismatch: .ignore)
       }
       // A crop box (a call's, on an attached canvas): `artifact-crop-mode`
       // carries JSON `{"services":[...],"crops":{...},"restore":bool}`.
@@ -4216,15 +4631,7 @@ public enum ArtifactCropMode {
         if let index = ArtifactPageInput.parseNonNegativeIndex(event.detail) {
           let target = ArtifactNavigationTarget(
             serviceID: "", canvasIndex: index, requestedAtGeneration: self.manifestGeneration)
-          self.pendingNavigationTarget = target
-          self.startService = ""
-          self.startOccurrence = nil
-          self.startFrame = index
-          let ready = self.pagesInitialized && !self.serviceIDs.isEmpty && !self.manifestPending
-          if ready, index < self.serviceIDs.count {
-            self.pendingNavigationTarget = nil
-            self.loadFrame(index)
-          }
+          self.requestNavigation(target, source: .programmatic, mismatch: .ignore)
         }
       }
       // Or by a markup page, "<index> <service>", as an evidence roster
@@ -4235,25 +4642,15 @@ public enum ArtifactCropMode {
         let parts = stringSplit(event.detail, separator: " ")
         let service = parts.count > 1 ? parts[1] : ""
         let indexOpt = parts.first.flatMap { ArtifactPageInput.parseNonNegativeIndex($0) }
+        guard !stringIsEmpty(service) || indexOpt != nil else { return }
         let target = ArtifactNavigationTarget(
           serviceID: service, canvasIndex: indexOpt, requestedAtGeneration: self.manifestGeneration)
-        self.pendingNavigationTarget = target
-        self.startService = service
-        self.startOccurrence = nil
-        self.startFrame = indexOpt
-        let ready = self.pagesInitialized && !self.serviceIDs.isEmpty && !self.manifestPending
-        guard ready else { return }
-        if let index = ArtifactPaneMatcher.resolveNavigationTarget(target, in: self.serviceIDs) {
-          self.pendingNavigationTarget = nil
-          self.loadFrame(index)
-        } else if let indexOpt, indexOpt < self.serviceIDs.count {
-          self.pendingNavigationTarget = nil
-          self.loadFrame(indexOpt)
-        }
+        self.requestNavigation(target, source: .programmatic, mismatch: .fallbackInBoundsIndex)
       }
       // A windowed reader's host has drawn a pane: show it if it is the
       // page on screen, its layers as the switches stand.
       _ = root.addEventListener("artifact-markup-added") { [self] _ in
+        self.invalidateFrameLabels()
         self.wordLinks = nil
         self.compareWordLinks = nil
         self.markupRegionCache = nil
@@ -4285,6 +4682,7 @@ public enum ArtifactCropMode {
         }
       }
       _ = root.addEventListener("artifact-zones-loaded") { [self] _ in
+        self.invalidateFrameLabels()
         self.wordLinks = nil
         self.compareWordLinks = nil
         self.markupRegionCache = nil
@@ -4434,7 +4832,7 @@ public enum ArtifactCropMode {
           chevron?.morph(toExpanded: !next)
         }
         footerResizeListener = window.addEventListener("resize") { _ in
-          if let width = footer.getBoundingClientRect()?.width, width >= 504.0 {
+          if let width = footer.getBoundingClientRect()?.width, width >= 624.0 {
             footer.setAttribute(data("footer-menu-open"), "false")
             trigger.setAttribute(.ariaExpanded, false)
             chevron?.morph(toExpanded: true)
@@ -5562,8 +5960,8 @@ public enum ArtifactCropMode {
     private var zoomQueued = false
     /// The zoom a Safari pinch began at (WebKit's `gesturestart`).
     private var parseGesture = ViewerZoom.Pinch()
-    /// A pinch's two fingers' distance and the zoom it began at.
-    private var pinchStart: (distance: Double, zoom: Double)?
+    /// A pinch's two fingers' starting separation, zoom, and anchored content point.
+    private var pinchStart: ViewerZoom.TouchPinch?
     /// The session's zoom of a layer: "fit", or a zoom.
     private static let zoomKey = "gnorium:artifact-zoom:"
 
@@ -6062,6 +6460,12 @@ public enum ArtifactCropMode {
       let zoom: Double
       if typeScale > 0 {
         zoom = placement.zoom / typeScale
+      } else if target.axis.isVertical {
+        if target.spans {
+          zoom = down * placement.zoom / (measured[3] - measured[1])
+        } else {
+          zoom = across * placement.zoom / (measured[2] - measured[0])
+        }
       } else if target.spans {
         zoom = across * placement.zoom / (measured[2] - measured[0])
       } else {
@@ -6072,7 +6476,16 @@ public enum ArtifactCropMode {
       let width = across * placement.zoom
       let left = placement.x + placement.panX + corners[0] * placement.zoom
       let top = placement.y + placement.panY + corners[1] * placement.zoom
-      let anchor: OverlayAnchor = typeScale <= 0 && target.spans ? .left : target.anchor
+      let anchor: OverlayAnchor
+      if target.axis.isRightToLeftColumns {
+        anchor = .right
+      } else if target.axis.isVertical {
+        anchor = .left
+      } else if typeScale <= 0 && target.spans {
+        anchor = target.axis.isHorizontalRTL ? .right : .left
+      } else {
+        anchor = target.anchor
+      }
       let x: Double
       switch anchor {
       case .left: x = left - measured[0] * zoom
@@ -6095,7 +6508,8 @@ public enum ArtifactCropMode {
       let scanEm = OverlayRegistration.scanEm(activePage?.getAttribute(data("scan-em")) ?? "", width: size.width)
       let typeScale = scanEm > 0 && target.em > 0 ? target.em * unit / scanEm : 0
       var laid = OverlayRegistration.laid(
-        box, zone: zone, size: size, spans: target.spans, typeScale: typeScale, anchor: target.anchor)
+        box, zone: zone, size: size, spans: target.spans, typeScale: typeScale, anchor: target.anchor,
+        axis: target.axis)
       // By its lines (`registrationShift`), once the page's structure has read them.
       if laid.count == 4, !stringIsEmpty(target.page), stringEquals(shiftState.key, target.page) {
         laid[0] += shiftState.dx * unit
@@ -6320,6 +6734,7 @@ public enum ArtifactCropMode {
       let cached = compare ? compareOverlayTarget : overlayTarget
       if !stringEquals(cached.page, id) || cached.box.count != 4 {
         let textBlockElement = layer.querySelector(".tei-text-block") ?? layer
+        let blockAxis = writingAxis(of: textBlockElement)
         // Its em in its own pixels (a transform scales the layer, never its
         // type): the registration's type scale (`laid`).
         let em = pixels(window.getComputedStyle(textBlockElement).getPropertyValue("font-size"))
@@ -6330,6 +6745,8 @@ public enum ArtifactCropMode {
         if let derived = page.getAttribute(data("text-block-derived")), stringEquals(derived, "true"),
           textBlockElement.id != layer.id, let edges = textBlockElement.getBoundingClientRect(), zoom > 0
         {
+          let derivedAnchor: OverlayAnchor = blockAxis.isRightToLeftColumns
+            ? .right : (blockAxis.isVertical ? .left : .center)
           let built = OverlayTarget(
             page: id,
             box: [
@@ -6338,7 +6755,8 @@ public enum ArtifactCropMode {
             ],
             spans: true,
             em: em,
-            anchor: .center
+            anchor: derivedAnchor,
+            axis: blockAxis
           )
           if compare { compareOverlayTarget = built } else { overlayTarget = built }
           return built.box
@@ -6394,8 +6812,6 @@ public enum ArtifactCropMode {
         var spans = false
         if textBlockElement.id != layer.id, let edges = textBlockElement.getBoundingClientRect() {
           let style = window.getComputedStyle(textBlockElement)
-          let blockAxis = InkExtent.WritingAxis.from(
-            cssWritingMode: style.getPropertyValue("writing-mode"))
           if blockAxis.isVertical {
             ink.top = max(ink.top, edges.top)
             ink.bottom = min(ink.bottom, edges.bottom)
@@ -6412,6 +6828,7 @@ public enum ArtifactCropMode {
                 style.getPropertyValue("font-family"),
               ], separator: " ")
             context.fontStretch = style.getPropertyValue("font-stretch")
+            context.direction = blockAxis.isHorizontalRTL ? "rtl" : "ltr"
             let space = context.measureText(" ").width * zoom
             if blockAxis.isVertical {
               spans = ink.top - edges.top <= space && edges.bottom - ink.bottom <= space
@@ -6429,7 +6846,8 @@ public enum ArtifactCropMode {
           ],
           spans: spans,
           em: em,
-          anchor: OverlayRegistration.anchor(alignments)
+          anchor: OverlayRegistration.anchor(alignments),
+          axis: blockAxis
         )
         if compare { compareOverlayTarget = built } else { overlayTarget = built }
         return built.box
@@ -6499,28 +6917,43 @@ public enum ArtifactCropMode {
         paneGen: page.getAttribute(data("pane-gen")) ?? "")
     }
 
-    /// Resolves the computed writing axis of an element, falling back to its
-    /// descendant `.tei-text-block` when `writing-mode` is scoped inside a
-    /// `data-type-area="true"` page wrapper.
+    /// Resolves the computed writing axis and direction of an element, falling
+    /// back to its descendant `.tei-text-block` or direct `[dir]` wrapper when
+    /// `writing-mode` or `dir` is scoped inside a page container.
     private func writingAxis(of element: DOM.Element) -> InkExtent.WritingAxis {
+      let ownStyle = window.getComputedStyle(element)
       let own = InkExtent.WritingAxis.from(
-        cssWritingMode: window.getComputedStyle(element).getPropertyValue("writing-mode"))
+        cssWritingMode: ownStyle.getPropertyValue("writing-mode"),
+        direction: ownStyle.getPropertyValue("direction"))
       if own.isVertical { return own }
       if let textBlock = element.querySelector(".tei-text-block") {
-        return InkExtent.WritingAxis.from(
-          cssWritingMode: window.getComputedStyle(textBlock).getPropertyValue("writing-mode"))
+        let tbStyle = window.getComputedStyle(textBlock)
+        let tb = InkExtent.WritingAxis.from(
+          cssWritingMode: tbStyle.getPropertyValue("writing-mode"),
+          direction: tbStyle.getPropertyValue("direction"))
+        if tb.isVertical || tb.isHorizontalRTL { return tb }
+      }
+      if !own.isHorizontalRTL, let dirRoot = element.querySelector(":scope > [dir], .tei-text-block > [dir]") {
+        let dirStyle = window.getComputedStyle(dirRoot)
+        let sub = InkExtent.WritingAxis.from(
+          cssWritingMode: dirStyle.getPropertyValue("writing-mode"),
+          direction: dirStyle.getPropertyValue("direction"))
+        if sub.isVertical || sub.isHorizontalRTL { return sub }
       }
       return own
     }
 
     /// Resolves whether an element's layout direction is right-to-left, falling
-    /// back to its descendant `.tei-text-block` when scoped there.
+    /// back to its descendant `.tei-text-block` or `[dir]` wrapper when scoped there.
     private func isRightToLeft(of element: DOM.Element) -> Bool {
+      if writingAxis(of: element).isHorizontalRTL { return true }
       if stringEquals(window.getComputedStyle(element).getPropertyValue("direction"), "rtl") {
         return true
       }
-      if let textBlock = element.querySelector(".tei-text-block") {
-        return stringEquals(window.getComputedStyle(textBlock).getPropertyValue("direction"), "rtl")
+      if let textBlock = element.querySelector(".tei-text-block"),
+        stringEquals(window.getComputedStyle(textBlock).getPropertyValue("direction"), "rtl")
+      {
+        return true
       }
       return false
     }
@@ -6530,31 +6963,31 @@ public enum ArtifactCropMode {
     ) -> [(row: StructureRow, text: String)] {
       var found: [(row: StructureRow, text: String)] = []
       let bytes = Array(node.data.utf8)
-      // Each glyph's bounds in UTF-16 code units (the range's) and in
-      // UTF-8 bytes (its text's).
-      var glyphs: [(start: Int, end: Int, from: Int, to: Int)] = []
-      var unit = 0
-      var byte = 0
-      for scalar in node.data.unicodeScalars {
-        let units = UTF16.width(scalar)
-        let size = UTF8.width(scalar)
-        if !(scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r") {
-          glyphs.append((unit, unit + units, byte, byte + size))
-        }
-        unit += units
-        byte += size
-      }
+      // Step by grapheme clusters in UTF-16 code units (the range's) and
+      // UTF-8 bytes (its text's) so combining marks, variation selectors,
+      // ZWJ sequences, and virama/coeng conjuncts stay attached to their base.
+      let glyphs = InkExtent.graphemeClusters(in: node.data)
       guard !glyphs.isEmpty else { return [] }
       func drawn(_ start: Int, _ end: Int) -> DOM.Rect? {
         range.setStart(node, start)
         range.setEnd(node, end)
         return range.getBoundingClientRect()
       }
+      func drawnClientRects(_ start: Int, _ end: Int) -> [InkExtent.MeasuredRect] {
+        range.setStart(node, start)
+        range.setEnd(node, end)
+        return range.getClientRects()
+          .filter { $0.width > 0 && $0.height > 0 }
+          .map { InkExtent.MeasuredRect(left: $0.left, top: $0.top, right: $0.right, bottom: $0.bottom) }
+      }
       func text(_ from: Int, _ to: Int) -> String {
         String(decoding: bytes[from..<to], as: UTF8.self)
       }
       let style = window.getComputedStyle(parent)
-      let axis = InkExtent.WritingAxis.from(cssWritingMode: style.getPropertyValue("writing-mode"))
+      let cssDirection = style.getPropertyValue("direction")
+      let isRTL = stringEquals(cssDirection, "rtl")
+      let axis = InkExtent.WritingAxis.from(
+        cssWritingMode: style.getPropertyValue("writing-mode"), direction: cssDirection)
       context.font = stringJoin(
         [
           style.getPropertyValue("font-style"),
@@ -6565,6 +6998,8 @@ public enum ArtifactCropMode {
       context.fontStretch = style.getPropertyValue("font-stretch")
       context.fontVariantCaps = style.getPropertyValue("font-variant-caps")
       context.fontKerning = style.getPropertyValue("font-kerning")
+      context.direction = isRTL ? "rtl" : "ltr"
+      let complexShaping = BidiRunMeasurement.requiresComplexShaping(bytes)
       range.setStart(node, 0)
       range.setEnd(node, node.length)
       if axis.isVertical {
@@ -6617,14 +7052,27 @@ public enum ArtifactCropMode {
           runs = InkExtent.groupGlyphs(measuredGlyphs, axis: axis)
         }
         for run in runs {
-          guard let box = drawn(run.start, run.end) else { continue }
+          let runRects = drawnClientRects(run.start, run.end)
+          let domUnion = BidiRunMeasurement.visualUnion(of: runRects)
+          guard let box: InkExtent.MeasuredRect = domUnion ?? drawn(run.start, run.end).map({
+            InkExtent.MeasuredRect(left: $0.left, top: $0.top, right: $0.right, bottom: $0.bottom)
+          }) else { continue }
           let slice = text(run.from, run.to)
+          let runTop = min(box.top, min(run.firstRect.top, run.lastRect.top))
+          let runBottom = max(box.bottom, max(run.firstRect.bottom, run.lastRect.bottom))
+          guard runBottom > runTop, box.right > box.left else { continue }
+          if complexShaping {
+            var row = StructureRow(left: box.left, top: runTop, right: box.right, bottom: runBottom)
+            row.baseline = (box.left + box.right) / 2
+            found.append((row, slice))
+            continue
+          }
           let metrics = context.measureText(slice)
           guard
             let col = InkExtent.verticalColumn(
               drawnLeft: box.left, drawnRight: box.right,
-              firstGlyphTop: min(run.firstRect.top, run.lastRect.top),
-              lastGlyphBottom: max(run.firstRect.bottom, run.lastRect.bottom),
+              firstGlyphTop: runTop,
+              lastGlyphBottom: runBottom,
               fontAscent: metrics.fontBoundingBoxAscent, fontDescent: metrics.fontBoundingBoxDescent,
               inkAscent: metrics.actualBoundingBoxAscent, inkDescent: metrics.actualBoundingBoxDescent)
           else { continue }
@@ -6639,10 +7087,9 @@ public enum ArtifactCropMode {
         InkExtent.MeasuredRect(left: $0.left, top: $0.top, right: $0.right, bottom: $0.bottom)
       }
       guard !clientRects.isEmpty else { return [] }
-      let hasBidi = BidiRunMeasurement.containsBidiOrRTL(bytes)
-        || stringEquals(style.getPropertyValue("direction"), "rtl")
-        || boxes.count > 1
-      let oneLine = !hasBidi && InkExtent.isSingleLine(clientRects, axis: axis)
+      let hasBidi = BidiRunMeasurement.containsBidiOrRTL(bytes) || isRTL || boxes.count > 1
+      let useDOMBounds = hasBidi || complexShaping
+      let oneLine = !useDOMBounds && InkExtent.isSingleLine(clientRects, axis: axis)
       // Each line: its span (UTF-16, UTF-8), its rows, its visual leftmost and
       // rightmost glyphs, and visual union bounds of all client rects.
       var lines: [(
@@ -6681,24 +7128,50 @@ public enum ArtifactCropMode {
         guard let box = drawn(line.start, line.end) else { continue }
         let slice = text(line.from, line.to)
         let metrics = context.measureText(slice)
-        guard
-          let scale = InkExtent.scale(
-            drawnHeight: box.height, fontAscent: metrics.fontBoundingBoxAscent,
-            fontDescent: metrics.fontBoundingBoxDescent)
-        else { continue }
-        let rows = InkExtent.vertical(
-          drawnTop: box.top, drawnBottom: box.bottom, fontAscent: metrics.fontBoundingBoxAscent,
-          fontDescent: metrics.fontBoundingBoxDescent, inkAscent: metrics.actualBoundingBoxAscent,
-          inkDescent: metrics.actualBoundingBoxDescent, scale: scale)
-        var left = hasBidi ? line.visualLeft : Double.infinity
-        var right = hasBidi ? line.visualRight : -Double.infinity
-        if hasBidi {
+        let scale = InkExtent.scale(
+          drawnHeight: box.height, fontAscent: metrics.fontBoundingBoxAscent,
+          fontDescent: metrics.fontBoundingBoxDescent)
+        if useDOMBounds {
+          var left = line.visualLeft
+          var right = line.visualRight
+          let runRects = drawnClientRects(line.start, line.end)
+          if let runUnion = BidiRunMeasurement.visualUnion(of: runRects) {
+            left = min(left, runUnion.left)
+            right = max(right, runUnion.right)
+          }
           let lineRects = clientRects.filter { $0.top < line.bottom && line.top < $0.bottom }
           if let union = BidiRunMeasurement.visualUnion(of: lineRects) {
             left = min(left, union.left)
             right = max(right, union.right)
           }
+          var top = box.top
+          var bottom = box.bottom
+          var baseline: Double?
+          if let scale {
+            let rows = InkExtent.vertical(
+              drawnTop: box.top, drawnBottom: box.bottom, fontAscent: metrics.fontBoundingBoxAscent,
+              fontDescent: metrics.fontBoundingBoxDescent, inkAscent: metrics.actualBoundingBoxAscent,
+              inkDescent: metrics.actualBoundingBoxDescent, scale: scale)
+            if rows.bottom > rows.top {
+              top = rows.top
+              bottom = rows.bottom
+            }
+            baseline = box.top + metrics.fontBoundingBoxAscent * scale
+          }
+          if right > left, bottom > top {
+            var row = StructureRow(left: left, top: top, right: right, bottom: bottom)
+            row.baseline = baseline
+            found.append((row, slice))
+          }
+          continue
         }
+        guard let scale else { continue }
+        let rows = InkExtent.vertical(
+          drawnTop: box.top, drawnBottom: box.bottom, fontAscent: metrics.fontBoundingBoxAscent,
+          fontDescent: metrics.fontBoundingBoxDescent, inkAscent: metrics.actualBoundingBoxAscent,
+          inkDescent: metrics.actualBoundingBoxDescent, scale: scale)
+        var left = Double.infinity
+        var right = -Double.infinity
         for (from, to, drawnLeft) in [line.leftGlyph, line.rightGlyph] {
           let glyph = context.measureText(text(from, to))
           let across = InkExtent.horizontal(
@@ -6728,6 +7201,7 @@ public enum ArtifactCropMode {
       var spans: Bool = false
       var em: Double = 0
       var anchor: OverlayAnchor = .center
+      var axis: InkExtent.WritingAxis = .horizontalLTR
     }
 
     private var overlayTarget = OverlayTarget()
@@ -7048,6 +7522,22 @@ public enum ArtifactCropMode {
       zoomOverlayBy(factor: targetZoom / current, about: anchor)
     }
 
+    private func pinchOverlay(
+      toFrameZoom targetZoom: Double, content: (x: Double, y: Double), clientPoint: (x: Double, y: Double)
+    ) {
+      guard !overlayFlipActive, overlayCanMove, let canvas = shownFrame, targetZoom > 0 else { return }
+      canvas.pinchInOverlay(
+        to: targetZoom, contentX: content.x, contentY: content.y,
+        clientX: clientPoint.x, clientY: clientPoint.y)
+      overlayZoomed = !(canvas.isAtFit)
+      overlayMoved = true
+      applyZoom(about: nil)
+      if frameDiffOverlayActive && syncOn && compareOverlayCanMove, let region = canvas.region {
+        shownCompareFrame?.show(region: region, keepSessionZoom: false)
+        applyCompareOverlay()
+      }
+    }
+
     private func fitOverlay() {
       guard !overlayFlipActive, overlayCanMove, let canvas = shownFrame else { return }
       canvas.fitInOverlay()
@@ -7104,6 +7594,22 @@ public enum ArtifactCropMode {
     private func zoomCompareOverlay(toFrameZoom targetZoom: Double, about anchor: (x: Double, y: Double)) {
       guard let current = shownCompareFrame?.placement?.zoom, current > 0, targetZoom > 0 else { return }
       zoomCompareOverlay(by: targetZoom / current, about: anchor)
+    }
+
+    private func pinchCompareOverlay(
+      toFrameZoom targetZoom: Double, content: (x: Double, y: Double), clientPoint: (x: Double, y: Double)
+    ) {
+      guard !overlayFlipActive, compareOverlayCanMove, let canvas = shownCompareFrame, targetZoom > 0 else { return }
+      canvas.pinchInOverlay(
+        to: targetZoom, contentX: content.x, contentY: content.y,
+        clientX: clientPoint.x, clientY: clientPoint.y, keepSessionZoom: syncOn)
+      applyCompareOverlay()
+      if frameDiffOverlayActive && syncOn && overlayCanMove, let region = canvas.region {
+        shownFrame?.show(region: region)
+        overlayZoomed = !(shownFrame?.isAtFit ?? true)
+        overlayMoved = true
+        applyZoom(about: nil)
+      }
     }
 
     private func fitCompareOverlay() {
@@ -7490,8 +7996,8 @@ public enum ArtifactCropMode {
       pane.setAttribute("tabindex", "0")
       _ = pane.addEventListener("keydown", { [self] e in self.zoomKey(e) }, capture: false, passive: false)
       _ = pane.addEventListener("scroll", { [self] _ in self.scrolled() }, capture: false, passive: true)
-      _ = pane.addEventListener("touchstart", { [self] e in self.pinch(e) }, capture: false, passive: false)
-      _ = pane.addEventListener("touchmove", { [self] e in self.pinch(e) }, capture: false, passive: false)
+      _ = pane.addEventListener("touchstart", { [self] e in self.pinch(e, isStart: true) }, capture: false, passive: false)
+      _ = pane.addEventListener("touchmove", { [self] e in self.pinch(e, isStart: false) }, capture: false, passive: false)
       _ = pane.addEventListener(
         "touchcancel",
         { [self] _ in
@@ -7501,8 +8007,8 @@ public enum ArtifactCropMode {
       _ = pane.addEventListener(
         "touchend",
         { [self] e in
-          if e.touchCount < 2 { self.pinchStart = nil }
-          if e.touchCount < 1 { self.touchStart = nil }
+          if e.touchCount != 2 { self.pinchStart = nil }
+          if e.touchCount != 1 { self.touchStart = nil }
         }, capture: false, passive: true)
       // Safari's trackpad pinch: WebKit's gesture events, not ctrl+wheel.
       // Zoomed about the gesture's point from the zoom it began at, by its
@@ -7572,16 +8078,18 @@ public enum ArtifactCropMode {
         about: (event.clientX - box.x, event.clientY - box.y))
     }
 
-    /// Two fingers zoom about their midpoint, by how far they spread.
-    private func pinch(_ event: Event) {
-      // The overlay at rest: one finger pans it, two zoom it, the text and
-      // its structure as one; in its motion no finger moves it.
+    /// Two fingers scale by separation and track centroid movement so the
+    /// content beneath the initial midpoint stays pinned under the fingers.
+    private func pinch(_ event: Event, isStart: Bool) {
+      // The overlay at rest: one finger pans it, two zoom and pan it, the text
+      // and its structure as one; in its motion no finger moves it.
       if overlayLocked {
         event.preventDefault()
         guard overlayRests, let pane = parsePane, let box = pane.getBoundingClientRect() else { return }
         if event.touchCount == 1 {
+          pinchStart = nil
           let x = event.touchClientX(0), y = event.touchClientY(0)
-          if let last = touchStart { panOverlay(by: x - last.x, y - last.y) }
+          if !isStart, let last = touchStart { panOverlay(by: x - last.x, y - last.y) }
           touchStart = (x, y)
         } else if event.touchCount == 2 {
           touchStart = nil
@@ -7589,26 +8097,77 @@ public enum ArtifactCropMode {
           let x1 = event.touchClientX(1), y1 = event.touchClientY(1)
           let distance = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).squareRoot()
           guard distance > 0 else { return }
-          guard let start = pinchStart else {
-            pinchStart = (distance, shownFrame?.placement?.zoom ?? 1.0)
+          let clientMidX = (x0 + x1) / 2
+          let clientMidY = (y0 + y1) / 2
+          let existingPinch = pinchStart
+          if isStart || existingPinch?.overlay != true {
+            guard let p = shownFrame?.placement, p.zoom > 0 else {
+              pinchStart = nil
+              return
+            }
+            pinchStart = ViewerZoom.TouchPinch(
+              distance: distance, zoom: p.zoom,
+              contentX: (clientMidX - p.x - p.panX) / p.zoom,
+              contentY: (clientMidY - p.y - p.panY) / p.zoom,
+              centerX: clientMidX - box.x, centerY: clientMidY - box.y,
+              overlay: true)
             return
           }
-          zoomOverlay(
-            toFrameZoom: start.zoom * distance / start.distance, about: ((x0 + x1) / 2 - box.x, (y0 + y1) / 2 - box.y))
+          guard let start = pinchStart, let targetZoom = start.zoom(forDistance: distance) else { return }
+          pinchOverlay(
+            toFrameZoom: targetZoom,
+            content: (start.contentX, start.contentY),
+            clientPoint: (clientMidX, clientMidY))
+        } else {
+          pinchStart = nil
+          touchStart = nil
         }
         return
       }
-      guard !rawVisible, event.touchCount == 2, let pane = parsePane, let box = pane.getBoundingClientRect() else { return }
+      guard !rawVisible, let pane = parsePane, let box = pane.getBoundingClientRect() else { return }
+      guard event.touchCount == 2 else {
+        if isStart { pinchStart = nil }
+        return
+      }
       let x0 = event.touchClientX(0), y0 = event.touchClientY(0)
       let x1 = event.touchClientX(1), y1 = event.touchClientY(1)
       let distance = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).squareRoot()
       guard distance > 0 else { return }
       event.preventDefault()
-      guard let start = pinchStart else {
-        pinchStart = (distance, currentZoom())
+      let cx = (x0 + x1) / 2 - box.x
+      let cy = (y0 + y1) / 2 - box.y
+      let existingPinch = pinchStart
+      if isStart || existingPinch?.overlay != false {
+        let startZoom = currentZoom()
+        var contentX = Double.nan
+        var contentY = Double.nan
+        if let layer = shownLayer(), let layerBox = layer.getBoundingClientRect(), startZoom > 0 {
+          let screen = screenScale(of: pane, box: box)
+          if let pt = ViewerZoom.pagePoint(
+            offset: (layerBox.x - box.x, layerBox.y - box.y), screen: screen,
+            anchor: (cx, cy), zoom: startZoom)
+          {
+            contentX = pt.0
+            contentY = pt.1
+          }
+        }
+        pinchStart = ViewerZoom.TouchPinch(
+          distance: distance, zoom: startZoom,
+          contentX: contentX, contentY: contentY,
+          centerX: cx, centerY: cy,
+          overlay: false)
         return
       }
-      zoom(to: start.zoom * distance / start.distance, about: ((x0 + x1) / 2 - box.x, (y0 + y1) / 2 - box.y))
+      guard var start = pinchStart, let targetZoom = start.zoom(forDistance: distance) else { return }
+      let fixedPoint: (Double, Double)? =
+        (!reflowOn && start.contentX.isFinite && start.contentY.isFinite)
+        ? (start.contentX, start.contentY) : nil
+      let anchor = ViewerZoom.ScrollAnchor(
+        from: (start.lastCenterX, start.lastCenterY), to: (cx, cy), contentPoint: fixedPoint)
+      start.lastCenterX = cx
+      start.lastCenterY = cy
+      pinchStart = start
+      zoom(to: targetZoom, about: anchor)
     }
 
     /// One finger on the overlay at rest: where it was last.
@@ -7892,6 +8451,10 @@ public enum ArtifactCropMode {
     }
 
     private func zoom(to value: Double, about anchor: (x: Double, y: Double)) {
+      zoom(to: value, about: ViewerZoom.ScrollAnchor(at: anchor))
+    }
+
+    private func zoom(to value: Double, about anchor: ViewerZoom.ScrollAnchor) {
       parseGestureGeneration += 1
       // Text typed in zooms alone (`typedZoom`): the image never follows it.
       if typedLayerShown {
@@ -8492,9 +9055,15 @@ public enum ArtifactCropMode {
       // set in its own pixels, and its type area's room read from that same
       // width at every zoom (`--tei-reflow-width`, `setReflowedZoom`).
       let reflowWidth = rendered.style.getPropertyValue("--tei-reflow-width")
+      let reflowHeight = rendered.style.getPropertyValue("--tei-reflow-height")
+      let renderedVertical = writingAxis(of: rendered).isVertical
       if reflowOn {
-        rendered.style.setProperty("width", stringJoin([doubleToString(paneWidth), "px"], separator: ""))
-        rendered.style.setProperty("--tei-reflow-width", stringJoin([doubleToString(paneWidth), "px"], separator: ""))
+        if renderedVertical {
+          rendered.style.setProperty("--tei-reflow-height", stringJoin([doubleToString(paneHeight), "px"], separator: ""))
+        } else {
+          rendered.style.setProperty("width", stringJoin([doubleToString(paneWidth), "px"], separator: ""))
+          rendered.style.setProperty("--tei-reflow-width", stringJoin([doubleToString(paneWidth), "px"], separator: ""))
+        }
       }
       var fit: Double?
       if reflowOn {
@@ -8516,6 +9085,11 @@ public enum ArtifactCropMode {
       } else {
         rendered.style.setProperty("--tei-reflow-width", reflowWidth)
       }
+      if stringIsEmpty(reflowHeight) {
+        _ = rendered.style.removeProperty("--tei-reflow-height")
+      } else {
+        rendered.style.setProperty("--tei-reflow-height", reflowHeight)
+      }
       if stringIsEmpty(zoom) {
         _ = rendered.style.removeProperty("zoom")
       } else {
@@ -8526,37 +9100,47 @@ public enum ArtifactCropMode {
 
     /// `layer` at `zoom`: its rendered box. Reflowed (`width`, its width on
     /// screen), its own width with it (`setReflowedZoom`).
-    private func measure(_ layer: DOM.Element, at zoom: Double, width: Double? = nil) -> DOM.Rect? {
+    private func measure(
+      _ layer: DOM.Element, at zoom: Double, width: Double? = nil, height: Double? = nil
+    ) -> DOM.Rect? {
       if let width {
-        setReflowedZoom(layer, zoom, width: width)
+        setReflowedZoom(layer, zoom, width: width, height: height)
       } else {
         layer.style.setProperty("zoom", doubleToString(zoom))
+        if let height, height > 0 {
+          layer.style.setProperty("--tei-reflow-height", stringJoin([doubleToString(height / zoom), "px"], separator: ""))
+        }
       }
       return layer.getBoundingClientRect()
     }
 
     /// Reflowed `layer` at `zoom`, and its own width at that zoom, its
     /// type area's room either side (`--tei-reflow-width`, TEIView): `width`,
-    /// its width on screen in CSS pixels, over its zoom. The reader's
-    /// measure, never the browser's `100cqi` (user, 2026-11-05: the in-app
-    /// browser read `100cqi` inside the zoomed page as its width on screen
-    /// and zoomed that again, and Hamlet Q1's front cover stood left of its
-    /// pane's middle).
-    private func setReflowedZoom(_ layer: DOM.Element, _ zoom: Double, width: Double) {
+    /// its width on screen in CSS pixels, over its zoom. For vertical pages,
+    /// `height` binds `--tei-reflow-height` to the pane height in the layer's
+    /// own units so columns wrap along Y while expanding freely across X.
+    private func setReflowedZoom(_ layer: DOM.Element, _ zoom: Double, width: Double, height: Double? = nil) {
       layer.style.setProperty("zoom", doubleToString(zoom))
       layer.style.setProperty("--tei-reflow-width", stringJoin([doubleToString(width / zoom), "px"], separator: ""))
+      if let height, height > 0 {
+        layer.style.setProperty("--tei-reflow-height", stringJoin([doubleToString(height / zoom), "px"], separator: ""))
+      } else {
+        _ = layer.style.removeProperty("--tei-reflow-height")
+      }
     }
 
     /// The zoom at which reflowed text's whole height fits `paneHeight`,
     /// never above its actual size, found by halving: zoomed out, it wraps
-    /// wider and shorter, so its height is measured, never estimated. At
-    /// `paneHeight /` its height at its actual size it fits (no line is
-    /// taller, none are added); at its actual size it does not; the two
-    /// close to within a pixel of its height. `width` is its width on
-    /// screen (`setReflowedZoom`), nil where its own width is set and stays
-    /// (`renderedFit`'s).
+    /// wider and shorter, so its height is measured, never estimated. On
+    /// vertical pages `--tei-reflow-height` binds each column's inline height
+    /// to `paneHeight / zoom` so multi-column pages fit column height without
+    /// crushing horizontal column progression.
     private func reflowedFit(_ layer: DOM.Element, paneHeight: Double, width: Double?) -> Double? {
-      guard let whole = measure(layer, at: ViewerZoom.actualSize, width: width), whole.height > 0 else { return nil }
+      let vertical = writingAxis(of: layer).isVertical
+      let measureHeight: Double? = vertical ? paneHeight : nil
+      guard let whole = measure(layer, at: ViewerZoom.actualSize, width: width, height: measureHeight),
+        whole.height > 0
+      else { return nil }
       // Shorter than the pane at its actual size, it is read there.
       if whole.height <= paneHeight { return ViewerZoom.actualSize }
       var fits = paneHeight / whole.height
@@ -8567,27 +9151,45 @@ public enum ArtifactCropMode {
       // one probe, not the halving's ten, each of which lays the page out at
       // another zoom.
       let past = fits + 0.5 / whole.height
-      if past < overflows, let box = measure(layer, at: past, width: width) {
+      if past < overflows, let box = measure(layer, at: past, width: width, height: measureHeight) {
         if box.height <= paneHeight { fits = past } else { overflows = past }
       }
       while (overflows - fits) * whole.height > 1 {
         let middle = (fits + overflows) / 2
-        guard let box = measure(layer, at: middle, width: width) else { return nil }
+        guard let box = measure(layer, at: middle, width: width, height: measureHeight) else { return nil }
         if box.height <= paneHeight { fits = middle } else { overflows = middle }
       }
       return fits
     }
 
     /// The largest zoom, `zoom` at most, at which reflowed `layer`'s widest
-    /// content that cannot wrap fits its width (`applyZoom`), and fits its
-    /// type area's box where it has one (`.tei-text-block`, TEIView: a leaf
-    /// wider than it stood off its middle, user 2026-11-03): the widths
-    /// and that content's read at a zoom, its content's narrowed in step
-    /// until it fits. Its width is its pane's in its own units, wider as it
-    /// zooms out, and what cannot wrap keeps its own; `screenWidth` its
-    /// width on screen (`setReflowedZoom`).
-    private func reflowedWidthFit(_ layer: DOM.Element, at zoom: Double, screenWidth: Double) -> Double {
+    /// content that cannot wrap fits its inline room (`applyZoom`), and fits its
+    /// type area's box where it has one (`.tei-text-block`, TEIView). On
+    /// vertical pages, horizontal `scrollWidth` is the scrollable multi-column
+    /// block axis and is never crushed; only unbreakable vertical inline
+    /// overflow beyond `screenHeight` constrains zoom.
+    private func reflowedWidthFit(
+      _ layer: DOM.Element, at zoom: Double, screenWidth: Double, screenHeight: Double? = nil
+    ) -> Double {
       let textBlockElement = layer.querySelector(":scope > .tei-text-block")
+      if writingAxis(of: layer).isVertical {
+        guard let screenHeight, screenHeight > 0 else { return zoom }
+        var fitted = zoom
+        for _ in 0..<6 {
+          setReflowedZoom(layer, fitted, width: screenWidth, height: screenHeight)
+          var room = screenHeight / fitted
+          var content = layer.scrollHeight
+          if let textBlockElement, textBlockElement.clientHeight > 0,
+            textBlockElement.scrollHeight * room > content * textBlockElement.clientHeight
+          {
+            room = textBlockElement.clientHeight
+            content = textBlockElement.scrollHeight
+          }
+          guard room > 0, content > room + 1 else { break }
+          fitted *= room / content
+        }
+        return fitted
+      }
       var fitted = zoom
       for _ in 0..<6 {
         setReflowedZoom(layer, fitted, width: screenWidth)
@@ -8620,7 +9222,7 @@ public enum ArtifactCropMode {
     /// intrinsic widths, changing the page height and paired fit mid-gesture.
     private func applyPageScale(
       _ layer: DOM.Element, in pane: DOM.Element,
-      about anchor: (x: Double, y: Double)?, matching: Bool
+      about anchor: ViewerZoom.ScrollAnchor?, matching: Bool
     ) {
       // Measured where its own layout puts it: the overlay's translation
       // (`placeOverlay`) is set again below.
@@ -8645,8 +9247,8 @@ public enum ArtifactCropMode {
       // its own, the pane then cutting off its margins at its fit. Each
       // screen measure here is put back into CSS pixels.
       let screen = screenScale(of: pane, box: paneBox)
-      let point = ViewerZoom.pagePoint(
-        offset: (oldBox.x - paneBox.x, oldBox.y - paneBox.y), screen: screen, anchor: anchor, zoom: previous)
+      let point = anchor?.contentPoint ?? ViewerZoom.pagePoint(
+        offset: (oldBox.x - paneBox.x, oldBox.y - paneBox.y), screen: screen, anchor: anchor?.from, zoom: previous)
       let style = window.getComputedStyle(pane)
       let borderLeft = pixels(style.getPropertyValue("border-left-width"))
       let borderRight = pixels(style.getPropertyValue("border-right-width"))
@@ -8796,7 +9398,7 @@ public enum ArtifactCropMode {
       if scaleBoxWidth <= centerWidth {
         if !animatingOverlay && zoom > fit && !stringIsEmpty(rawMarginX) && (matching || syncs) {
           if !matching, !settled, let anchor, let point {
-            let anchorContentX = anchor.x / screen.x - insetX
+            let anchorContentX = anchor.to.x / screen.x - insetX
             marginX = ViewerZoom.layoutFloor(max(0, min(centerWidth - scaleBoxWidth, anchorContentX - point.0 * zoom)))
           } else {
             marginX = ViewerZoom.layoutFloor(max(0, min(centerWidth - scaleBoxWidth, pixels(rawMarginX))))
@@ -8815,7 +9417,7 @@ public enum ArtifactCropMode {
       if scaleBoxHeight <= centerHeight {
         if !animatingOverlay && zoom > fit && !stringIsEmpty(rawMarginY) && (matching || syncs) {
           if !matching, !settled, let anchor, let point {
-            let anchorContentY = anchor.y / screen.y - insetY
+            let anchorContentY = anchor.to.y / screen.y - insetY
             marginY = ViewerZoom.layoutFloor(max(0, min(centerHeight - scaleBoxHeight, anchorContentY - point.1 * zoom)))
           } else {
             marginY = ViewerZoom.layoutFloor(max(0, min(centerHeight - scaleBoxHeight, pixels(rawMarginY))))
@@ -8845,7 +9447,7 @@ public enum ArtifactCropMode {
         pane.scrollTop = overlayExitScrollStart.y + (overlayScrollStart.y - overlayExitScrollStart.y) * overlayProgress
       } else {
         positionPage(in: pane, layer: layer, paneBox: paneBox, screen: screen,
-          anchor: anchor, point: point, zoom: zoom, fits: fitsPane, oldScroll: oldScroll)
+          anchor: anchor?.to, point: point, zoom: zoom, fits: fitsPane, oldScroll: oldScroll)
       }
       matchedScroll = (pane.scrollLeft, pane.scrollTop)
       if parseDiffOverlayActive || parseDiffOverlayLeaving {
@@ -8879,12 +9481,12 @@ public enum ArtifactCropMode {
     /// centered where smaller than the pane; `anchor` (a point of the pane)
     /// keeps the text under it in place. Nothing is clamped before the
     /// layer has a size: a page not yet drawn is left as it is.
-    private func applyZoom(about anchor: (x: Double, y: Double)?, matching: Bool = false) {
+    private func applyZoom(about anchor: ViewerZoom.ScrollAnchor?, matching: Bool = false) {
       guard !overlayFlipActive else { return }
       applyZoomLayout(about: anchor, matching: matching)
     }
 
-    private func applyZoomLayout(about anchor: (x: Double, y: Double)?, matching: Bool = false) {
+    private func applyZoomLayout(about anchor: ViewerZoom.ScrollAnchor?, matching: Bool = false) {
       guard let pane = parsePane, let layer = shownLayer() else { return }
       if codeLayerShown {
         setPaneAtFit(pane, false)
@@ -8925,12 +9527,19 @@ public enum ArtifactCropMode {
         layer.style.setProperty("zoom", doubleToString(zoom))
         layer.setAttribute(data("zoom"), doubleToString(zoom))
         lastFit = ViewerZoom.actualSize
-        if let anchor, previous > 0, abs(zoom - previous) > 1e-6, let oldBox, let paneBox,
+        if let anchor, previous > 0, (abs(zoom - previous) > 1e-6 || anchor.moved), let oldBox, let paneBox,
           let newBox = layer.getBoundingClientRect()
         {
-          let point = ((paneBox.x + anchor.x - oldBox.x) / previous, (paneBox.y + anchor.y - oldBox.y) / previous)
-          pane.scrollLeft += newBox.x - paneBox.x + point.0 * zoom - anchor.x
-          pane.scrollTop += newBox.y - paneBox.y + point.1 * zoom - anchor.y
+          let screen = screenScale(of: pane, box: paneBox)
+          let point = anchor.contentPoint ?? ViewerZoom.pagePoint(
+            offset: (oldBox.x - paneBox.x, oldBox.y - paneBox.y), screen: screen,
+            anchor: anchor.from, zoom: previous)
+          let scroll = ViewerZoom.pageScroll(
+            fits: false, previous: (left, top), current: (pane.scrollLeft, pane.scrollTop),
+            offset: (newBox.x - paneBox.x, newBox.y - paneBox.y), screen: screen,
+            anchor: anchor.to, point: point, zoom: zoom)
+          pane.scrollLeft = scroll.x
+          pane.scrollTop = scroll.y
         } else {
           pane.scrollLeft = left
           pane.scrollTop = top
@@ -9018,8 +9627,8 @@ public enum ArtifactCropMode {
       // which it needs none, and a size that changed as they came and went
       // would move the fit, the zoom with it, and the bars again.
       let screen = screenScale(of: pane, box: paneBox)
-      let point = ViewerZoom.pagePoint(
-        offset: (oldBox.x - paneBox.x, oldBox.y - paneBox.y), screen: screen, anchor: anchor, zoom: previous)
+      let point = anchor?.contentPoint ?? ViewerZoom.pagePoint(
+        offset: (oldBox.x - paneBox.x, oldBox.y - paneBox.y), screen: screen, anchor: anchor?.from, zoom: previous)
       let screenWidth = box.width / screen.x
       let style = window.getComputedStyle(pane)
       let borderX = pixels(style.getPropertyValue("border-left-width")) + pixels(style.getPropertyValue("border-right-width"))
@@ -9070,10 +9679,13 @@ public enum ArtifactCropMode {
       // Reflowed, never wider than its pane (user, 2026-11-03): what cannot
       // wrap (a figure, a line placed by its zone on its leaf: Hamlet Q1's
       // front cover, 38 em, on a phone) is zoomed down to the pane's width,
-      // its fit with it, so the pane never scrolls sideways.
+      // its fit with it, so the pane never scrolls sideways. On vertical pages
+      // inline height is constrained while horizontal columns scroll freely.
+      let verticalLayer = codeView == nil && writingAxis(of: layer).isVertical
       var across = Double.infinity
       if reflowOn && codeView == nil {
-        across = reflowedWidthFit(layer, at: zoom, screenWidth: screenWidth)
+        across = reflowedWidthFit(
+          layer, at: zoom, screenWidth: screenWidth, screenHeight: verticalLayer ? paneHeight : nil)
         zoom = min(zoom, across)
         fit = min(fit, across)
       }
@@ -9092,9 +9704,10 @@ public enum ArtifactCropMode {
       let chosen = stored.zoom != nil || stored.atFit
       let atFit = chosen && zoom <= fit
       if reflowOn && codeView == nil {
-        setReflowedZoom(layer, zoom, width: screenWidth)
+        setReflowedZoom(layer, zoom, width: screenWidth, height: verticalLayer ? paneHeight : nil)
       } else {
         layer.style.setProperty("zoom", doubleToString(zoom))
+        _ = layer.style.removeProperty("--tei-reflow-height")
       }
       layer.setAttribute(data("zoom"), doubleToString(zoom))
       if reflowOn { _ = pane.style.removeProperty("overflow") }
@@ -9110,16 +9723,19 @@ public enum ArtifactCropMode {
         page.style.setProperty("min-width", stringJoin([doubleToString(roomWidth), "px"], separator: ""))
         page.style.setProperty("min-height", stringJoin([doubleToString(roomHeight), "px"], separator: ""))
       }
-      // Reflowed, its own width read again as it now stands, the pane's
-      // scrollbars back: one the page's height brought cost it that much
-      // width, and the room its run-on lines reach into (`--tei-reflow-width`)
-      // read the width it had without it (user, 2026-11-05: Chrome's 15px
-      // bar). Only how far those lines reach moves; the type area is
-      // centered by its own box (TEIView), whatever that width reads.
-      if reflowOn && codeView == nil, let standing = layer.getBoundingClientRect(),
-        abs(standing.width / screen.x - screenWidth) > 0.25
-      {
-        setReflowedZoom(layer, zoom, width: standing.width / screen.x)
+      // Reflowed, its own width/height read again as it now stands, the pane's
+      // scrollbars back: one the page's height or horizontal columns brought
+      // cost it that much room along the perpendicular axis.
+      if reflowOn && codeView == nil {
+        if verticalLayer {
+          if abs(roomHeight - paneHeight) > 0.25 {
+            setReflowedZoom(layer, zoom, width: screenWidth, height: roomHeight)
+          }
+        } else if let standing = layer.getBoundingClientRect(),
+          abs(standing.width / screen.x - screenWidth) > 0.25
+        {
+          setReflowedZoom(layer, zoom, width: standing.width / screen.x)
+        }
       }
       if let codeView {
         // The code fills the pane at every zoom, its gutter and ground with
@@ -9142,7 +9758,7 @@ public enum ArtifactCropMode {
         sessionStorage.setItem(zoomStorageKey, atFit ? "fit" : doubleToString(zoom))
       }
       positionPage(in: pane, layer: layer, paneBox: paneBox, screen: screen,
-        anchor: held, point: point, zoom: zoom, fits: reflowOn && zoom <= fit, oldScroll: oldScroll)
+        anchor: held?.to, point: point, zoom: zoom, fits: reflowOn && zoom <= fit, oldScroll: oldScroll)
       if reflowOn && codeView == nil {
         keepReflowedPass(layer, in: pane, zoom: zoom, fit: heightFit, asked: asked, across: across)
       }
@@ -9211,6 +9827,10 @@ public enum ArtifactCropMode {
     /// (`ArtifactManifest.retryDelay`). An answer that
     /// names images then pages by them, on the page on screen, and offers
     /// the switch; one that names none keeps it hidden.
+    private func invalidateFrameLabels() {
+      cachedFrameLabels = nil
+    }
+
     private func resetPages() {
       serviceIDs = []
       frameWidths = []
@@ -9219,6 +9839,7 @@ public enum ArtifactCropMode {
       plainImages = []
       liveImages = []
       blankPages = []
+      invalidateFrameLabels()
     }
 
     private func retryManifestNow(url: String) {
@@ -9263,15 +9884,13 @@ public enum ArtifactCropMode {
             root.dispatchEvent(CustomEvent(type: "artifact-manifest-error", detail: reason))
             root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "0"))
             if !pagesInitialized {
-              pageParse()
-            } else if let pending = self.pendingNavigationTarget,
-              let index = ArtifactPaneMatcher.resolveNavigationTarget(pending, in: self.serviceIDs)
-            {
-              self.pendingNavigationTarget = nil
-              self.loadFrame(index)
+              pageParse(manifestSettled: true)
+            } else if case .some = navigation.pendingRequest {
+              open(authoritative: false, manifestSettled: true)
             }
             return
           }
+          self.manifestPending = true
           if firstAttempt {
             if let reason = manifest.error {
               showObjectError(reason) { [self] in
@@ -9282,15 +9901,16 @@ public enum ArtifactCropMode {
             // address until an answer settles it.
             root.dispatchEvent(CustomEvent(type: "artifact-manifest-pending", detail: manifest.error ?? ""))
             root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "0"))
-            if !pagesInitialized {
-              pageParse()
+            // For `markupFollowsCanvas`, the single markup pane is not a canvas
+            // list; leave the initial target/pane intact until the manifest retries.
+            if !pagesInitialized && !parseFollowsFrame {
+              pageParse(manifestSettled: false)
             }
           } else if errorEl == nil, let reason = manifest.error {
             showObjectError(reason) { [self] in
               self.retryManifestNow(url: url)
             }
           }
-          self.manifestPending = true
           retryManifest(url: url)
           return
         case .none:
@@ -9315,24 +9935,16 @@ public enum ArtifactCropMode {
           }
           root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "0"))
           if !pagesInitialized {
-            pageParse()
+            pageParse(manifestSettled: true)
+          } else if case .some = navigation.pendingRequest {
+            open(authoritative: false, manifestSettled: true)
           }
           return
         }
         clearObjectError()
         manifestFailed = false
-        if pagesInitialized, case .none = pendingNavigationTarget {
-          if frameIndex < serviceIDs.count && !stringIsEmpty(serviceIDs[frameIndex]) {
-            startService = serviceIDs[frameIndex]
-            startOccurrence = ArtifactPaneMatcher.occurrenceOf(
-              service: startService, atIndex: frameIndex, in: serviceIDs)
-            startFrame = frameIndex
-          } else {
-            startService = ""
-            startOccurrence = nil
-            startFrame = frameIndex
-          }
-        }
+        navigation.prepareForAuthoritativeReload(
+          currentFrameIndex: frameIndex, serviceIDs: serviceIDs, pagesInitialized: pagesInitialized)
         for (_, canvas) in frameViews { canvas.detach() }
         frameViews = []
         shownFrame = nil
@@ -9349,12 +9961,13 @@ public enum ArtifactCropMode {
           frameHeights.append(page.height)
           frameLabels.append(page.label)
         }
+        invalidateFrameLabels()
         pagesInitialized = true
         if confirmed {
           confirmFrameSwitch()
         }
         root.dispatchEvent(CustomEvent(type: "artifact-manifest-load", detail: "\(serviceIDs.count)"))
-        open()
+        open(authoritative: true, manifestSettled: true)
       }
     }
 
@@ -9381,7 +9994,7 @@ public enum ArtifactCropMode {
 
     /// No manifest: the pages are the markup's own, in its order. A
     /// windowed markup counts them all and knows the image of those drawn.
-    private func pageParse() {
+    private func pageParse(manifestSettled: Bool = true) {
       manifestFailed = true
       resetPages()
       if windowed {
@@ -9406,33 +10019,64 @@ public enum ArtifactCropMode {
           frameLabels.append("")
         }
       }
+      invalidateFrameLabels()
       pagesInitialized = !serviceIDs.isEmpty
-      open()
+      let noManifest = stringIsEmpty(manifestURL)
+      open(authoritative: noManifest, manifestSettled: noManifest || manifestSettled)
     }
 
-    /// The page asked for (consuming any pending `artifact-show-service`
-    /// target once the manifest settles), else the one this reader
-    /// was last on.
-    private func open() {
-      guard !serviceIDs.isEmpty else { return }
-      if let pending = pendingNavigationTarget,
-        let resolved = ArtifactPaneMatcher.resolveNavigationTarget(pending, in: serviceIDs)
-      {
-        pendingNavigationTarget = nil
-        loadFrame(max(0, min(resolved, serviceIDs.count - 1)))
-        return
-      }
-      if manifestLoaded || stringIsEmpty(manifestURL) {
-        pendingNavigationTarget = nil
-      }
-      let asked =
-        ArtifactPaneMatcher.frameIndex(ofService: startService, in: serviceIDs, occurrence: startOccurrence)
-        ?? startFrame
-        ?? savedFrameIndex()
-      loadFrame(max(0, min(asked, serviceIDs.count - 1)))
+    /// Resolves and opens the target page once `serviceIDs` is populated.
+    private func open(authoritative: Bool, manifestSettled: Bool) {
+      guard let resolved = navigation.resolveOpen(
+        in: serviceIDs,
+        authoritative: authoritative,
+        manifestSettled: manifestSettled,
+        parseFollowsFrame: parseFollowsFrame)
+      else { return }
+      loadFrame(resolved.index, persist: resolved.persist)
     }
 
-    private func loadFrame(_ idx: Int) {
+    /// Unified navigation entry point for all manual pager actions and
+    /// programmatic host navigation events.
+    private func requestNavigation(
+      _ target: ArtifactNavigationTarget,
+      source: ArtifactNavigationState.Source,
+      mismatch: ArtifactNavigationState.MismatchBehavior
+    ) {
+      let action = navigation.request(
+        target,
+        source: source,
+        mismatch: mismatch,
+        serviceIDs: serviceIDs,
+        pagesInitialized: pagesInitialized,
+        manifestPending: manifestPending,
+        parseFollowsFrame: parseFollowsFrame)
+      switch action {
+      case .load(let index, let persist):
+        loadFrame(index, persist: persist)
+      case .loadProvisional(let index):
+        loadFrame(index, persist: false)
+      case .deferUntilReady(let displayIndex):
+        if let displayIndex {
+          reflectDeferredPageInput(index: displayIndex)
+        }
+      case .ignore:
+        break
+      }
+    }
+
+    private func reflectDeferredPageInput(index: Int) {
+      let page = min(max(0, index), Int.max - 1) + 1
+      if let input = pageInput as? HTML.HTMLInputElement {
+        input.value = intToString(page)
+      }
+      if let input = pageInput {
+        let digits = PaginationView.decimalDigits(of: max(serviceIDs.count, page))
+        PaginationView.updateBoxWidth(of: input, digitCount: digits, size: .medium)
+      }
+    }
+
+    private func loadFrame(_ idx: Int, persist: Bool = true) {
       guard idx >= 0, idx < serviceIDs.count else { return }
       // Complete the last gesture against the outgoing leaf. The new
       // canvas reads the saved zoom synchronously in fitToViewport().
@@ -9454,9 +10098,11 @@ public enum ArtifactCropMode {
       clearCorrespondence()
       frameIndex = idx
       root.setAttribute(data("current-frame-index"), intToString(frameIndex))
-      saveFrameIndex()
-      updateUI()
-      showFrame(idx)
+      if persist {
+        saveFrameIndex()
+      }
+      let frameLabel = updateUI()
+      showFrame(idx, accessibleLabel: frameLabel)
     }
 
     private func ensureErrorHost() -> DOM.Element {
@@ -9610,7 +10256,9 @@ public enum ArtifactCropMode {
       shownFrame = nil
     }
 
-    private func showFrame(_ idx: Int, matchingParse: ViewerZoom.Region? = nil) {
+    private func showFrame(
+      _ idx: Int, matchingParse: ViewerZoom.Region? = nil, accessibleLabel: String? = nil
+    ) {
       primaryFrameFailed = false
       if showingFrameError { clearObjectError() }
       // A page with images off, invalid/unavailable dimensions, or shown with
@@ -9647,7 +10295,8 @@ public enum ArtifactCropMode {
       }
       if let shown = shownFrame, shown !== canvas { shown.hide() }
       shownFrame = canvas
-      canvas.setAccessibleLabel(label(of: idx))
+      let resolvedLabel = accessibleLabel ?? label(of: idx)
+      canvas.setAccessibleLabel(resolvedLabel)
       canvas.show(width: frameWidths[idx], height: frameHeights[idx], images: images, live: live)
       if let parseRegion = matchingParse, syncs {
         // Opening Frame from Parse diff or Parse alone: bring the scan to where
@@ -9667,7 +10316,7 @@ public enum ArtifactCropMode {
       showFind()
       if frameDiffOverlayActive {
         showCompareLayers()
-        showCompareFrame(idx)
+        showCompareFrame(idx, accessibleLabel: resolvedLabel)
         applyZoom(about: nil)
         applyCompareOverlay()
       } else {
@@ -9830,7 +10479,7 @@ public enum ArtifactCropMode {
       return canvas
     }
 
-    private func showCompareFrame(_ idx: Int) {
+    private func showCompareFrame(_ idx: Int, accessibleLabel: String? = nil) {
       guard frameDiffOverlayActive, let slot = compareFrameSlot,
         idx >= 0, idx < serviceIDs.count, hasFrameSize(idx), !isBlank(idx)
       else {
@@ -9863,7 +10512,7 @@ public enum ArtifactCropMode {
         compareFrameFailed = false
       }
       shownCompareFrame = canvas
-      canvas.setAccessibleLabel(label(of: idx))
+      canvas.setAccessibleLabel(accessibleLabel ?? label(of: idx))
       if needsRetry {
         compareFrameFailed = false
         reflectFrameLoadFailure()
@@ -10236,7 +10885,8 @@ public enum ArtifactCropMode {
       return removed
     }
 
-    private func updateUI() {
+    @discardableResult
+    private func updateUI() -> String {
       let page = min(max(0, frameIndex), Int.max - 1) + 1
       let total = serviceIDs.count
       if let input = pageInput as? HTML.HTMLInputElement {
@@ -10263,6 +10913,7 @@ public enum ArtifactCropMode {
       // button that looked dead—which is worse than a dead one.
       setPageTurn(prevBtn, disabled: frameIndex <= 0)
       setPageTurn(nextBtn, disabled: frameIndex >= total - 1)
+      return frameLabel
     }
 
     /// What the header names a page (user, 2026-11-02), one kind for every
@@ -10271,55 +10922,42 @@ public enum ArtifactCropMode {
     /// (each page's `pb n`, or for text alone the host's printed page,
     /// `data-printed-page`) where every page has one; else each image's
     /// place in the provider's sequence (1, 2, 3); text alone, nothing.
-    private static func isMeaningfulLabel(_ raw: String) -> Bool {
-      let trimmed = stringTrim(raw)
-      return !stringIsEmpty(trimmed) && !stringEquals(trimmed, "-") && !stringEquals(trimmed, "–")
-        && !stringEquals(trimmed, "—")
+    private func resolvedFrameLabels() -> [String] {
+      if let cached = cachedFrameLabels, cached.count == serviceIDs.count {
+        return cached
+      }
+      let resolved = ArtifactPaneMatcher.resolveFrameLabels(
+        serviceIDs: serviceIDs,
+        frameLabels: frameLabels,
+        manifestURL: manifestURL,
+        hostPrintedPage: root.dataset["printed-page"] ?? "",
+        windowed: windowed
+      ) {
+        let panes = parsePanes
+        var entries: [ArtifactPaneMatcher.PaneLabelEntry] = []
+        entries.reserveCapacity(panes.count)
+        for (position, pane) in panes.enumerated() {
+          let identity = ArtifactPaneMatcher.PaneIdentity(
+            position: position,
+            serviceID: drawnServiceID(of: pane),
+            pageIndex: ArtifactPageInput.parseNonNegativeIndex(pane.dataset["page-index"] ?? ""),
+            occurrence: ArtifactPageInput.parseNonNegativeIndex(pane.getAttribute(data("service-occurrence")) ?? ""))
+          entries.append(
+            ArtifactPaneMatcher.PaneLabelEntry(
+              identity: identity,
+              label: pane.dataset["label"] ?? ""))
+        }
+        return entries
+      }
+      cachedFrameLabels = resolved
+      return resolved
     }
 
     private func label(of index: Int) -> String {
-      guard index < serviceIDs.count else { return "" }
-      let count = serviceIDs.count
-      if frameLabels.count >= count, frameLabels.prefix(count).allSatisfy(Self.isMeaningfulLabel) {
-        return stringTrim(frameLabels[index])
-      }
-      if let printed = printedLabels(count: count) { return printed[index] }
-      // Text alone has no images, so no ordinals (user, 2026-11-02): its
-      // printed pages or nothing, never a count from the cover.
-      // A page of no image names none, or only itself (`#page`).
-      if stringIsEmpty(manifestURL), serviceIDs.allSatisfy({ stringIsEmpty($0) || stringStartsWith($0, "#") }) {
-        return ""
-      }
-      return intToString(index + 1)
-    }
-
-    /// The labels printed on the pages, by place, when every page has one;
-    /// nil otherwise (a page not drawn yet says none).
-    private func printedLabels(count: Int) -> [String]? {
-      var labels: [String] = []
-      for _ in 0..<count { labels.append("") }
-      let host = stringTrim(root.dataset["printed-page"] ?? "")
-      if count == 1, !stringIsEmpty(host) { return [host] }
-      for (position, pane) in parsePanes.enumerated() {
-        let service = drawnServiceID(of: pane)
-        let pageIdx = ArtifactPageInput.parseNonNegativeIndex(pane.dataset["page-index"] ?? "")
-        let occ = ArtifactPageInput.parseNonNegativeIndex(pane.getAttribute(data("service-occurrence")) ?? "")
-        let identity = ArtifactPaneMatcher.PaneIdentity(
-          position: position, serviceID: service, pageIndex: pageIdx, occurrence: occ)
-        var seenForService = 0
-        if !stringIsEmpty(service) {
-          for earlier in 0..<position
-          where stringEquals(drawnServiceID(of: parsePanes[earlier]), service) {
-            seenForService += 1
-          }
-        }
-        guard let place = ArtifactPaneMatcher.canvasIndex(
-          for: identity, occurrence: seenForService, in: serviceIDs, windowed: windowed),
-          place >= 0, place < count
-        else { continue }
-        labels[place] = stringTrim(pane.dataset["label"] ?? "")
-      }
-      return labels.allSatisfy({ !stringIsEmpty($0) }) ? labels : nil
+      guard index >= 0, index < serviceIDs.count else { return "" }
+      let resolved = resolvedFrameLabels()
+      guard index < resolved.count else { return "" }
+      return resolved[index]
     }
 
     /// A page turn's enabled state, on the property and in the class.
@@ -10339,25 +10977,28 @@ public enum ArtifactCropMode {
       }
     }
 
-    private func commitPageInput() {
+    private func commitPageInput(explicit: Bool = true) {
       guard let input = pageInput else { return }
-      let total = serviceIDs.count
-      guard total > 0 else {
-        (input as? HTML.HTMLInputElement)?.value = "1"
-        return
-      }
-      guard let page = ArtifactPageInput.parse(input.inputValue, total: total) else {
-        // Invalid (empty, 0, non-numeric, decimal, signed, scientific): snap back to current page (1-based)
-        (input as? HTML.HTMLInputElement)?.value = intToString(min(max(0, frameIndex), Int.max - 1) + 1)
+      let authoritativeTotal =
+        (navigation.authority == .authoritative || (!manifestPending && pagesInitialized && !serviceIDs.isEmpty))
+        ? serviceIDs.count : Int.max
+      let currentDisplay = navigation.displayIndex(currentFrameIndex: frameIndex)
+      guard let page = ArtifactPageInput.parse(input.inputValue, total: authoritativeTotal) else {
+        // Invalid (empty, 0, non-numeric, decimal, signed, scientific): snap back to current/requested page (1-based).
+        (input as? HTML.HTMLInputElement)?.value = intToString(min(max(0, currentDisplay), Int.max - 1) + 1)
         return
       }
       let idx = page - 1
-      if idx == frameIndex {
-        // Already on this page—still normalize display (e.g. leading zeros, overshoot clamp)
+      let supersedesProgrammatic = explicit && navigation.pendingRequest?.source == .programmatic
+      if idx == currentDisplay && !supersedesProgrammatic {
+        // Already on this page—still normalize display (e.g. leading zeros, overshoot clamp).
         (input as? HTML.HTMLInputElement)?.value = intToString(page)
         return
       }
-      loadFrame(idx)
+      requestNavigation(
+        ArtifactNavigationTarget(serviceID: "", canvasIndex: idx, requestedAtGeneration: manifestGeneration),
+        source: .manual,
+        mismatch: .clampCanvasIndex)
     }
 
     /// Marks the starting SSR `.tei-page` active before `loadManifest` finishes
@@ -10366,7 +11007,8 @@ public enum ArtifactCropMode {
     /// manifest request is in flight.
     private func activateInitialParse() {
       let panes = parsePanes
-      let asked = min(max(0, startFrame ?? savedFrameIndex()), Int.max - 1)
+      let asked = min(max(0, navigation.initialTarget?.canvasIndex ?? navigation.savedIndex), Int.max - 1)
+      let initialService = navigation.initialTarget?.serviceID ?? ""
       guard !panes.isEmpty else {
         frameIndex = asked
         root.setAttribute(data("current-frame-index"), intToString(frameIndex))
@@ -10386,7 +11028,7 @@ public enum ArtifactCropMode {
       var activeIndex = asked
       if let matchedPosition = ArtifactPaneMatcher.matchPane(
         targetIndex: asked,
-        targetService: startService,
+        targetService: initialService,
         serviceIDs: serviceIDs,
         panes: paneIdentities(of: panes),
         windowed: windowed)
@@ -10453,7 +11095,7 @@ public enum ArtifactCropMode {
         if e.metaKey || e.ctrlKey { return }
         let key = e.key
         if stringEquals(key, "Escape") {
-          let currentPage = intToString(frameIndex + 1)
+          let currentPage = intToString(navigation.displayIndex(currentFrameIndex: frameIndex) + 1)
           if let input = pageInput as? HTML.HTMLInputElement, !stringEquals(input.value, currentPage) {
             input.value = currentPage
             e.preventDefault()
@@ -10472,14 +11114,14 @@ public enum ArtifactCropMode {
           e.stopPropagation()
         }
         if stringEquals(key, "Enter") {
-          commitPageInput()
+          commitPageInput(explicit: true)
           pageInput?.blur()
         }
       }
-      pageInput?.addEventListener(.change) { [self] _ in commitPageInput() }
+      pageInput?.addEventListener(.change) { [self] _ in commitPageInput(explicit: true) }
       pageInput?.addEventListener(.blur) { [self] _ in
         // Always re-validate on blur (0, empty, or out-of-range → current page, min 1)
-        commitPageInput()
+        commitPageInput(explicit: false)
       }
 
       keyDownListener = window.addEventListener(.keydown) { [self] e in
@@ -11270,7 +11912,7 @@ public enum ArtifactCropMode {
       var blocks: [(id: Int32, box: StructureRow)] = []
       var blockIndices: [Int32: Int] = [:]
       func editionRows(of roots: [DOM.Element]) -> [StructureRow] {
-        let axis = roots.first.map { writingAxis(of: $0) } ?? .horizontal
+        let axis = roots.first.map { writingAxis(of: $0) } ?? .horizontalLTR
         let isRTL = roots.first.map { isRightToLeft(of: $0) } ?? false
         let hasColumns = roots.contains { $0.querySelector(".tei-column") != nil }
         var activeColumnID: Int32 = -1
@@ -11324,7 +11966,8 @@ public enum ArtifactCropMode {
             let alignment = Self.alignment(of: style)
             let em = pixels(style.getPropertyValue("font-size"))
             let nodeAxis = InkExtent.WritingAxis.from(
-              cssWritingMode: style.getPropertyValue("writing-mode"))
+              cssWritingMode: style.getPropertyValue("writing-mode"),
+              direction: style.getPropertyValue("direction"))
             for line in inkLines(of: node, in: parent, context: context, range: range) {
               let row = StructureRow(
                 left: (line.left - box.x) / scale, top: (line.top - box.y) / scale, right: (line.right - box.x) / scale,
@@ -11993,7 +12636,8 @@ public enum ArtifactCropMode {
           let parentStyle = window.getComputedStyle(parent)
           let em = pixels(parentStyle.getPropertyValue("font-size"))
           let nodeAxis = InkExtent.WritingAxis.from(
-            cssWritingMode: parentStyle.getPropertyValue("writing-mode"))
+            cssWritingMode: parentStyle.getPropertyValue("writing-mode"),
+            direction: parentStyle.getPropertyValue("direction"))
           let rawData = node.data
           let rawBytes = Array(rawData.utf8)
           let hasLeadSpace: Bool = {
@@ -12305,7 +12949,7 @@ public enum ArtifactCropMode {
         guard !parseDiffUnavailable else { return }
         let prop: (rows: [StructureRow], sigs: [String], axis: InkExtent.WritingAxis) = propRoot.map {
           extractGroup(in: $0, box: propBox, scale: propScale, excludeColumns: excludeColumns)
-        } ?? ([], [], .horizontal)
+        } ?? ([], [], .horizontalLTR)
         guard !parseDiffUnavailable else { return }
         let prevRaw: (rows: [StructureRow], sigs: [String], axis: InkExtent.WritingAxis) = {
           guard let prevRoot, let pb = prevBoxOpt else { return ([], [], prop.axis) }
@@ -12620,6 +13264,7 @@ public enum ArtifactCropMode {
       let elements: [(index: Int, parts: [DOM.Element], parsed: OverlayRegistration.ParsedElementZone)]
       let parsedElements: [OverlayRegistration.ParsedElementZone]
       let drawings: [Int: DOM.Element]
+      let drawingGeometries: [Int: SVGDrawingHitTest.Drawing]
     }
 
     private var wordLinks: WordLinks?
@@ -12688,12 +13333,19 @@ public enum ArtifactCropMode {
       let parsedElements = OverlayRegistration.parseElementZones(page.getAttribute(data("element-zones")) ?? "")
       var elements: [(index: Int, parts: [DOM.Element], parsed: OverlayRegistration.ParsedElementZone)] = []
       var drawings: [Int: DOM.Element] = [:]
+      var drawingGeometries: [Int: SVGDrawingHitTest.Drawing] = [:]
       for parsed in parsedElements {
         let parts = layer.querySelectorAll(
           stringJoin(["[data-gloss-element='", intToString(parsed.elementIndex), "']"], separator: ""))
         for part in parts {
           if let drawing = part.querySelector(".tei-figure-drawing > svg") {
             drawings[parsed.elementIndex] = drawing
+            if let compiled = SVGDrawingHitTest.compile(svgElement: drawing) {
+              drawingGeometries[parsed.elementIndex] = compiled
+              for url in compiled.externalURLs {
+                SVGDrawingHitTest.ExternalDrawings.prefetch(url)
+              }
+            }
             break
           }
         }
@@ -12701,7 +13353,8 @@ public enum ArtifactCropMode {
       }
       let made = WordLinks(
         key: key, isVertical: isVertical, words: words, wordCandidates: wordCandidates,
-        elements: elements, parsedElements: parsedElements, drawings: drawings)
+        elements: elements, parsedElements: parsedElements, drawings: drawings,
+        drawingGeometries: drawingGeometries)
       if compare { compareWordLinks = made } else { wordLinks = made }
       return made
     }
@@ -12893,18 +13546,29 @@ public enum ArtifactCropMode {
     }
 
     /// Resolves an encoded element hit at scan `point` (0–1000) by testing each
-    /// fragment polygon independently (never unioning disjoint zones).
+    /// fragment polygon independently (never unioning disjoint zones). For
+    /// linked SVG drawings in side-by-side mode, tests painted fills and strokes
+    /// in SVG-local coordinates so correspondence still works when the
+    /// transcript pane is detached, offscreen, clipped, or covered.
     private func elementAt(
       _ point: (x: Double, y: Double), in links: WordLinks
     ) -> (index: Int, parts: [DOM.Element], parsed: OverlayRegistration.ParsedElementZone)? {
       let hit = OverlayRegistration.resolveElementHit(point: point, elements: links.parsedElements) { index, x, y in
         guard let drawing = links.drawings[index] else { return true }
-        // Overlay mouse events already hit the actual SVG via visiblePainted.
-        // Falling through to its rectangular scan zone would fill every hole.
-        guard !self.overlayOn, let rect = drawing.getBoundingClientRect(), rect.width > 0, rect.height > 0,
-          let painted = document.elementFromPoint(rect.x + x * rect.width, rect.y + y * rect.height)
-        else { return false }
-        return painted.id != drawing.id && drawing.contains(painted)
+        // Direct viewport hit testing on the visible overlay already resolves
+        // painted SVG hits via `visiblePainted`; falling through here in overlay
+        // mode means the pointer was over a transparent hole.
+        guard !self.overlayOn else { return false }
+        guard let geometry = links.drawingGeometries[index] else { return false }
+        let rect = drawing.getBoundingClientRect()
+        let viewportW = rect.map { $0.width > 0 ? $0.width : 0 } ?? 0
+        let viewportH = rect.map { $0.height > 0 ? $0.height : 0 } ?? 0
+        return geometry.containsPaintedPoint(
+          normalizedX: x,
+          normalizedY: y,
+          viewportWidth: viewportW,
+          viewportHeight: viewportH,
+          resolveExternal: { url in SVGDrawingHitTest.ExternalDrawings.document(for: url) })
       }
       guard let hit else { return nil }
       return links.elements.first(where: { $0.index == hit.elementIndex })
@@ -14086,7 +14750,8 @@ public enum ArtifactCropMode {
     private func activateInitialCompareParse() {
       let panes = comparePanes
       guard !panes.isEmpty else { return }
-      let asked = min(max(0, startFrame ?? savedFrameIndex()), Int.max - 1)
+      let asked = min(max(0, navigation.initialTarget?.canvasIndex ?? navigation.savedIndex), Int.max - 1)
+      let initialService = navigation.initialTarget?.serviceID ?? ""
       if parseFollowsFrame {
         let frames = parseFrames
         let shown = frames.isEmpty || frames.contains(asked + 1)
@@ -14097,7 +14762,7 @@ public enum ArtifactCropMode {
       }
       let matchedPosition = ArtifactPaneMatcher.matchPane(
         targetIndex: asked,
-        targetService: startService,
+        targetService: initialService,
         serviceIDs: serviceIDs,
         panes: paneIdentities(of: panes),
         windowed: windowed)
@@ -14218,8 +14883,8 @@ public enum ArtifactCropMode {
         }, capture: true, passive: false)
       _ = pane.addEventListener("keydown", { [self] e in self.compareZoomKey(e) }, capture: false, passive: false)
       _ = pane.addEventListener("scroll", { [self] _ in self.compareScrolled() }, capture: false, passive: true)
-      _ = pane.addEventListener("touchstart", { [self] e in self.comparePinch(e) }, capture: false, passive: false)
-      _ = pane.addEventListener("touchmove", { [self] e in self.comparePinch(e) }, capture: false, passive: false)
+      _ = pane.addEventListener("touchstart", { [self] e in self.comparePinch(e, isStart: true) }, capture: false, passive: false)
+      _ = pane.addEventListener("touchmove", { [self] e in self.comparePinch(e, isStart: false) }, capture: false, passive: false)
       _ = pane.addEventListener(
         "touchcancel",
         { [self] _ in
@@ -14229,8 +14894,8 @@ public enum ArtifactCropMode {
       _ = pane.addEventListener(
         "touchend",
         { [self] e in
-          if e.touchCount < 2 { self.comparePinchStart = nil }
-          if e.touchCount < 1 { self.compareTouchStart = nil }
+          if e.touchCount != 2 { self.comparePinchStart = nil }
+          if e.touchCount != 1 { self.compareTouchStart = nil }
         }, capture: false, passive: true)
       _ = pane.addEventListener(
         "gesturestart",
@@ -14279,6 +14944,10 @@ public enum ArtifactCropMode {
     }
 
     private func zoomCompare(to value: Double, about anchor: (x: Double, y: Double)) {
+      zoomCompare(to: value, about: ViewerZoom.ScrollAnchor(at: anchor))
+    }
+
+    private func zoomCompare(to value: Double, about anchor: ViewerZoom.ScrollAnchor) {
       if typedParse {
         typedZoom = value
         applyCompareZoom(about: anchor)
@@ -14313,7 +14982,7 @@ public enum ArtifactCropMode {
         about: anchor)
     }
 
-    private func comparePinch(_ event: Event) {
+    private func comparePinch(_ event: Event, isStart: Bool) {
       if overlayFlipActive {
         event.preventDefault()
         return
@@ -14322,8 +14991,9 @@ public enum ArtifactCropMode {
         event.preventDefault()
         guard compareOverlayRests, let pane = compareParsePane, let box = pane.getBoundingClientRect() else { return }
         if event.touchCount == 1 {
+          comparePinchStart = nil
           let x = event.touchClientX(0), y = event.touchClientY(0)
-          if let last = compareTouchStart { panCompareOverlay(by: x - last.x, y - last.y) }
+          if !isStart, let last = compareTouchStart { panCompareOverlay(by: x - last.x, y - last.y) }
           compareTouchStart = (x, y)
         } else if event.touchCount == 2 {
           compareTouchStart = nil
@@ -14331,27 +15001,77 @@ public enum ArtifactCropMode {
           let x1 = event.touchClientX(1), y1 = event.touchClientY(1)
           let distance = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).squareRoot()
           guard distance > 0 else { return }
-          guard let start = comparePinchStart else {
-            comparePinchStart = (distance, shownCompareFrame?.placement?.zoom ?? 1.0)
+          let clientMidX = (x0 + x1) / 2
+          let clientMidY = (y0 + y1) / 2
+          let existingPinch = comparePinchStart
+          if isStart || existingPinch?.overlay != true {
+            guard let p = shownCompareFrame?.placement, p.zoom > 0 else {
+              comparePinchStart = nil
+              return
+            }
+            comparePinchStart = ViewerZoom.TouchPinch(
+              distance: distance, zoom: p.zoom,
+              contentX: (clientMidX - p.x - p.panX) / p.zoom,
+              contentY: (clientMidY - p.y - p.panY) / p.zoom,
+              centerX: clientMidX - box.x, centerY: clientMidY - box.y,
+              overlay: true)
             return
           }
-          zoomCompareOverlay(
-            toFrameZoom: start.zoom * distance / start.distance, about: ((x0 + x1) / 2 - box.x, (y0 + y1) / 2 - box.y))
+          guard let start = comparePinchStart, let targetZoom = start.zoom(forDistance: distance) else { return }
+          pinchCompareOverlay(
+            toFrameZoom: targetZoom,
+            content: (start.contentX, start.contentY),
+            clientPoint: (clientMidX, clientMidY))
+        } else {
+          comparePinchStart = nil
+          compareTouchStart = nil
         }
         return
       }
-      guard !codeShown, !parseDiffOverlayActive, event.touchCount == 2, let pane = compareParsePane, let box = pane.getBoundingClientRect() else { return }
+      guard !codeShown, !parseDiffOverlayActive, let pane = compareParsePane, let box = pane.getBoundingClientRect() else { return }
+      guard event.touchCount == 2 else {
+        if isStart { comparePinchStart = nil }
+        return
+      }
       let x0 = event.touchClientX(0), y0 = event.touchClientY(0)
       let x1 = event.touchClientX(1), y1 = event.touchClientY(1)
       let distance = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).squareRoot()
       guard distance > 0 else { return }
       event.preventDefault()
-      guard let start = comparePinchStart else {
-        comparePinchStart = (distance, currentCompareZoom())
+      let cx = (x0 + x1) / 2 - box.x
+      let cy = (y0 + y1) / 2 - box.y
+      let existingPinch = comparePinchStart
+      if isStart || existingPinch?.overlay != false {
+        let startZoom = currentCompareZoom()
+        var contentX = Double.nan
+        var contentY = Double.nan
+        if let layer = shownCompareLayer(), let layerBox = layer.getBoundingClientRect(), startZoom > 0 {
+          let screen = screenScale(of: pane, box: box)
+          if let pt = ViewerZoom.pagePoint(
+            offset: (layerBox.x - box.x, layerBox.y - box.y), screen: screen,
+            anchor: (cx, cy), zoom: startZoom)
+          {
+            contentX = pt.0
+            contentY = pt.1
+          }
+        }
+        comparePinchStart = ViewerZoom.TouchPinch(
+          distance: distance, zoom: startZoom,
+          contentX: contentX, contentY: contentY,
+          centerX: cx, centerY: cy,
+          overlay: false)
         return
       }
-      let anchor = ((x0 + x1) / 2 - box.x, (y0 + y1) / 2 - box.y)
-      zoomCompare(to: start.zoom * distance / start.distance, about: anchor)
+      guard var start = comparePinchStart, let targetZoom = start.zoom(forDistance: distance) else { return }
+      let fixedPoint: (Double, Double)? =
+        (!reflowOn && start.contentX.isFinite && start.contentY.isFinite)
+        ? (start.contentX, start.contentY) : nil
+      let anchor = ViewerZoom.ScrollAnchor(
+        from: (start.lastCenterX, start.lastCenterY), to: (cx, cy), contentPoint: fixedPoint)
+      start.lastCenterX = cx
+      start.lastCenterY = cy
+      comparePinchStart = start
+      zoomCompare(to: targetZoom, about: anchor)
     }
 
     private func beginComparePan(_ event: Event) {
@@ -14545,7 +15265,7 @@ public enum ArtifactCropMode {
       if compareSyncs { scheduleParseMatchFromCompare() }
     }
 
-    private func applyCompareZoom(about anchor: (x: Double, y: Double)?, matching: Bool = false) {
+    private func applyCompareZoom(about anchor: ViewerZoom.ScrollAnchor?, matching: Bool = false) {
       guard compareActive, !codeShown, let pane = compareParsePane, let layer = shownCompareLayer() else { return }
       if typedParse {
         setPaneAtFit(pane, false)
@@ -14560,12 +15280,19 @@ public enum ArtifactCropMode {
         layer.style.setProperty("zoom", doubleToString(zoom))
         layer.setAttribute(data("zoom"), doubleToString(zoom))
         lastCompareFit = ViewerZoom.actualSize
-        if let anchor, previous > 0, abs(zoom - previous) > 1e-6, let oldBox, let paneBox,
+        if let anchor, previous > 0, (abs(zoom - previous) > 1e-6 || anchor.moved), let oldBox, let paneBox,
           let newBox = layer.getBoundingClientRect()
         {
-          let point = ((paneBox.x + anchor.x - oldBox.x) / previous, (paneBox.y + anchor.y - oldBox.y) / previous)
-          pane.scrollLeft += newBox.x - paneBox.x + point.0 * zoom - anchor.x
-          pane.scrollTop += newBox.y - paneBox.y + point.1 * zoom - anchor.y
+          let screen = screenScale(of: pane, box: paneBox)
+          let point = anchor.contentPoint ?? ViewerZoom.pagePoint(
+            offset: (oldBox.x - paneBox.x, oldBox.y - paneBox.y), screen: screen,
+            anchor: anchor.from, zoom: previous)
+          let scroll = ViewerZoom.pageScroll(
+            fits: false, previous: (left, top), current: (pane.scrollLeft, pane.scrollTop),
+            offset: (newBox.x - paneBox.x, newBox.y - paneBox.y), screen: screen,
+            anchor: anchor.to, point: point, zoom: zoom)
+          pane.scrollLeft = scroll.x
+          pane.scrollTop = scroll.y
         } else {
           pane.scrollLeft = left
           pane.scrollTop = top
@@ -14583,8 +15310,8 @@ public enum ArtifactCropMode {
       let previous = currentCompareZoom()
       let oldScroll = (x: pane.scrollLeft, y: pane.scrollTop)
       let screen = screenScale(of: pane, box: paneBox)
-      let point = ViewerZoom.pagePoint(
-        offset: (oldBox.x - paneBox.x, oldBox.y - paneBox.y), screen: screen, anchor: anchor, zoom: previous)
+      let point = anchor?.contentPoint ?? ViewerZoom.pagePoint(
+        offset: (oldBox.x - paneBox.x, oldBox.y - paneBox.y), screen: screen, anchor: anchor?.from, zoom: previous)
       let style = window.getComputedStyle(pane)
       let borderX = pixels(style.getPropertyValue("border-left-width")) + pixels(style.getPropertyValue("border-right-width"))
       let borderY = pixels(style.getPropertyValue("border-top-width")) + pixels(style.getPropertyValue("border-bottom-width"))
@@ -14599,6 +15326,7 @@ public enum ArtifactCropMode {
         return
       }
       let screenWidth = box.width / screen.x
+      let verticalLayer = writingAxis(of: layer).isVertical
       guard let reflowed = reflowedFit(layer, paneHeight: paneHeight, width: screenWidth) else {
         _ = pane.style.removeProperty("overflow")
         return
@@ -14606,14 +15334,15 @@ public enum ArtifactCropMode {
       let fit = reflowed
       var zoom = (anchor == nil && (compareAtFit ?? true))
         ? fit : max(fit, min(maxZoom(fit: fit), compareZoom ?? ViewerZoom.actualSize))
-      let across = reflowedWidthFit(layer, at: zoom, screenWidth: screenWidth)
+      let across = reflowedWidthFit(
+        layer, at: zoom, screenWidth: screenWidth, screenHeight: verticalLayer ? paneHeight : nil)
       zoom = min(zoom, across)
       let finalFit = min(fit, across)
       if compareAtFit != nil {
         compareZoom = zoom
         compareAtFit = zoom <= finalFit
       }
-      setReflowedZoom(layer, zoom, width: screenWidth)
+      setReflowedZoom(layer, zoom, width: screenWidth, height: verticalLayer ? paneHeight : nil)
       layer.setAttribute(data("zoom"), doubleToString(zoom))
       _ = pane.style.removeProperty("overflow")
       let roomWidth = pane.clientWidth > 0 ? min(pane.clientWidth - paddingX, paneWidth) : paneWidth
@@ -14622,15 +15351,18 @@ public enum ArtifactCropMode {
         page.style.setProperty("min-width", stringJoin([doubleToString(roomWidth), "px"], separator: ""))
         page.style.setProperty("min-height", stringJoin([doubleToString(roomHeight), "px"], separator: ""))
       }
+      if verticalLayer && abs(roomHeight - paneHeight) > 0.25 {
+        setReflowedZoom(layer, zoom, width: screenWidth, height: roomHeight)
+      }
       lastCompareFit = finalFit
       positionPage(in: pane, layer: layer, paneBox: paneBox, screen: screen,
-        anchor: anchor, point: point, zoom: zoom, fits: zoom <= finalFit, oldScroll: oldScroll)
+        anchor: anchor?.to, point: point, zoom: zoom, fits: zoom <= finalFit, oldScroll: oldScroll)
       matchedCompareScroll = (pane.scrollLeft, pane.scrollTop)
     }
 
     private func applyComparePageScale(
       _ layer: DOM.Element, in pane: DOM.Element,
-      about anchor: (x: Double, y: Double)?, matching: Bool
+      about anchor: ViewerZoom.ScrollAnchor?, matching: Bool
     ) {
       compareOverlayPanState = nil
       if let parent = layer.parentElement, stringEquals(parent.getAttribute(data("page-scale")) ?? "", "true") {
@@ -14645,8 +15377,8 @@ public enum ArtifactCropMode {
       let oldScroll = (x: pane.scrollLeft, y: pane.scrollTop)
       let existing = stringEquals(parent.getAttribute(data("page-scale")) ?? "", "true")
       let screen = screenScale(of: pane, box: paneBox)
-      let point = ViewerZoom.pagePoint(
-        offset: (oldBox.x - paneBox.x, oldBox.y - paneBox.y), screen: screen, anchor: anchor, zoom: previous)
+      let point = anchor?.contentPoint ?? ViewerZoom.pagePoint(
+        offset: (oldBox.x - paneBox.x, oldBox.y - paneBox.y), screen: screen, anchor: anchor?.from, zoom: previous)
       let style = window.getComputedStyle(pane)
       let borderLeft = pixels(style.getPropertyValue("border-left-width"))
       let borderRight = pixels(style.getPropertyValue("border-right-width"))
@@ -14739,7 +15471,7 @@ public enum ArtifactCropMode {
         compareAtFit = zoom <= fit
       }
       positionPage(in: pane, layer: layer, paneBox: paneBox, screen: screen,
-        anchor: anchor, point: point, zoom: zoom, fits: fitsPane, oldScroll: oldScroll)
+        anchor: anchor?.to, point: point, zoom: zoom, fits: fitsPane, oldScroll: oldScroll)
       matchedCompareScroll = (pane.scrollLeft, pane.scrollTop)
     }
 
@@ -14882,9 +15614,25 @@ public enum ArtifactCropMode {
     }
 
     private func navigate(_ delta: Int) {
-      let next = frameIndex + delta
-      guard next >= 0, next < serviceIDs.count else { return }
-      loadFrame(next)
+      guard delta != 0 else { return }
+      let base = navigation.displayIndex(currentFrameIndex: frameIndex)
+      let rawNext: Int
+      if delta < 0 {
+        guard base > 0 else { return }
+        rawNext = max(0, base + delta)
+      } else {
+        let (sum, overflow) = base.addingReportingOverflow(delta)
+        rawNext = overflow ? Int.max - 1 : min(sum, Int.max - 1)
+      }
+      let settled = navigation.authority == .authoritative
+        || (!manifestPending && pagesInitialized && !serviceIDs.isEmpty)
+      if settled || (!parseFollowsFrame && !serviceIDs.isEmpty) {
+        guard rawNext >= 0, rawNext < serviceIDs.count else { return }
+      }
+      requestNavigation(
+        ArtifactNavigationTarget(serviceID: "", canvasIndex: rawNext, requestedAtGeneration: manifestGeneration),
+        source: .manual,
+        mismatch: .clampCanvasIndex)
     }
 
     }

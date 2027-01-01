@@ -496,10 +496,23 @@ final class HitTestingHomographyAndAxisTests: XCTestCase {
     let scanLines = boxes.map { b in
       OverlayRegistration.ScanRow(box: b, lines: [[b.left, b.top, b.right, b.top, b.right, b.bottom, b.left, b.bottom]])
     }
-    let groupedScan = OverlayRegistration.scanRows(scanLines, axis: .horizontal)
+    let groupedScan = OverlayRegistration.scanRows(scanLines, axis: .horizontalLTR)
     XCTAssertEqual(groupedScan.count, 4)
     XCTAssertEqual(groupedScan[0].box.right, 90)
     XCTAssertEqual(groupedScan[2].box.left, 510)
+
+    // Horizontal RTL sorts words within each scan row descending by `right`.
+    let rtlLine = OverlayRegistration.ScanRow(
+      box: StructureRow(left: 100, top: 10, right: 400, bottom: 26, scanBlock: 0),
+      lines: [[100, 10, 400, 10, 400, 26, 100, 26]],
+      words: [
+        StructureRow(left: 100, top: 10, right: 180, bottom: 26),
+        StructureRow(left: 300, top: 10, right: 400, bottom: 26),
+        StructureRow(left: 200, top: 10, right: 280, bottom: 26),
+      ])
+    let rtlGrouped = OverlayRegistration.scanRows([rtlLine], axis: .horizontalRTL)
+    XCTAssertEqual(rtlGrouped.count, 1)
+    XCTAssertEqual(rtlGrouped[0].words.map(\.right), [400, 280, 180])
 
     // `StructurePairing.columns` likewise never merges pieces across distinct `scanBlock` partitions.
     let verticalBlocks = [
@@ -642,5 +655,115 @@ final class HitTestingHomographyAndAxisTests: XCTestCase {
     XCTAssertEqual(
       OverlayRegistration.lineBands(verticalDropCap, vertical: true),
       [[200, 100, 240, 130], [200, 130, 220, 240], [200, 130, 220, 180]])
+  }
+
+  // MARK: - SVG-local painted-shape hit testing (offscreen-safe figure correspondence)
+
+  func testSVGLocalHitTestPreservesEvenOddAndNonZeroHolesAcrossTransformsAndViewBox() throws {
+    // Ornamental border frame in a shifted viewBox with an evenodd transparent hole
+    // and a rotated/translated inner emblem.
+    let svg = """
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="10 20 100 100" preserveAspectRatio="none">
+        <path fill="currentColor" fill-rule="evenodd"
+              d="M10 20 H110 V120 H10 Z M30 40 H90 V100 H30 Z"/>
+        <g transform="translate(60, 70) rotate(45)">
+          <rect x="-5" y="-5" width="10" height="10" fill="currentColor"/>
+        </g>
+      </svg>
+      """
+    let drawing = try XCTUnwrap(SVGDrawingHitTest.parseDrawingXML(svg))
+
+    // Border ink around the outer 20% perimeter hits painted fill.
+    XCTAssertTrue(drawing.containsPaintedPoint(normalizedX: 0.05, normalizedY: 0.5))
+    XCTAssertTrue(drawing.containsPaintedPoint(normalizedX: 0.95, normalizedY: 0.5))
+    // Transparent interior hole misses (preserving interior words/elements).
+    XCTAssertFalse(drawing.containsPaintedPoint(normalizedX: 0.3, normalizedY: 0.3))
+    XCTAssertFalse(drawing.containsPaintedPoint(normalizedX: 0.7, normalizedY: 0.7))
+    // Center rotated emblem hits through the cumulative group transform.
+    XCTAssertTrue(drawing.containsPaintedPoint(normalizedX: 0.5, normalizedY: 0.5))
+
+    // Non-zero winding rule with opposite-wound inner hole also leaves the center transparent.
+    let nonZeroSVG = """
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+        <path fill="black" fill-rule="nonzero"
+              d="M0 0 L100 0 L100 100 L0 100 Z M25 25 L25 75 L75 75 L75 25 Z"/>
+      </svg>
+      """
+    let nonZero = try XCTUnwrap(SVGDrawingHitTest.parseDrawingXML(nonZeroSVG))
+    XCTAssertTrue(nonZero.containsPaintedPoint(normalizedX: 0.1, normalizedY: 0.5))
+    XCTAssertFalse(nonZero.containsPaintedPoint(normalizedX: 0.5, normalizedY: 0.5))
+  }
+
+  func testSVGLocalHitTestSupportsPrimitivesStrokesVisibilityAndPreserveAspectRatio() throws {
+    // Stroked-only ring (`fill="none"`) hits on its stroke and misses its hollow center;
+    // hidden and `display:none` shapes never hit; curved arc/bezier paths hit accurately.
+    let svg = """
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet">
+        <circle cx="50" cy="50" r="30" fill="none" stroke="black" stroke-width="6"/>
+        <rect x="0" y="0" width="100" height="100" fill="black" display="none"/>
+        <rect x="0" y="0" width="100" height="100" fill="black" visibility="hidden"/>
+        <line x1="10" y1="90" x2="90" y2="90" stroke="black" stroke-width="4"/>
+      </svg>
+      """
+    let drawing = try XCTUnwrap(SVGDrawingHitTest.parseDrawingXML(svg))
+
+    // Square viewport (100x100): (0.8, 0.5) is at (80, 50) directly on the circle stroke.
+    XCTAssertTrue(drawing.containsPaintedPoint(normalizedX: 0.8, normalizedY: 0.5, viewportWidth: 100, viewportHeight: 100))
+    // Hollow center of stroked circle misses.
+    XCTAssertFalse(drawing.containsPaintedPoint(normalizedX: 0.5, normalizedY: 0.5, viewportWidth: 100, viewportHeight: 100))
+    // Line stroke at y=90 hits; slightly above line misses.
+    XCTAssertTrue(drawing.containsPaintedPoint(normalizedX: 0.5, normalizedY: 0.9, viewportWidth: 100, viewportHeight: 100))
+    XCTAssertFalse(drawing.containsPaintedPoint(normalizedX: 0.5, normalizedY: 0.85, viewportWidth: 100, viewportHeight: 100))
+
+    // Wide 200x100 viewport with `xMidYMid meet` letterboxes the 100x100 viewBox into x=[50, 150]:
+    // normalizedX=0.1 maps to viewport x=20 (outside viewBox), normalizedX=0.65 maps to viewBox x=80 (on circle stroke).
+    XCTAssertFalse(drawing.containsPaintedPoint(normalizedX: 0.1, normalizedY: 0.5, viewportWidth: 200, viewportHeight: 100))
+    XCTAssertTrue(drawing.containsPaintedPoint(normalizedX: 0.65, normalizedY: 0.5, viewportWidth: 200, viewportHeight: 100))
+  }
+
+  func testSVGLocalHitTestResolvesLocalAndExternalSymbolUseReferences() throws {
+    // Matches `TEIView` + `TEIDrawing.referenced` production markup: outer `<svg>` with
+    // `<use href="/figures/crest.svg#figure" width="100%" height="100%"/>` referencing
+    // an external `<symbol id="figure" viewBox="..." preserveAspectRatio="none">`.
+    let outerSVG = """
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10" preserveAspectRatio="none">
+        <use href="/figures/crest.svg#figure" width="100%" height="100%"/>
+      </svg>
+      """
+    let externalSVG = """
+      <svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100">
+        <symbol id="figure" viewBox="0 0 200 100" preserveAspectRatio="none">
+          <path fill="currentColor" fill-rule="evenodd"
+                d="M0 0 H200 V100 H0 Z M50 25 H150 V75 H50 Z"/>
+        </symbol>
+        <use href="#figure" width="100%" height="100%"/>
+      </svg>
+      """
+    let drawing = try XCTUnwrap(SVGDrawingHitTest.parseDrawingXML(outerSVG))
+    let externalDoc = try XCTUnwrap(SVGDrawingHitTest.parseXML(externalSVG))
+    XCTAssertEqual(drawing.externalURLs, ["/figures/crest.svg"])
+
+    let resolve: (String) -> SVGDrawingHitTest.Document? = { url in
+      url == "/figures/crest.svg" ? externalDoc : nil
+    }
+    // Painted border of external symbol hits even with zero viewport dimensions (offscreen/unmounted).
+    XCTAssertTrue(drawing.containsPaintedPoint(normalizedX: 0.1, normalizedY: 0.5, resolveExternal: resolve))
+    // Transparent hole of external symbol misses.
+    XCTAssertFalse(drawing.containsPaintedPoint(normalizedX: 0.5, normalizedY: 0.5, resolveExternal: resolve))
+
+    // Also verify compact arc flags (`a20 20 0 1140 0`) and local `<defs><symbol>` reuse.
+    let localUseSVG = """
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+        <defs>
+          <symbol id="dot" viewBox="0 0 40 40" preserveAspectRatio="none">
+            <path fill="black" d="M0 20 a20 20 0 1140 0 a20 20 0 11-40 0 Z"/>
+          </symbol>
+        </defs>
+        <use href="#dot" x="50" y="50" width="50" height="50"/>
+      </svg>
+      """
+    let localDrawing = try XCTUnwrap(SVGDrawingHitTest.parseDrawingXML(localUseSVG))
+    XCTAssertTrue(localDrawing.containsPaintedPoint(normalizedX: 0.75, normalizedY: 0.75))
+    XCTAssertFalse(localDrawing.containsPaintedPoint(normalizedX: 0.25, normalizedY: 0.25))
   }
 }

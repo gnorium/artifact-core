@@ -87,6 +87,79 @@ public enum ViewerZoom {
     }
   }
 
+  /// State captured at the beginning of a two-finger touch pinch gesture so
+  /// each move tracks both scale and centroid translation.
+  public struct TouchPinch: Sendable {
+    public let startDistance: Double
+    public let startZoom: Double
+    /// Content-space coordinate beneath the initial centroid (image pixels for
+    /// `Surface`, unzoomed layer coordinates for fixed-layout scroll panes).
+    public let contentX: Double
+    public let contentY: Double
+    /// Most recent centroid in viewport/pane-local coordinates (used for
+    /// incremental anchor mapping when layout rewraps, e.g. Reflow).
+    public var lastCenterX: Double
+    public var lastCenterY: Double
+    public let overlay: Bool
+
+    public init?(
+      distance: Double, zoom: Double,
+      contentX: Double, contentY: Double,
+      centerX: Double, centerY: Double,
+      overlay: Bool = false
+    ) {
+      guard distance.isFinite, distance > 0, zoom.isFinite, zoom > 0,
+        centerX.isFinite, centerY.isFinite
+      else { return nil }
+      self.startDistance = distance
+      self.startZoom = zoom
+      self.contentX = contentX
+      self.contentY = contentY
+      self.lastCenterX = centerX
+      self.lastCenterY = centerY
+      self.overlay = overlay
+    }
+
+    public func zoom(forDistance distance: Double) -> Double? {
+      guard distance.isFinite, distance > 0 else { return nil }
+      let value = startZoom * distance / startDistance
+      return value.isFinite && value > 0 ? value : nil
+    }
+  }
+
+  /// Anchor for a scroll-based zoom or two-finger pinch gesture:
+  /// - `from`: pane-local anchor where the pinned content point stood before
+  ///   the step (equal to `to` for stationary wheel/keyboard zoom).
+  /// - `to`: pane-local anchor where that content point should land after the
+  ///   step.
+  /// - `contentPoint`: optional pre-captured unzoomed content coordinate from
+  ///   the start of a fixed-layout pinch so every move solves directly against
+  ///   the initial point without cumulative drift.
+  struct ScrollAnchor: Sendable {
+    let from: (x: Double, y: Double)
+    let to: (x: Double, y: Double)
+    let contentPoint: (Double, Double)?
+
+    init(at point: (x: Double, y: Double)) {
+      self.from = point
+      self.to = point
+      self.contentPoint = nil
+    }
+
+    init(
+      from: (x: Double, y: Double), to: (x: Double, y: Double),
+      contentPoint: (Double, Double)? = nil
+    ) {
+      self.from = from
+      self.to = to
+      self.contentPoint = contentPoint
+    }
+
+    var moved: Bool {
+      contentPoint != nil || abs(to.x - from.x) > 1e-6 || abs(to.y - from.y) > 1e-6
+    }
+  }
+
   /// Resize callbacks can arrive after navigation. offsetWidth and
   /// offsetHeight are integral, while the fitted dimensions are fractional.
   static func leafNeedsRefit(
@@ -393,6 +466,29 @@ public enum ViewerZoom {
       if zoom > 0 {
         panX = cx - (cx - panX) * (newZoom / zoom)
         panY = cy - (cy - panY) * (newZoom / zoom)
+      } else {
+        panX = (viewportWidth - frameWidth * newZoom) / 2
+        panY = (viewportHeight - frameHeight * newZoom) / 2
+      }
+      zoom = newZoom
+      atFit = isFit(zoom)
+      clampPan()
+    }
+
+    /// Updates zoom and pan together during a two-finger pinch so the content
+    /// coordinate `(contentX, contentY)` captured under the initial centroid
+    /// tracks the moving centroid `(newCX, newCY)` at the actual clamped zoom.
+    public mutating func pinch(
+      to value: Double, contentX: Double, contentY: Double, toX newCX: Double, y newCY: Double
+    ) {
+      var newZoom = clamped(value)
+      let span = max(frameWidth, frameHeight)
+      if value < zoom, span > 0, span * (newZoom - minZoom) < 1.0 {
+        newZoom = minZoom
+      }
+      if contentX.isFinite && contentY.isFinite && newCX.isFinite && newCY.isFinite {
+        panX = newCX - contentX * newZoom
+        panY = newCY - contentY * newZoom
       } else {
         panX = (viewportWidth - frameWidth * newZoom) / 2
         panY = (viewportHeight - frameHeight * newZoom) / 2

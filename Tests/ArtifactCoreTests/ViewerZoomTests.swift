@@ -497,4 +497,90 @@ final class ViewerZoomTests: XCTestCase {
     XCTAssertEqual(postClamped.scale, 1.25, accuracy: 1e-9)
     XCTAssertEqual(frame.zoom, 1.0, accuracy: 1e-9)
   }
+
+  func testTwoFingerPinchTranslatesZoomedSurfaceWhenCentroidMovesWithoutScaling() throws {
+    var s = surface(frame: (2000, 1600), viewport: (500, 400))
+    s.zoom(to: 1.0, aboutX: 250, y: 200)
+    let startPanX = s.panX
+    let startPanY = s.panY
+    let startCenter = (x: 200.0, y: 180.0)
+    let pinch = try XCTUnwrap(
+      ViewerZoom.TouchPinch(
+        distance: 100, zoom: s.zoom,
+        contentX: (startCenter.x - s.panX) / s.zoom,
+        contentY: (startCenter.y - s.panY) / s.zoom,
+        centerX: startCenter.x, centerY: startCenter.y))
+
+    // Translate both fingers +50px right and -30px up with unchanged separation.
+    let targetZoom = try XCTUnwrap(pinch.zoom(forDistance: 100))
+    s.pinch(
+      to: targetZoom, contentX: pinch.contentX, contentY: pinch.contentY,
+      toX: startCenter.x + 50, y: startCenter.y - 30)
+
+    XCTAssertEqual(s.zoom, 1.0, accuracy: 1e-12)
+    XCTAssertEqual(s.panX, startPanX + 50, accuracy: 1e-9)
+    XCTAssertEqual(s.panY, startPanY - 30, accuracy: 1e-9)
+    // The original content point stays directly beneath the translated centroid.
+    XCTAssertEqual(s.panX + pinch.contentX * s.zoom, startCenter.x + 50, accuracy: 1e-9)
+    XCTAssertEqual(s.panY + pinch.contentY * s.zoom, startCenter.y - 30, accuracy: 1e-9)
+  }
+
+  func testTwoFingerPinchKeepsInitialContentPointUnderMovingCentroidAcrossScaleAndClamp() throws {
+    var s = surface(frame: (2000, 1600), viewport: (500, 400))
+    s.zoom(to: 0.5, aboutX: 250, y: 200)
+    let startCenter = (x: 220.0, y: 190.0)
+    let pinch = try XCTUnwrap(
+      ViewerZoom.TouchPinch(
+        distance: 100, zoom: s.zoom,
+        contentX: (startCenter.x - s.panX) / s.zoom,
+        contentY: (startCenter.y - s.panY) / s.zoom,
+        centerX: startCenter.x, centerY: startCenter.y))
+
+    // Simultaneous 1.6x zoom and (+40, -25) centroid translation.
+    let scaledZoom = try XCTUnwrap(pinch.zoom(forDistance: 160))
+    s.pinch(
+      to: scaledZoom, contentX: pinch.contentX, contentY: pinch.contentY,
+      toX: startCenter.x + 40, y: startCenter.y - 25)
+    XCTAssertEqual(s.zoom, 0.8, accuracy: 1e-9)
+    XCTAssertEqual(s.panX + pinch.contentX * s.zoom, startCenter.x + 40, accuracy: 1e-9)
+    XCTAssertEqual(s.panY + pinch.contentY * s.zoom, startCenter.y - 25, accuracy: 1e-9)
+
+    // Pushing past maxZoom (1.0) clamps zoom and still tracks the moving centroid using actual clamped zoom.
+    let overscaled = try XCTUnwrap(pinch.zoom(forDistance: 300))
+    s.pinch(
+      to: overscaled, contentX: pinch.contentX, contentY: pinch.contentY,
+      toX: startCenter.x + 70, y: startCenter.y + 10)
+    XCTAssertEqual(s.zoom, 1.0, accuracy: 1e-9)
+    XCTAssertEqual(s.panX + pinch.contentX * s.zoom, startCenter.x + 70, accuracy: 1e-9)
+    XCTAssertEqual(s.panY + pinch.contentY * s.zoom, startCenter.y + 10, accuracy: 1e-9)
+  }
+
+  func testScrollAnchorTracksCentroidDisplacementWithAndWithoutScaleChange() throws {
+    let stationary = ViewerZoom.ScrollAnchor(at: (120, 80))
+    XCTAssertFalse(stationary.moved)
+
+    // Capture content point at zoom 1.0, scroll (200, 150), offset (-200, -150), centroid (100, 100).
+    let content = try XCTUnwrap(
+      ViewerZoom.pagePoint(offset: (-200, -150), screen: (1, 1), anchor: (100, 100), zoom: 1.0))
+    XCTAssertEqual(content.0, 300, accuracy: 1e-9)
+    XCTAssertEqual(content.1, 250, accuracy: 1e-9)
+
+    // Pure centroid translation (+50, -20) with no zoom change decreases scrollLeft by 50 and increases scrollTop by 20.
+    let translated = ViewerZoom.ScrollAnchor(from: (100, 100), to: (150, 80), contentPoint: content)
+    XCTAssertTrue(translated.moved)
+    let panScroll = ViewerZoom.pageScroll(
+      fits: false, previous: (200, 150), current: (200, 150),
+      offset: (-200, -150), screen: (1, 1),
+      anchor: translated.to, point: translated.contentPoint, zoom: 1.0)
+    XCTAssertEqual(panScroll.x, 150, accuracy: 1e-9)
+    XCTAssertEqual(panScroll.y, 170, accuracy: 1e-9)
+
+    // Simultaneous 2x zoom and (+50, -20) centroid translation places content (300, 250) at (150, 80).
+    let zoomPanScroll = ViewerZoom.pageScroll(
+      fits: false, previous: (200, 150), current: (200, 150),
+      offset: (-200, -150), screen: (1, 1),
+      anchor: translated.to, point: translated.contentPoint, zoom: 2.0)
+    XCTAssertEqual(zoomPanScroll.x, 450, accuracy: 1e-9)
+    XCTAssertEqual(zoomPanScroll.y, 420, accuracy: 1e-9)
+  }
 }

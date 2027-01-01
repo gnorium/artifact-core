@@ -167,8 +167,11 @@ final class IIIFTilePyramidAndWasmInt64Tests: XCTestCase {
       }.currentStyleSheets().map(\.css).joined(separator: "\n")
       XCTAssertTrue(css.contains("overflow:auto") || css.contains("overflow: auto"))
       XCTAssertTrue(css.contains("data-writing-mode^='vertical'"))
+      XCTAssertTrue(css.contains(".tei-view[data-writing-mode^='vertical'] [data-layer='rendering']"), css)
+      XCTAssertTrue(css.contains(".artifact-compare-parse"), css)
       XCTAssertTrue(css.contains("writing-mode: vertical"))
       XCTAssertTrue(css.contains("max-content"))
+      XCTAssertTrue(css.contains("artifact-footer (max-width: 623.98px)"), css)
     #endif
   }
 }

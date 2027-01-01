@@ -427,7 +427,7 @@ final class ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertEqual(grouped.first?.scanBlock, 0)
     XCTAssertEqual(grouped.last?.scanBlock, 249)
 
-    let groupedScan = OverlayRegistration.scanRows(scanLines, axis: .horizontal)
+    let groupedScan = OverlayRegistration.scanRows(scanLines, axis: .horizontalLTR)
     XCTAssertEqual(groupedScan.count, 250)
     XCTAssertEqual(groupedScan.first?.box.scanBlock, 0)
 

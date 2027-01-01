@@ -1218,6 +1218,21 @@ internal enum FrameInteractivity {
       updateTransform()
     }
 
+    /// The overlay's two-finger pinch: scales to `targetZoom` (clamped) while
+    /// keeping the initial image point `(contentX, contentY)` beneath the
+    /// moving centroid `(clientX, clientY)`.
+    func pinchInOverlay(
+      to targetZoom: Double, contentX: Double, contentY: Double, clientX: Double, clientY: Double,
+      keepSessionZoom: Bool = true
+    ) {
+      guard frameW > 0, frameH > 0, targetZoom > 0, let box = viewport?.getBoundingClientRect() else { return }
+      surface.pinch(
+        to: max(minZoom, targetZoom), contentX: contentX, contentY: contentY,
+        toX: clientX - box.x, y: clientY - box.y)
+      if keepSessionZoom { keepZoom() }
+      updateTransform()
+    }
+
     /// The overlay's fit, the image's (its 0 key): back to its fit, about
     /// the viewport's middle, and the fit kept for the session (user,
     /// 2026-10-30)—where `refit` lays it at the session's kept zoom again.
@@ -2281,7 +2296,7 @@ internal enum FrameInteractivity {
     /// A single-finger touch pan in progress on the viewport.
     private var touchPanStart: (x: Double, y: Double, panX: Double, panY: Double)?
     /// A two-finger pinch zoom in progress on the viewport.
-    private var touchPinchStart: (distance: Double, zoom: Double)?
+    private var touchPinchStart: ViewerZoom.TouchPinch?
 
     /// Single-finger pan and two-finger pinch-zoom on the scan viewport.
     private func handleTouchStart(_ event: Event) {
@@ -2297,12 +2312,24 @@ internal enum FrameInteractivity {
         let distance = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).squareRoot()
         if distance > 0 {
           event.preventDefault()
-          touchPinchStart = (distance, zoom)
           touchPanStart = nil
+          if let box = viewport?.getBoundingClientRect(), zoom > 0 {
+            let cx = (x0 + x1) / 2 - box.x
+            let cy = (y0 + y1) / 2 - box.y
+            touchPinchStart = ViewerZoom.TouchPinch(
+              distance: distance, zoom: zoom,
+              contentX: (cx - panX) / zoom, contentY: (cy - panY) / zoom,
+              centerX: cx, centerY: cy)
+          } else {
+            touchPinchStart = nil
+          }
         }
       } else if event.touchCount == 1 {
         touchPinchStart = nil
         touchPanStart = (event.touchClientX(0), event.touchClientY(0), panX, panY)
+      } else {
+        touchPinchStart = nil
+        touchPanStart = nil
       }
     }
 
@@ -2321,12 +2348,20 @@ internal enum FrameInteractivity {
         let distance = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).squareRoot()
         guard distance > 0 else { return }
         event.preventDefault()
+        let cx = (x0 + x1) / 2 - box.x
+        let cy = (y0 + y1) / 2 - box.y
         guard let start = touchPinchStart else {
-          touchPinchStart = (distance, zoom)
+          if zoom > 0 {
+            touchPinchStart = ViewerZoom.TouchPinch(
+              distance: distance, zoom: zoom,
+              contentX: (cx - panX) / zoom, contentY: (cy - panY) / zoom,
+              centerX: cx, centerY: cy)
+          }
           touchPanStart = nil
           return
         }
-        zoom(to: start.zoom * distance / start.distance, aboutX: (x0 + x1) / 2 - box.x, y: (y0 + y1) / 2 - box.y)
+        guard let targetZoom = start.zoom(forDistance: distance) else { return }
+        pinch(to: targetZoom, contentX: start.contentX, contentY: start.contentY, toX: cx, y: cy)
         return
       }
       if event.touchCount == 1, let start = touchPanStart {
@@ -2345,7 +2380,7 @@ internal enum FrameInteractivity {
         touchPanStart = nil
         return
       }
-      if event.touchCount < 2 { touchPinchStart = nil }
+      if event.touchCount != 2 { touchPinchStart = nil }
       if event.touchCount == 1 {
         touchPanStart = (event.touchClientX(0), event.touchClientY(0), panX, panY)
       } else if event.touchCount == 0 {
@@ -2498,6 +2533,18 @@ internal enum FrameInteractivity {
       // Held still by the overlay.
       guard !locked else { return }
       surface.zoom(to: value, aboutX: cx, y: cy)
+      keepZoom()
+      updateTransform()
+      tellRegion()
+    }
+
+    /// Two-finger pinch zoom keeping `(contentX, contentY)` beneath the moving
+    /// viewport centroid `(cx, cy)`.
+    private func pinch(
+      to value: Double, contentX: Double, contentY: Double, toX cx: Double, y cy: Double
+    ) {
+      guard !locked else { return }
+      surface.pinch(to: value, contentX: contentX, contentY: contentY, toX: cx, y: cy)
       keepZoom()
       updateTransform()
       tellRegion()

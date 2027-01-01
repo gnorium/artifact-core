@@ -378,4 +378,196 @@ final class ViewerOverlayCropAndNavigationTests: XCTestCase {
       )
     )
   }
+
+  // MARK: - Deep-link repeated service resolution, manifest recovery & pager queueing
+
+  func testInitialDeepLinkResolvesMatchingOccurrenceOfRepeatedImageService() throws {
+    let services = ["https://iiif.example/A", "https://iiif.example/B", "https://iiif.example/A"]
+
+    // Deep link to canvas index 2 with repeated service A must open index 2, not index 0.
+    var nav = ArtifactNavigationState(
+      startService: "https://iiif.example/A", startOccurrence: nil, startCanvas: 2, savedIndex: 0)
+    let opened = try XCTUnwrap(
+      nav.resolveOpen(in: services, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(opened.index, 2)
+    XCTAssertTrue(opened.persist)
+
+    // When the manifest reorders so index 2 no longer holds service A, fall back to service lookup.
+    var reordered = ArtifactNavigationState(
+      startService: "https://iiif.example/A", startOccurrence: nil, startCanvas: 2, savedIndex: 0)
+    let shifted = try XCTUnwrap(
+      reordered.resolveOpen(
+        in: ["https://iiif.example/B", "https://iiif.example/A", "https://iiif.example/C"],
+        authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(shifted.index, 1)
+
+    // When no start service or canvas is provided, fall back to the saved index clamped to bounds.
+    var fromSaved = ArtifactNavigationState(savedIndex: 1)
+    let restored = try XCTUnwrap(
+      fromSaved.resolveOpen(in: services, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(restored.index, 1)
+  }
+
+  func testTransientManifestFailurePreservesRequestedTargetAndSavedPositionForMarkupFollowsCanvas() throws {
+    // Typed quote on frame 8 (index 7) with markupFollowsCanvas = true.
+    var nav = ArtifactNavigationState(startService: "", startCanvas: 7, savedIndex: 2)
+
+    // Even if a provisional 1-pane fallback opens during failure, it must not persist or consume the target.
+    let provisional = try XCTUnwrap(
+      nav.resolveOpen(in: [""], authoritative: false, manifestSettled: false, parseFollowsFrame: true))
+    XCTAssertEqual(provisional.index, 0)
+    XCTAssertFalse(provisional.persist)
+    XCTAssertEqual(nav.authority, .provisional)
+
+    // Recovering from provisional state must not capture fallback index 0 as an authoritative reload position.
+    nav.prepareForAuthoritativeReload(currentFrameIndex: 0, serviceIDs: [""], pagesInitialized: true)
+
+    let manifestServices = (0..<12).map { "https://iiif.example/f\($0)" }
+    let recovered = try XCTUnwrap(
+      nav.resolveOpen(in: manifestServices, authoritative: true, manifestSettled: true, parseFollowsFrame: true))
+    XCTAssertEqual(recovered.index, 7)
+    XCTAssertTrue(recovered.persist)
+
+    // Same preservation when opening solely from a saved canvas index (no deep link).
+    var savedNav = ArtifactNavigationState(savedIndex: 7)
+    let savedProv = try XCTUnwrap(
+      savedNav.resolveOpen(in: [""], authoritative: false, manifestSettled: false, parseFollowsFrame: true))
+    XCTAssertEqual(savedProv.index, 0)
+    XCTAssertFalse(savedProv.persist)
+    savedNav.prepareForAuthoritativeReload(currentFrameIndex: 0, serviceIDs: [""], pagesInitialized: true)
+    let savedRecovered = try XCTUnwrap(
+      savedNav.resolveOpen(in: manifestServices, authoritative: true, manifestSettled: true, parseFollowsFrame: true))
+    XCTAssertEqual(savedRecovered.index, 7)
+    XCTAssertTrue(savedRecovered.persist)
+  }
+
+  func testPagerNavigationQueuesBeforeManifestLoadAndSupersedesPendingProgrammaticTarget() throws {
+    // 1. Typing page 12 (index 11) before the initial manifest arrives queues the request instead of dropping it.
+    var nav = ArtifactNavigationState(savedIndex: 0)
+    let deferred = nav.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 11),
+      source: .manual, mismatch: .clampCanvasIndex,
+      serviceIDs: [], pagesInitialized: false, manifestPending: true, parseFollowsFrame: false)
+    XCTAssertEqual(deferred, .deferUntilReady(displayIndex: 11))
+    XCTAssertEqual(nav.displayIndex(currentFrameIndex: 0), 11)
+
+    // When a 20-page manifest arrives, the queued page 12 opens cleanly.
+    let twentyPages = (0..<20).map { "https://iiif.example/p\($0)" }
+    let resolved = try XCTUnwrap(
+      nav.resolveOpen(in: twentyPages, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(resolved.index, 11)
+    XCTAssertTrue(resolved.persist)
+
+    // 2. Typing past the eventual manifest count clamps once authoritative pages arrive.
+    var overshoot = ArtifactNavigationState(savedIndex: 0)
+    _ = overshoot.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 99),
+      source: .manual, mismatch: .clampCanvasIndex,
+      serviceIDs: [], pagesInitialized: false, manifestPending: true, parseFollowsFrame: false)
+    let clamped = try XCTUnwrap(
+      overshoot.resolveOpen(
+        in: ["https://iiif.example/p0", "https://iiif.example/p1", "https://iiif.example/p2"],
+        authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(clamped.index, 2)
+
+    // 3. During a manifest retry with provisional parse panes, a subsequent manual page turn
+    // must supersede an earlier pending programmatic navigation target.
+    var retrying = ArtifactNavigationState(savedIndex: 0)
+    let provisionalPanes = ["https://iiif.example/p0", "https://iiif.example/p1", "https://iiif.example/p2"]
+    _ = retrying.resolveOpen(
+      in: provisionalPanes, authoritative: false, manifestSettled: false, parseFollowsFrame: false)
+
+    // Programmatic jump to p2 arrives during retry.
+    let progAction = retrying.request(
+      ArtifactNavigationTarget(serviceID: "https://iiif.example/p2"),
+      source: .programmatic, mismatch: .ignore,
+      serviceIDs: provisionalPanes, pagesInitialized: true, manifestPending: true, parseFollowsFrame: false)
+    XCTAssertEqual(progAction, .deferUntilReady(displayIndex: nil))
+
+    // User manually turns to page 2 (index 1, service p1) before retry completes.
+    let manualAction = retrying.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 1),
+      source: .manual, mismatch: .clampCanvasIndex,
+      serviceIDs: provisionalPanes, pagesInitialized: true, manifestPending: true, parseFollowsFrame: false)
+    XCTAssertEqual(manualAction, .loadProvisional(index: 1))
+
+    // When the manifest succeeds, the user's manual page (index 1) wins over the older programmatic p2.
+    let recovered = try XCTUnwrap(
+      retrying.resolveOpen(in: provisionalPanes, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(recovered.index, 1)
+    XCTAssertTrue(recovered.persist)
+  }
+
+  // MARK: - Single-pass O(N) printed frame label resolution
+
+  func testResolveFrameLabelsComputesPrintedLabelsInOnePassWithRepeatedServices() {
+    // 500 canvases with repeated service IDs and incomplete manifest labels:
+    // `fetchPanes` must be invoked exactly once and preserve occurrence order.
+    let count = 500
+    let services = (0..<count).map { "https://iiif.example/s\($0 % 25)" }
+    var incompleteManifestLabels = [String](repeating: "p.", count: count)
+    incompleteManifestLabels[250] = "—"  // forces fallback to printed labels
+
+    var fetchCount = 0
+    let resolved = ArtifactPaneMatcher.resolveFrameLabels(
+      serviceIDs: services,
+      frameLabels: incompleteManifestLabels,
+      manifestURL: "/manifest",
+      hostPrintedPage: "",
+      windowed: false
+    ) {
+      fetchCount += 1
+      return (0..<count).map { i in
+        ArtifactPaneMatcher.PaneLabelEntry(
+          identity: ArtifactPaneMatcher.PaneIdentity(
+            position: i, serviceID: services[i], pageIndex: nil, occurrence: nil),
+          label: "f. \(i + 1)")
+      }
+    }
+    XCTAssertEqual(fetchCount, 1)
+    XCTAssertEqual(resolved.count, count)
+    XCTAssertEqual(resolved[0], "f. 1")
+    XCTAssertEqual(resolved[25], "f. 26")
+    XCTAssertEqual(resolved[499], "f. 500")
+
+    // Complete meaningful manifest labels never invoke `fetchPanes` at all.
+    var completeFetchCount = 0
+    let complete = ArtifactPaneMatcher.resolveFrameLabels(
+      serviceIDs: ["a", "b"],
+      frameLabels: [" I ", " II "],
+      manifestURL: "/manifest",
+      hostPrintedPage: "",
+      windowed: false
+    ) {
+      completeFetchCount += 1
+      return []
+    }
+    XCTAssertEqual(completeFetchCount, 0)
+    XCTAssertEqual(complete, ["I", "II"])
+
+    // Incomplete printed labels fall back cleanly to 1-based ordinals (or empty for text-only).
+    let ordinalFallback = ArtifactPaneMatcher.resolveFrameLabels(
+      serviceIDs: ["a", "b"],
+      frameLabels: ["", ""],
+      manifestURL: "/manifest",
+      hostPrintedPage: "",
+      windowed: false
+    ) {
+      [
+        ArtifactPaneMatcher.PaneLabelEntry(
+          identity: ArtifactPaneMatcher.PaneIdentity(position: 0, serviceID: "a", pageIndex: nil, occurrence: nil),
+          label: "p. 1"),
+      ]
+    }
+    XCTAssertEqual(ordinalFallback, ["1", "2"])
+
+    let textOnlyEmpty = ArtifactPaneMatcher.resolveFrameLabels(
+      serviceIDs: ["", "#page2"],
+      frameLabels: ["", ""],
+      manifestURL: "",
+      hostPrintedPage: "",
+      windowed: false
+    ) { [] }
+    XCTAssertEqual(textOnlyEmpty, ["", ""])
+  }
 }

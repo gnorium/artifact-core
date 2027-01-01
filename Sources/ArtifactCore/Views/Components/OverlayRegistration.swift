@@ -76,7 +76,7 @@ enum OverlayRegistration {
   /// the overrun right (Hamlet Q1, a whole page off by its starts).
   static func laid(
     _ box: [Double], zone: [Double], size: (width: Double, height: Double), spans: Bool, typeScale: Double,
-    anchor: OverlayAnchor = .center
+    anchor: OverlayAnchor = .center, axis: InkExtent.WritingAxis = .horizontalLTR
   ) -> [Double] {
     guard box.count == 4, zone.count == 8 else { return box }
     let corners = (0..<8).map { zone[$0] / zoneExtent * ($0 % 2 == 0 ? size.width : size.height) }
@@ -84,20 +84,44 @@ enum OverlayRegistration {
     let down = ((corners[6] - corners[0]) * (corners[6] - corners[0]) + (corners[7] - corners[1]) * (corners[7] - corners[1])).squareRoot()
     guard down > 0 else { return box }
     let typed = typeScale > 0
-    // With no type area declared, by the block's height; a block spanning the
-    // measure by its width, from its left: one scale both ways, the image
-    // never stretched (user, 2026-10-28: the image stays as its pane shows
-    // it, the edition laid on it).
-    let spanning = !typed && spans && across > 0
-    let scale = typed ? typeScale : spanning ? (box[2] - box[0]) / across : (box[3] - box[1]) / down
+    // With no type area declared: horizontal spanning blocks scale by width
+    // (`across`), vertical spanning blocks scale along column height (`down`),
+    // and non-spanning blocks scale along the block-progression extent so the
+    // image is never stretched.
+    let horizontalSpanning = !typed && !axis.isVertical && spans && across > 0
+    let scale: Double
+    if typed {
+      scale = typeScale
+    } else if axis.isVertical {
+      if spans {
+        scale = (box[3] - box[1]) / down
+      } else if across > 0 {
+        scale = (box[2] - box[0]) / across
+      } else {
+        scale = (box[3] - box[1]) / down
+      }
+    } else {
+      scale = horizontalSpanning ? (box[2] - box[0]) / across : (box[3] - box[1]) / down
+    }
     let width = across * scale
+    let effectiveAnchor: OverlayAnchor
+    if axis.isRightToLeftColumns {
+      effectiveAnchor = .right
+    } else if axis.isVertical {
+      effectiveAnchor = .left
+    } else if horizontalSpanning {
+      effectiveAnchor = axis.isHorizontalRTL ? .right : .left
+    } else {
+      effectiveAnchor = anchor
+    }
     let left: Double
-    switch spanning ? OverlayAnchor.left : anchor {
+    switch effectiveAnchor {
     case .left: left = box[0]
     case .right: left = box[2] - width
     case .center: left = (box[0] + box[2]) / 2 - width / 2
     }
-    return [left, box[1], left + width, typed || spanning ? box[1] + down * scale : box[3]]
+    let bottom = (typed || horizontalSpanning || (axis.isVertical && !spans)) ? box[1] + down * scale : box[3]
+    return [left, box[1], left + width, bottom]
   }
 
   /// How far down the page the scan is laid after the text block's
@@ -418,7 +442,7 @@ enum OverlayRegistration {
   /// A zone the layout does not hold is left out.
   /// Embedded-Swift-safe open-chained hash table over UTF-8 bytes so overlay
   /// lookups stay O(1) without pulling in `_swift_stdlib_getNormData`.
-  struct StringIndexTable {
+  struct StringIndexTable: Sendable {
     private var buckets: [[(key: String, value: Int)]]
     private let mask: Int
 
@@ -958,13 +982,13 @@ enum OverlayRegistration {
   /// `box.scanBlock` when `scanBlock >= 0` so multi-column rows never merge
   /// across column gutters. Sorts word boxes along the
   /// inline axis (X for horizontal, Y for vertical).
-  static func scanRows(_ lines: [ScanRow], axis: InkExtent.WritingAxis = .horizontal) -> [ScanRow] {
+  static func scanRows(_ lines: [ScanRow], axis: InkExtent.WritingAxis = .horizontalLTR) -> [ScanRow] {
     var budget = ComparisonBudget(limit: Int.max)
     return scanRowsChecked(lines, axis: axis, budget: &budget) ?? []
   }
 
   static func scanRowsChecked(
-    _ lines: [ScanRow], axis: InkExtent.WritingAxis = .horizontal, budget: inout ComparisonBudget
+    _ lines: [ScanRow], axis: InkExtent.WritingAxis = .horizontalLTR, budget: inout ComparisonBudget
   ) -> [ScanRow]? {
     guard budget.charge(lines.count) else { return nil }
     var byPartition: [Int: [ScanRow]] = [:]
@@ -1000,6 +1024,8 @@ enum OverlayRegistration {
       for var line in sorted {
         if axis.isVertical {
           line.words.sort { $0.top < $1.top }
+        } else if axis.isHorizontalRTL {
+          line.words.sort { $0.right > $1.right }
         } else {
           line.words.sort { $0.left < $1.left }
         }
@@ -1018,6 +1044,8 @@ enum OverlayRegistration {
           rows[rows.count - 1].words += line.words
           if axis.isVertical {
             rows[rows.count - 1].words.sort { $0.top < $1.top }
+          } else if axis.isHorizontalRTL {
+            rows[rows.count - 1].words.sort { $0.right > $1.right }
           } else {
             rows[rows.count - 1].words.sort { $0.left < $1.left }
           }
@@ -1031,14 +1059,14 @@ enum OverlayRegistration {
   }
 
   /// Projects a physical `StructureRow` into logical `(inline, block)` space so
-  /// horizontal, `vertical-lr`, and `vertical-rl` share one pairing and
-  /// registration implementation:
-  /// - `.horizontal`: identity (`inline = X`, `block = Y`).
+  /// horizontal (LTR/RTL), `vertical-lr`, and `vertical-rl` share one pairing
+  /// and registration implementation:
+  /// - `.horizontalLTR` / `.horizontalRTL`: identity (`inline = X`, `block = Y`).
   /// - `.verticalLR`: `inline = Y`, `block = X` (columns progress left-to-right).
   /// - `.verticalRL`: `inline = Y`, `block = -X` (columns progress right-to-left).
   static func logicalRow(_ row: StructureRow, axis: InkExtent.WritingAxis) -> StructureRow {
     switch axis {
-    case .horizontal:
+    case .horizontalLTR, .horizontalRTL:
       return row
     case .verticalLR:
       let colBase = row.baseline ?? ((row.left + row.right) / 2)
@@ -1056,7 +1084,7 @@ enum OverlayRegistration {
   }
 
   /// Computes physical `(dx, dy)` registration shifts and row matches across
-  /// horizontal, `vertical-lr`, and `vertical-rl` writing axes.
+  /// horizontal (LTR/RTL), `vertical-lr`, and `vertical-rl` writing axes.
   static func registrationLogical(
     edition: [StructureRow], scan: [StructureRow], leading: Double,
     axis: InkExtent.WritingAxis,
@@ -1070,7 +1098,7 @@ enum OverlayRegistration {
     let inlineShift = edgeShift(laid.matches, edition: logicalEdition, scan: logicalScan)
     let blockShift = laid.down
     switch axis {
-    case .horizontal:
+    case .horizontalLTR, .horizontalRTL:
       return (dx: inlineShift, dy: blockShift, matches: laid.matches)
     case .verticalLR:
       return (dx: blockShift, dy: inlineShift, matches: laid.matches)
