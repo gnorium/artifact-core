@@ -2521,6 +2521,12 @@ internal struct ArtifactNavigationTarget: Sendable {
 /// A refused native request may start the fallback once, while that
 /// request still owns the transition. Both panes share one snapshot.
 struct ArtifactFullscreenTransition {
+  enum SettlementSync {
+    case preserveParseGesture
+    case syncParseToFrame(ViewerZoom.Region)
+    case none
+  }
+
   private var generation = 0
   var primary: ViewerZoom.Region?
   var comparison: ViewerZoom.Region?
@@ -2547,7 +2553,58 @@ struct ArtifactFullscreenTransition {
     }
     return (primary, comparison)
   }
+
+  static func settlementSync(
+    syncs: Bool,
+    parsePanning: Bool,
+    pendingParseMatch: Bool,
+    frameRegion: ViewerZoom.Region?
+  ) -> SettlementSync {
+    guard syncs else { return .none }
+    if parsePanning || pendingParseMatch { return .preserveParseGesture }
+    guard let frameRegion else { return .none }
+    return .syncParseToFrame(frameRegion)
+  }
 }
+
+/// Pure, WASM-safe parser for `artifact-find-highlights` event payloads:
+/// `"<pageNodeID>|<group1>,<group2>|<currentGroup>"` where each group is
+/// space-separated `"line:word"` places; empty detail clears highlights.
+struct ArtifactFindHighlightsPayload {
+  let pageNodeID: Int32
+  let allGroups: [[String]]
+  let currentGroup: [String]
+
+  static let empty = ArtifactFindHighlightsPayload(pageNodeID: -1, allGroups: [], currentGroup: [])
+
+  static func parse(_ detail: String) -> ArtifactFindHighlightsPayload {
+    guard !stringIsEmpty(detail) else { return .empty }
+    let parts = stringSplit(detail, separator: "|")
+    guard parts.count == 3,
+      let pageID = parseInt(parts[0]),
+      pageID >= 0, pageID <= Int(Int32.max)
+    else { return .empty }
+    var parsedAll: [[String]] = []
+    for group in stringSplit(parts[1], separator: ",") where !stringIsEmpty(group) {
+      let places = stringSplit(group, separator: " ").filter { !stringIsEmpty($0) }
+      if !places.isEmpty { parsedAll.append(places) }
+    }
+    let current = stringSplit(parts[2], separator: " ").filter { !stringIsEmpty($0) }
+    return ArtifactFindHighlightsPayload(
+      pageNodeID: Int32(pageID),
+      allGroups: parsedAll,
+      currentGroup: current)
+  }
+
+  func appliesTo(activePageNodeID: Int32) -> Bool {
+    pageNodeID >= 0 && activePageNodeID == pageNodeID && (!allGroups.isEmpty || !currentGroup.isEmpty)
+  }
+}
+
+#if SERVER
+  extension ArtifactFullscreenTransition.SettlementSync: Equatable {}
+  extension ArtifactFindHighlightsPayload: Equatable {}
+#endif
 
 /// Pure, WASI-safe canvas-to-pane matcher: matches strictly by
 /// explicit page index or `(serviceID, occurrence)` and permits positional
@@ -3851,6 +3908,7 @@ public enum ArtifactCropMode {
     private var showingFrameError = false
     private var wasFullscreen = false
     private var fullscreenTransition = ArtifactFullscreenTransition()
+    private var fullscreenSettlementGeneration = 0
     private var markupRegionCache: (codeID: Int32, zones: String, textBytes: [UInt8], index: MarkupRegion.DocumentIndex)?
     private let root: DOM.Element
     /// Reused off-screen `<canvas>` and 2D context for ink/space measurement so
@@ -4041,8 +4099,8 @@ public enum ArtifactCropMode {
       // gnorium-web `QuoteSentenceSelection`) says so: the scan shows them.
       _ = root.addEventListener("artifact-quote-change") { [self] _ in self.showQuote() }
       // Find-in-page matches projected onto the scan (`ArtifactFindHydration`):
-      // `<group1>,<group2>|`<currentGroup> where each group is space-separated
-      // `line:word` places; empty detail clears all scan find highlights.
+      // `<pageNodeID>|<group1>,<group2>|<currentGroup>` where each group is
+      // space-separated `line:word` places; empty detail clears scan find highlights.
       _ = root.addEventListener("artifact-find-highlights") { [self] (event: Event) in
         self.applyFindHighlights(event.detail)
       }
@@ -7306,6 +7364,7 @@ public enum ArtifactCropMode {
     }
 
     private var lastPaneSize = (width: 0.0, height: 0.0)
+    private var lastFitPaneSize = (width: 0.0, height: 0.0)
 
     /// The shown leaf watched for its size (`watchLeaf`), and the size it
     /// was fitted at, in its own CSS pixels.
@@ -8142,10 +8201,20 @@ public enum ArtifactCropMode {
       let hasContent = hasParseContent(layer)
       let needsScaleBox = !stringEquals(layer.parentElement?.getAttribute(data("page-scale")) ?? "", "true")
       var region = textTerms(frameRegion)
-      // Pan-only fast path: when scaling is already in place and zoom did not
-      // change, skip `applyZoom` / `applyPageScale` (which would otherwise run
-      // full layout + style recalc on every single synced Frame pan frame).
-      if hasContent && !needsScaleBox && leafWatch?.leaf.id == layer.id && fittedLeaf.width > 0
+      // Pan-only fast path: when scaling is already in place, the pane size
+      // has not changed since `lastFit` was measured, and zoom did not change,
+      // skip `applyZoom` / `applyPageScale` (which would otherwise run full
+      // layout + style recalc on every single synced Frame pan frame).
+      let paneUnchanged: Bool
+      if let paneBox = pane.getBoundingClientRect(),
+        lastFitPaneSize.width > 0, lastFitPaneSize.height > 0
+      {
+        paneUnchanged = abs(paneBox.width - lastFitPaneSize.width) < 0.5
+          && abs(paneBox.height - lastFitPaneSize.height) < 0.5
+      } else {
+        paneUnchanged = false
+      }
+      if hasContent && paneUnchanged && !needsScaleBox && leafWatch?.leaf.id == layer.id && fittedLeaf.width > 0
         && fittedLeaf.height > 0 && !overlayOn && !overlayLeaving && !reflowOn
         && !codeLayerShown && !typedLayerShown && lastFit > 0 && layer.hasAttribute(data("zoom"))
       {
@@ -8761,6 +8830,7 @@ public enum ArtifactCropMode {
       setScaleBoxMargin(scaleBox, property: "margin-block-start", value: marginY)
       layer.setAttribute(data("zoom"), doubleToString(zoom))
       lastFit = fit
+      lastFitPaneSize = (paneBox.width, paneBox.height)
       if chosen {
         setZoom(zoom, atFit: atFit)
         if !overlayOn && !overlayPutAway {
@@ -9371,6 +9441,7 @@ public enum ArtifactCropMode {
       compareMatch = ViewerZoom.PendingMatch()
       textMatchAnimation += 1
       parseGestureGeneration += 1
+      fullscreenSettlementGeneration &+= 1
       _ = fullscreenTransition.takeRegions()
       cancelPaneGestures()
       pruneFigureLoadListeners()
@@ -10362,15 +10433,7 @@ public enum ArtifactCropMode {
           wasFullscreen = entered
           labelFullscreenButton(entered: entered)
           _ = self.fullscreenTransition.takeRegions()
-          self.shownFrame?.refit(preserving: keptRegion)
-          if self.frameDiffOverlayActive {
-            self.shownCompareFrame?.refit(preserving: keptCompareRegion)
-            if self.syncOn && self.compareOverlayCanMove, let region = self.shownFrame?.region {
-              self.shownCompareFrame?.show(region: region, keepSessionZoom: false)
-            }
-            self.scheduleZoom()
-            self.scheduleCompareOverlay()
-          }
+          self.settleFullscreen(primary: keptRegion, comparison: keptCompareRegion)
         }
       }
 
@@ -10746,6 +10809,82 @@ public enum ArtifactCropMode {
       return "translate(\(dx)px, \(dy)px) scale(\(sx), \(sy))"
     }
 
+    /// Centralized fullscreen settlement shared by native fullscreen entry,
+    /// native fullscreen exit, and fills-window entry/exit (animated and
+    /// reduced-motion synchronous). Refits Frame first, then remeasures Parse's
+    /// fit and synchronizes Parse to the actual post-clamp Frame region while
+    /// preserving any outstanding user-driven Parse gesture.
+    private func settleFullscreen(
+      primary keptPrimary: ViewerZoom.Region?,
+      comparison keptComparison: ViewerZoom.Region?
+    ) {
+      fullscreenSettlementGeneration &+= 1
+      let settlement = fullscreenSettlementGeneration
+      shownFrame?.refit(preserving: keptPrimary)
+      if frameDiffOverlayActive {
+        shownCompareFrame?.refit(preserving: keptComparison)
+        if syncOn && compareOverlayCanMove, let region = shownFrame?.region {
+          shownCompareFrame?.show(region: region, keepSessionZoom: false)
+        }
+        scheduleZoom()
+        scheduleCompareOverlay()
+        return
+      }
+      if overlayOn {
+        scheduleZoom()
+        return
+      }
+      switch ArtifactFullscreenTransition.settlementSync(
+        syncs: syncs,
+        parsePanning: panStart != nil,
+        pendingParseMatch: pendingFrameMatch,
+        frameRegion: shownFrame?.region
+      ) {
+      case .preserveParseGesture:
+        return
+      case .syncParseToFrame(let region):
+        textMatchAnimation += 1
+        _ = frameMatch.take()
+        applyZoom(about: nil)
+        applyMatchText(frameRegion: region)
+        let settledPaneSize: (width: Double, height: Double)
+        if let box = parsePane?.getBoundingClientRect() {
+          settledPaneSize = (box.width, box.height)
+          lastPaneSize = settledPaneSize
+        } else {
+          settledPaneSize = (0, 0)
+        }
+        let settleGesture = parseGestureGeneration
+        _ = window.requestAnimationFrame { [self] in
+          guard self.fullscreenSettlementGeneration == settlement,
+            self.isInDocument,
+            self.syncs,
+            self.parseGestureGeneration == settleGesture,
+            self.panStart == nil,
+            !self.pendingFrameMatch
+          else { return }
+          self.shownFrame?.syncViewport()
+          guard let liveRegion = self.shownFrame?.region else { return }
+          if let pane = self.parsePane, let box = pane.getBoundingClientRect() {
+            let paneChanged = abs(box.width - settledPaneSize.width) > 0.5
+              || abs(box.height - settledPaneSize.height) > 0.5
+            if paneChanged {
+              self.lastPaneSize = (box.width, box.height)
+              self.applyZoom(about: nil)
+              self.applyMatchText(frameRegion: liveRegion)
+            } else if abs(liveRegion.scale - region.scale) > 1e-4
+              || abs(liveRegion.centerX - region.centerX) > 1e-4
+              || abs(liveRegion.centerY - region.centerY) > 1e-4
+            {
+              self.applyMatchText(frameRegion: liveRegion)
+            }
+          }
+        }
+      case .none:
+        scheduleZoom()
+      }
+    }
+
     /// The move's end: in the window, the canvas refits to it (once, here,
     /// not through the move); on the way out, the viewer is back in its
     /// place.
@@ -10755,15 +10894,7 @@ public enum ArtifactCropMode {
         clearFillsWindow(restoreFocus: true)
       } else {
         let regions = fullscreenTransition.takeRegions()
-        shownFrame?.refit(preserving: regions.primary)
-        if frameDiffOverlayActive {
-          shownCompareFrame?.refit(preserving: regions.comparison)
-          if syncOn && compareOverlayCanMove, let region = shownFrame?.region {
-            shownCompareFrame?.show(region: region, keepSessionZoom: false)
-          }
-          scheduleZoom()
-          scheduleCompareOverlay()
-        }
+        settleFullscreen(primary: regions.primary, comparison: regions.comparison)
       }
     }
 
@@ -12468,9 +12599,9 @@ public enum ArtifactCropMode {
 
     /// The shown page's words and their zones on the scan, as the tools
     /// linked them (user, 2026-10-15): each `<w>`'s `@facs` names its word
-    /// zones (`data-word-zones`), whose corners the scan's layout gives
-    /// (`data-scan-layout`). Read once a page and layer (`key`); never
-    /// worked out again in the reader.
+    /// zones (`data-word-zones`), whose normalized polygons, physical block,
+    /// line, and baseline come from `data-word-geometry`. Read once a page and
+    /// layer (`key`); never worked out again in the reader.
     private struct WordLinks {
       let key: String
       let isVertical: Bool
@@ -12506,9 +12637,11 @@ public enum ArtifactCropMode {
       let cached = compare ? compareWordLinks : wordLinks
       if let cached, stringEquals(cached.key, key) { return cached }
       let isVertical = writingAxis(of: layer).isVertical
-      // The word zones with exact polygons, physical block/line indices, and
-      // owning line baselines, indexed once in an O(1) UTF-8 hash table.
-      let zones = OverlayRegistration.wordPolygons(scanLayout(of: page))
+      // The authoritative word geometry collection (`data-word-geometry`,
+      // covering both measured polygon word zones and normalized rectangular
+      // `@facs` word zones with physical block/line identity), indexed once in
+      // an O(1) UTF-8 hash table.
+      let zones = OverlayRegistration.wordGeometry(page.getAttribute(data("word-geometry")) ?? "")
       var zoneIndex = OverlayRegistration.StringIndexTable(capacity: zones.count)
       for i in zones.indices { zoneIndex.insert(zones[i].id, value: i) }
       // Each word's fragments, by its place ("line:word").
@@ -12812,14 +12945,14 @@ public enum ArtifactCropMode {
     /// tinted as the text pane tints them (`FrameView.showQuote`).
     private func showQuote() {
       guard let canvas = shownFrame else { return }
-      var quote: [(block: Int, box: [Double])] = []
-      var runs: [(form: String, selected: Bool, boxes: [(block: Int, box: [Double])])] = []
+      var quote: [(block: Int, line: Int, box: [Double])] = []
+      var runs: [(form: String, selected: Bool, boxes: [(block: Int, line: Int, box: [Double])])] = []
       var open = false
       var isVertical = false
       if let links = currentWordLinks() {
         isVertical = links.isVertical
         for word in links.words {
-          let wordItems = word.fragments.map { (block: $0.block, box: $0.box) }
+          let wordItems = word.fragments.map { (block: $0.block, line: $0.line, box: $0.box) }
           if word.parts.contains(where: { Self.isQuoted($0) }) { quote.append(contentsOf: wordItems) }
           guard let part = word.parts.first(where: { Self.isLemma($0) }) else {
             open = false
@@ -12846,57 +12979,44 @@ public enum ArtifactCropMode {
       canvas.showQuote(OverlayRegistration.lineBands(quote, vertical: isVertical), lemma: lemma, selected: selected)
     }
 
-    /// Find-in-page match groups on the currently active page: each group is a
-    /// list of `"line:word"` places belonging to one match, stored for redraws
-    /// when layers/frames settle.
-    private var findAllGroups: [[String]] = []
-    private var findCurrentGroup: [String] = []
+    /// Find-in-page match groups pinned to their owning `.tei-page` bridge
+    /// node ID so repeated-service canvases never project onto one another.
+    private var findHighlights: ArtifactFindHighlightsPayload = .empty
 
     private func applyFindHighlights(_ detail: String) {
-      if stringIsEmpty(detail) {
-        findAllGroups = []
-        findCurrentGroup = []
-      } else {
-        let halves = stringSplit(detail, separator: "|")
-        let allPart = halves.count > 0 ? halves[0] : ""
-        let currentPart = halves.count > 1 ? halves[1] : ""
-        var parsedAll: [[String]] = []
-        for group in stringSplit(allPart, separator: ",") where !stringIsEmpty(group) {
-          let places = stringSplit(group, separator: " ").filter { !stringIsEmpty($0) }
-          if !places.isEmpty { parsedAll.append(places) }
-        }
-        findAllGroups = parsedAll
-        findCurrentGroup = stringSplit(currentPart, separator: " ").filter { !stringIsEmpty($0) }
-      }
+      findHighlights = ArtifactFindHighlightsPayload.parse(detail)
       showFind()
     }
 
     /// Projects active Find-in-page match groups onto the scan frame using the
-    /// page's linked word zones, partitioned by physical block.
+    /// active `.tei-page`'s linked word zones, partitioned by physical block
+    /// and physical line.
     private func showFind() {
       guard let canvas = shownFrame else { return }
-      guard !rawVisible, !headerVisible, !overlayOn, !findAllGroups.isEmpty || !findCurrentGroup.isEmpty,
+      let activePageID = shownLayer()?.closest(".tei-page")?.id ?? -1
+      guard !rawVisible, !headerVisible, !overlayOn,
+        findHighlights.appliesTo(activePageNodeID: activePageID),
         let links = currentWordLinks()
       else {
         canvas.showFind([], current: [])
         return
       }
       func boxes(for group: [String]) -> [[Double]] {
-        var collected: [(block: Int, box: [Double])] = []
+        var collected: [(block: Int, line: Int, box: [Double])] = []
         for place in group {
           if let linked = links.words.first(where: { stringEquals($0.place, place) }) {
             for fragment in linked.fragments {
-              collected.append((block: fragment.block, box: fragment.box))
+              collected.append((block: fragment.block, line: fragment.line, box: fragment.box))
             }
           }
         }
         return OverlayRegistration.lineBands(collected, vertical: links.isVertical)
       }
       var allBoxes: [[Double]] = []
-      for group in findAllGroups {
+      for group in findHighlights.allGroups {
         allBoxes.append(contentsOf: boxes(for: group))
       }
-      let currentBoxes = findCurrentGroup.isEmpty ? [] : boxes(for: findCurrentGroup)
+      let currentBoxes = findHighlights.currentGroup.isEmpty ? [] : boxes(for: findHighlights.currentGroup)
       canvas.showFind(allBoxes, current: currentBoxes)
     }
 

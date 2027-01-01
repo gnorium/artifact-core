@@ -322,6 +322,41 @@ enum OverlayRegistration {
     return [minX, minY, maxX, maxY]
   }
 
+  /// Parses the authoritative server-serialized word geometry collection
+  /// (`data-word-geometry`, `TEIView.wordGeometryData`): each `;`-separated
+  /// entry carries `<id> <block> <line> <x0> <y0> <x1> <y1> <x2> <y2> <x3> <y3>`
+  /// (11 fields), optionally followed by its owning line baseline's two ends
+  /// `<bx0> <by0> <bx1> <by1>` (15 fields), in 0–1000 surface space.
+  static func wordGeometry(_ text: String) -> [ScanWordZone] {
+    guard !stringIsEmpty(text) else { return [] }
+    var out: [ScanWordZone] = []
+    for entry in stringSplit(text, separator: ";") {
+      let parts = stringSplit(entry, separator: " ")
+      guard parts.count == 11 || parts.count == 15 else { continue }
+      let id = parts[0]
+      guard !stringIsEmpty(id),
+        let block = parseInt(parts[1]),
+        let line = parseInt(parts[2])
+      else { continue }
+      var coords: [Double] = []
+      coords.reserveCapacity(parts.count - 3)
+      var index = 3
+      while index < parts.count {
+        guard let value = parseDouble(parts[index]), value.isFinite else { break }
+        coords.append(value)
+        index += 1
+      }
+      guard coords.count == parts.count - 3 else { continue }
+      let polygon = Array(coords[0..<8])
+      let baseline = coords.count == 12 ? Array(coords[8..<12]) : []
+      guard let box = polygonBox(polygon) else { continue }
+      out.append(
+        ScanWordZone(
+          id: id, block: block, line: line, polygon: polygon, box: box, baseline: baseline))
+    }
+    return out
+  }
+
   /// The scan layout's word zones retaining exact 4-corner polygons, AABBs,
   /// owning physical block/line indices, and owning line baseline segments.
   static func wordPolygons(_ zones: [ScanZone]) -> [ScanWordZone] {
@@ -1056,27 +1091,40 @@ enum OverlayRegistration {
   }
 
   /// Word boxes merged into per-line (horizontal) or per-column (vertical)
-  /// highlight bands, strictly partitioned by physical `block` so multi-column
-  /// quote and find highlights never bridge column gutters.
-  static func lineBands(_ items: [(block: Int, box: [Double])], vertical: Bool = false) -> [[Double]] {
-    let valid = items.filter { $0.box.count == 4 }
+  /// highlight bands, strictly partitioned by physical `block` AND physical
+  /// `line`, requiring compatible cross-axis extents (within the 1.5 ratio
+  /// matching `wordFragments`) and sufficient cross-axis overlap so dropped
+  /// initials and other deliberately separated fragments never recombine.
+  static func lineBands(_ items: [(block: Int, line: Int, box: [Double])], vertical: Bool = false) -> [[Double]] {
+    let valid = items.filter {
+      $0.box.count == 4 && $0.box[0].isFinite && $0.box[1].isFinite && $0.box[2].isFinite && $0.box[3].isFinite
+    }
     let sorted = valid.sorted { a, b in
       if a.block != b.block {
         if a.block >= 0 && b.block >= 0 { return a.block < b.block }
         return a.block >= 0
       }
+      if a.line != b.line {
+        if a.line >= 0 && b.line >= 0 { return a.line < b.line }
+        return a.line >= 0
+      }
       return vertical ? (a.box[1] < b.box[1]) : (a.box[0] < b.box[0])
     }
-    var bands: [(block: Int, box: [Double])] = []
+    let crossLo = vertical ? 0 : 1
+    let crossHi = crossLo + 2
+    var bands: [(block: Int, line: Int, box: [Double])] = []
     for item in sorted {
       let box = item.box
+      let boxExtent = box[crossHi] - box[crossLo]
       let found = bands.firstIndex { existing in
-        guard existing.block == item.block else { return false }
+        guard existing.block == item.block && existing.line == item.line else { return false }
         let band = existing.box
-        if vertical {
-          return min(band[2], box[2]) - max(band[0], box[0]) > min(band[2] - band[0], box[2] - box[0]) / 2
-        }
-        return min(band[3], box[3]) - max(band[1], box[1]) > min(band[3] - band[1], box[3] - box[1]) / 2
+        let bandExtent = band[crossHi] - band[crossLo]
+        let shorter = min(bandExtent, boxExtent)
+        let taller = max(bandExtent, boxExtent)
+        guard shorter > 0 && taller <= 1.5 * shorter else { return false }
+        let overlap = min(band[crossHi], box[crossHi]) - max(band[crossLo], box[crossLo])
+        return overlap > shorter / 2
       }
       if let index = found {
         let band = bands[index].box

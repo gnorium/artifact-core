@@ -462,4 +462,39 @@ final class ViewerZoomTests: XCTestCase {
     XCTAssertEqual(bounded.panX, 0, accuracy: 1e-9)
     XCTAssertEqual(bounded.panY, 0, accuracy: 1e-9)
   }
+
+  func testFullscreenRefitPostClampRegionKeepsFrameAndParseScaleSynchronized() throws {
+    // Before fullscreen: 2000×1600 frame in 500×400 viewport -> fit = 0.25; zoomed to 2× fit (0.5).
+    var frame = surface(frame: (2000, 1600), viewport: (500, 400))
+    frame.zoom(to: 0.5, aboutX: 180, y: 120)
+    let kept = try XCTUnwrap(frame.region)
+    XCTAssertEqual(kept.scale, 2.0, accuracy: 1e-9)
+
+    // Doubling viewport to 1000×800 raises fit to 0.5; Frame stays at 2× fit (zoom = 1.0).
+    let doubledFit = ViewerZoom.Surface.fit(frameWidth: 2000, frameHeight: 1600, viewportWidth: 1000, viewportHeight: 800)
+    frame.refitPreservingRegion(kept, viewportWidth: 1000, viewportHeight: 800, fit: doubledFit)
+    let postDoubled = try XCTUnwrap(frame.region)
+    XCTAssertEqual(postDoubled.scale, 2.0, accuracy: 1e-9)
+    XCTAssertEqual(postDoubled.centerX, kept.centerX, accuracy: 1e-9)
+    XCTAssertEqual(postDoubled.centerY, kept.centerY, accuracy: 1e-9)
+    // Remeasured Parse fit doubles from 0.5 to 1.0; applying postDoubled.scale keeps Parse at 2× fit (2.0),
+    // whereas ordinary pageZoom with stored absolute zoom 1.0 would drop Parse to 1× fit (1.0).
+    let parseFitBefore = 0.5
+    let parseFitAfter = 1.0
+    let syncedParseZoom = parseFitAfter * postDoubled.scale
+    XCTAssertEqual(syncedParseZoom / parseFitAfter, postDoubled.scale, accuracy: 1e-9)
+    XCTAssertEqual(
+      ViewerZoom.pageZoom(
+        requested: parseFitBefore * 2.0, atFit: false, inherited: (parseFitBefore * 2.0, false),
+        fit: parseFitAfter, maximum: parseFitAfter * postDoubled.maxScale,
+        previous: parseFitBefore * 2.0, span: 1000, anchored: false),
+      parseFitAfter, accuracy: 1e-9)
+
+    // Growing viewport further to 1600×1280 raises fit to 0.8 (maxScale = 1.25); post-clamp region clamps scale to 1.25.
+    let largeFit = ViewerZoom.Surface.fit(frameWidth: 2000, frameHeight: 1600, viewportWidth: 1600, viewportHeight: 1280)
+    frame.refitPreservingRegion(kept, viewportWidth: 1600, viewportHeight: 1280, fit: largeFit)
+    let postClamped = try XCTUnwrap(frame.region)
+    XCTAssertEqual(postClamped.scale, 1.25, accuracy: 1e-9)
+    XCTAssertEqual(frame.zoom, 1.0, accuracy: 1e-9)
+  }
 }

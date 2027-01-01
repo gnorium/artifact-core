@@ -545,11 +545,11 @@ final class HitTestingHomographyAndAxisTests: XCTestCase {
   }
 
   func testMultiColumnLineBandsNeverBridgeColumnGutters() {
-    let items: [(block: Int, box: [Double])] = [
-      (block: 0, box: [10, 100, 50, 112]),
-      (block: 0, box: [55, 100, 90, 112]),
-      (block: 1, box: [510, 100, 550, 112]),
-      (block: 1, box: [555, 100, 590, 112]),
+    let items: [(block: Int, line: Int, box: [Double])] = [
+      (block: 0, line: 0, box: [10, 100, 50, 112]),
+      (block: 0, line: 0, box: [55, 100, 90, 112]),
+      (block: 1, line: 0, box: [510, 100, 550, 112]),
+      (block: 1, line: 0, box: [555, 100, 590, 112]),
     ]
 
     let bands = OverlayRegistration.lineBands(items, vertical: false)
@@ -557,15 +557,90 @@ final class HitTestingHomographyAndAxisTests: XCTestCase {
     XCTAssertEqual(bands[0], [10, 100, 90, 112])
     XCTAssertEqual(bands[1], [510, 100, 590, 112])
 
-    // Vertical bands merge along Y within one column block without bridging adjacent columns.
-    let verticalItems: [(block: Int, box: [Double])] = [
-      (block: 0, box: [200, 20, 220, 60]),
-      (block: 0, box: [200, 70, 220, 120]),
-      (block: 1, box: [160, 20, 180, 120]),
+    // Vertical bands merge along Y within one column block and physical line without bridging adjacent columns.
+    let verticalItems: [(block: Int, line: Int, box: [Double])] = [
+      (block: 0, line: 0, box: [200, 20, 220, 60]),
+      (block: 0, line: 0, box: [200, 70, 220, 120]),
+      (block: 1, line: 0, box: [160, 20, 180, 120]),
     ]
     let verticalBands = OverlayRegistration.lineBands(verticalItems, vertical: true)
     XCTAssertEqual(verticalBands.count, 2)
     XCTAssertEqual(verticalBands[0], [200, 20, 220, 120])
     XCTAssertEqual(verticalBands[1], [160, 20, 180, 120])
+  }
+
+  func testWordGeometryParsesNormalizedRectanglesAndMeasuredPolygonsForHitTestingAndFragments() throws {
+    let encoded =
+      "z1 0 0 200 100 230 100 230 130 200 130;"
+      + "z2 0 0 240 100 270 100 270 130 240 130;"
+      + "skewed 1 2 370.25 202.1 405.75 204.5 404.9 224.8 369.4 222.4 345.45 211.89 550.45 215.76;"
+      + "malformed 0 0 1 2 3"
+    let zones = OverlayRegistration.wordGeometry(encoded)
+    XCTAssertEqual(zones.count, 3)
+    XCTAssertEqual(zones[0].id, "z1")
+    XCTAssertEqual(zones[0].block, 0)
+    XCTAssertEqual(zones[0].line, 0)
+    XCTAssertEqual(zones[0].box, [200, 100, 230, 130])
+    XCTAssertEqual(zones[1].id, "z2")
+    XCTAssertEqual(zones[1].box, [240, 100, 270, 130])
+    XCTAssertEqual(zones[2].id, "skewed")
+    XCTAssertEqual(zones[2].block, 1)
+    XCTAssertEqual(zones[2].line, 2)
+    XCTAssertEqual(zones[2].baseline, [345.45, 211.89, 550.45, 215.76])
+
+    let f1 = OverlayRegistration.wordFragments(["z1"], in: zones)
+    let f2 = OverlayRegistration.wordFragments(["z2"], in: zones)
+    XCTAssertEqual(f1.count, 1)
+    XCTAssertEqual(f2.count, 1)
+    let candidates = [
+      OverlayRegistration.WordHitCandidate(
+        wordIndex: 0, fragmentIndex: f1[0].fragmentIndex, zoneIndex: f1[0].polygons[0].zoneIndex,
+        polygon: f1[0].polygons[0].polygon, box: f1[0].polygons[0].box,
+        lineIndex: f1[0].line, baseline: f1[0].baseline),
+      OverlayRegistration.WordHitCandidate(
+        wordIndex: 1, fragmentIndex: f2[0].fragmentIndex, zoneIndex: f2[0].polygons[0].zoneIndex,
+        polygon: f2[0].polygons[0].polygon, box: f2[0].polygons[0].box,
+        lineIndex: f2[0].line, baseline: f2[0].baseline),
+    ]
+    XCTAssertEqual(
+      try XCTUnwrap(OverlayRegistration.resolveWordHit(point: (215, 115), candidates: candidates)),
+      OverlayRegistration.WordHit(wordIndex: 0, fragmentIndex: 0, zoneIndex: 0))
+    XCTAssertEqual(
+      try XCTUnwrap(OverlayRegistration.resolveWordHit(point: (255, 115), candidates: candidates)),
+      OverlayRegistration.WordHit(wordIndex: 1, fragmentIndex: 0, zoneIndex: 1))
+    XCTAssertNil(OverlayRegistration.resolveWordHit(point: (235, 115), candidates: candidates))
+  }
+
+  func testLineBandsPreserveSeparatedDropCapsDistinctLinesAndVerticalCrossAxisRatio() {
+    // Hamlet Q1 p. 3: two-line dropped initial "S" and continuation "Tand" + "who" on line 4,
+    // plus "Tis" below "Tand" on line 5. "S" must never merge with "Tand" over "Tis".
+    let hamletLine: [(block: Int, line: Int, box: [Double])] = [
+      (block: 0, line: 4, box: [344, 446, 363, 474]),
+      (block: 0, line: 4, box: [363, 446, 398, 458]),
+      (block: 0, line: 4, box: [402, 446, 430, 458]),
+    ]
+    XCTAssertEqual(
+      OverlayRegistration.lineBands(hamletLine, vertical: false),
+      [[344, 446, 363, 474], [363, 446, 430, 458]])
+
+    // Distinct physical lines never recombine even when their vertical intervals overlap.
+    let overlappingLines: [(block: Int, line: Int, box: [Double])] = [
+      (block: 0, line: 4, box: [363, 446, 398, 464]),
+      (block: 0, line: 5, box: [400, 452, 440, 470]),
+    ]
+    XCTAssertEqual(
+      OverlayRegistration.lineBands(overlappingLines, vertical: false),
+      [[363, 446, 398, 464], [400, 452, 440, 470]])
+
+    // Vertical writing applies the same 1.5 cross-axis ratio on X width and requires matching physical line.
+    let verticalDropCap: [(block: Int, line: Int, box: [Double])] = [
+      (block: 0, line: 0, box: [200, 100, 240, 130]),
+      (block: 0, line: 0, box: [200, 130, 220, 180]),
+      (block: 0, line: 0, box: [200, 185, 220, 240]),
+      (block: 0, line: 1, box: [200, 130, 220, 180]),
+    ]
+    XCTAssertEqual(
+      OverlayRegistration.lineBands(verticalDropCap, vertical: true),
+      [[200, 100, 240, 130], [200, 130, 220, 240], [200, 130, 220, 180]])
   }
 }

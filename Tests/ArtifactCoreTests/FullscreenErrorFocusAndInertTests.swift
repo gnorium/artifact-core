@@ -57,6 +57,50 @@ final class FullscreenErrorFocusAndInertTests: XCTestCase {
     XCTAssertNil(transition.comparison)
   }
 
+  func testFullscreenSettlementSyncsParseToPostClampFrameWhilePreservingParseGestures() {
+    let region = ViewerZoom.Region(centerX: 0.35, centerY: 0.42, scale: 2.0, maxScale: 2.0)
+    XCTAssertEqual(
+      ArtifactFullscreenTransition.settlementSync(
+        syncs: true, parsePanning: false, pendingParseMatch: false, frameRegion: region),
+      .syncParseToFrame(region))
+    XCTAssertEqual(
+      ArtifactFullscreenTransition.settlementSync(
+        syncs: true, parsePanning: true, pendingParseMatch: false, frameRegion: region),
+      .preserveParseGesture)
+    XCTAssertEqual(
+      ArtifactFullscreenTransition.settlementSync(
+        syncs: true, parsePanning: false, pendingParseMatch: true, frameRegion: region),
+      .preserveParseGesture)
+    XCTAssertEqual(
+      ArtifactFullscreenTransition.settlementSync(
+        syncs: false, parsePanning: false, pendingParseMatch: false, frameRegion: region),
+      .none)
+    XCTAssertEqual(
+      ArtifactFullscreenTransition.settlementSync(
+        syncs: true, parsePanning: false, pendingParseMatch: false, frameRegion: nil),
+      .none)
+  }
+
+  func testFindHighlightsPayloadGatesProjectionToMatchingTeiPageNodeID() {
+    let payload = ArtifactFindHighlightsPayload.parse("102|2:4 2:5,3:1|2:4 2:5")
+    XCTAssertEqual(payload.pageNodeID, 102)
+    XCTAssertEqual(payload.allGroups, [["2:4", "2:5"], ["3:1"]])
+    XCTAssertEqual(payload.currentGroup, ["2:4", "2:5"])
+    XCTAssertTrue(payload.appliesTo(activePageNodeID: 102))
+    XCTAssertFalse(payload.appliesTo(activePageNodeID: 101))
+    XCTAssertFalse(payload.appliesTo(activePageNodeID: -1))
+
+    let passiveOnly = ArtifactFindHighlightsPayload.parse("102|2:4|")
+    XCTAssertEqual(passiveOnly.pageNodeID, 102)
+    XCTAssertEqual(passiveOnly.allGroups, [["2:4"]])
+    XCTAssertEqual(passiveOnly.currentGroup, [])
+    XCTAssertTrue(passiveOnly.appliesTo(activePageNodeID: 102))
+
+    XCTAssertEqual(ArtifactFindHighlightsPayload.parse(""), .empty)
+    XCTAssertEqual(ArtifactFindHighlightsPayload.parse("2:4|2:4"), .empty)
+    XCTAssertEqual(ArtifactFindHighlightsPayload.parse("-1|2:4|2:4"), .empty)
+  }
+
   private func elements(in node: DOM.Node) -> [DOM.Element] {
     guard let element = node as? DOM.Element else { return [] }
     return [element] + element.children.flatMap { elements(in: $0) }

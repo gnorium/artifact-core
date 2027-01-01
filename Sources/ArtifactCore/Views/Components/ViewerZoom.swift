@@ -536,3 +536,7 @@ public enum ViewerZoom {
     }
   }
 #endif
+
+#if SERVER
+  extension ViewerZoom.Region: Equatable {}
+#endif

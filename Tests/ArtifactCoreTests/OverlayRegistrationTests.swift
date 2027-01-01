@@ -200,6 +200,20 @@ final class OverlayRegistrationTests: XCTestCase {
     XCTAssertEqual(
       OverlayRegistration.wordBoxes(["p9-wz16", "p9-wz17"], in: zones),
       [[344, 446, 363, 474], [363, 446, 398, 458]])
+
+    // Projected quote/lemma/Find lineBands must preserve the same separation
+    // instead of recombining "S" and "Tand" over "Tis I." beneath the continuation.
+    let scanZones = [
+      ScanWordZone(
+        id: "p9-wz16", block: 0, line: 4,
+        polygon: [344, 446, 363, 446, 363, 474, 344, 474], box: [344, 446, 363, 474], baseline: []),
+      ScanWordZone(
+        id: "p9-wz17", block: 0, line: 4,
+        polygon: [363, 446, 398, 446, 398, 458, 363, 458], box: [363, 446, 398, 458], baseline: []),
+    ]
+    let fragments = OverlayRegistration.wordFragments(["p9-wz16", "p9-wz17"], in: scanZones)
+    let bands = OverlayRegistration.lineBands(fragments.map { (block: $0.block, line: $0.line, box: $0.box) })
+    XCTAssertEqual(bands, [[344, 446, 363, 474], [363, 446, 398, 458]])
   }
 
   /// Hamlet Q1 p. 4 (user, 2026-10-28): the edition stood half a leading
