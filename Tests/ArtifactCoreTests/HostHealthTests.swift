@@ -187,4 +187,86 @@ final class HostHealthTests: XCTestCase {
     // not jump to ~80+ consecutive failures from the prior outage's failures.
     XCTAssertEqual(host.tolerance(.whole), 3)
   }
+
+  func testSilentProbeReceivesFiniteInitialDeadlineReleasesForNextViewerAndIgnoresLateCallbacks() throws {
+    let host = HostHealth(name: "silent-probe.example")
+    var notifications = 0
+    _ = host.registerListener { notifications += 1 }
+
+    // Cold host: every request (including probes and cold thumbnails) gets finite initialTimeout.
+    XCTAssertNil(host.timeout(.tile))
+    XCTAssertEqual(host.requestTimeout(.tile, probe: true), HostHealth.initialTimeout)
+    XCTAssertEqual(host.requestTimeout(.whole, probe: false), HostHealth.initialTimeout)
+
+    // Viewer A begins the initial tile probe at t = 0 and never receives load or error.
+    XCTAssertEqual(host.gate(.tile, now: 0), .probe)
+    let viewerAProbe = host.beginRequest(.tile, probe: true, now: 0)
+    XCTAssertEqual(viewerAProbe.timeoutMs, HostHealth.initialTimeout)
+    XCTAssertEqual(viewerAProbe.deadline, HostHealth.initialTimeout)
+    XCTAssertEqual(host.inflight, 1)
+    XCTAssertTrue(host.isProbing(.tile))
+    XCTAssertEqual(host.gate(.tile, now: 5_000), .closed)
+    XCTAssertEqual(host.nextChange(now: 5_000), HostHealth.initialTimeout)
+
+    // At the initial deadline (t = 15_000), Viewer A's silent probe expires automatically
+    // on the fake clock, opening the breaker for cooldown [15_000, 30_000] and notifying Viewer B.
+    XCTAssertEqual(host.gate(.tile, now: 15_000), .closed)
+    XCTAssertFalse(host.isProbing(.tile))
+    XCTAssertEqual(host.inflight, 0)
+    XCTAssertEqual(notifications, 1)
+    XCTAssertEqual(try XCTUnwrap(host.nextChange(now: 15_000)), 30_000, accuracy: 1e-6)
+
+    // Once cooldown ends at t = 30_000, Viewer B obtains the replacement probe opportunity.
+    XCTAssertEqual(host.gate(.tile, now: 30_000), .probe)
+    let viewerBProbe = host.beginRequest(.tile, probe: true, now: 30_000)
+    XCTAssertEqual(host.inflight, 1)
+    XCTAssertTrue(host.isProbing(.tile))
+
+    // Late callbacks or duplicate cancellations for Viewer A's stale reservation are no-ops
+    // and cannot alter Viewer B's active probe or double-decrement inflight.
+    XCTAssertFalse(host.finishRequest(viewerAProbe, outcome: .answered(latency: 31_000), now: 31_000))
+    XCTAssertFalse(host.finishRequest(viewerAProbe, outcome: .failed(after: 31_000), now: 31_000))
+    XCTAssertFalse(host.cancelRequest(viewerAProbe))
+    XCTAssertEqual(host.inflight, 1)
+    XCTAssertTrue(host.isProbing(.tile))
+    XCTAssertEqual(host.gate(.tile, now: 31_000), .closed)
+
+    // Viewer B's probe answers cleanly and opens tiles.
+    XCTAssertTrue(host.finishRequest(viewerBProbe, outcome: .answered(latency: 400), now: 30_400))
+    XCTAssertEqual(host.inflight, 0)
+    XCTAssertFalse(host.isProbing(.tile))
+    XCTAssertEqual(host.gate(.tile, now: 30_401), .open)
+
+    // Duplicate settlement/cancel on Viewer B's already-settled reservation is also a no-op.
+    XCTAssertFalse(host.cancelRequest(viewerBProbe))
+    XCTAssertEqual(host.inflight, 0)
+
+    // Once enough measured latencies exist, requestTimeout switches from initialTimeout to Tukey's fence.
+    answer(host, .whole, [200, 220, 210, 230])
+    let measured = try XCTUnwrap(host.timeout(.whole))
+    XCTAssertEqual(host.requestTimeout(.whole, probe: false), measured, accuracy: 1e-6)
+    XCTAssertEqual(host.requestTimeout(.whole, probe: true), measured, accuracy: 1e-6)
+    XCTAssertLessThan(measured, HostHealth.initialTimeout)
+  }
+
+  func testBadWidthExclusionsAreScopedPerServiceWhileHostBreakerRemainsShared() {
+    let host = HostHealth(name: "shared-iiif.example")
+    let serviceA = "https://shared-iiif.example/iiif/item-a"
+    let serviceB = "https://shared-iiif.example/iiif/item-b"
+
+    host.markBad(service: serviceA, width: 256, now: 1_000, after: 5_000)
+    XCTAssertTrue(host.isBad(service: serviceA, width: 256, now: 2_000))
+    XCTAssertFalse(host.isBad(service: serviceB, width: 256, now: 2_000))
+    XCTAssertEqual(host.nextChange(now: 2_000, service: serviceA), 6_000)
+    XCTAssertNil(host.nextChange(now: 2_000, service: serviceB))
+
+    // Distinct height dimensions on the same service remain isolated as well.
+    host.markBad(service: serviceA, width: 256, height: 384, now: 1_000, after: 5_000)
+    XCTAssertTrue(host.isBad(service: serviceA, width: 256, height: 384, now: 2_000))
+    XCTAssertFalse(host.isBad(service: serviceA, width: 256, height: 256, now: 2_000))
+
+    host.clearBad(service: serviceA, width: 256)
+    XCTAssertFalse(host.isBad(service: serviceA, width: 256, now: 2_000))
+    XCTAssertTrue(host.isBad(service: serviceA, width: 256, height: 384, now: 2_000))
+  }
 }

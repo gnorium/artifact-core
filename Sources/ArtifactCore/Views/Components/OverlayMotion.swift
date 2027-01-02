@@ -77,12 +77,82 @@ struct OverlayViewport {
   /// scan's (its pixels one to one).
   let actual: Double
 
-  /// The zoom at which the whole content fits the view.
-  var fit: Double {
+  /// Whether `content` defines finite, positive bounds.
+  static func hasValidBounds(
+    _ content: (left: Double, top: Double, right: Double, bottom: Double)
+  ) -> Bool {
+    guard content.left.isFinite, content.top.isFinite,
+      content.right.isFinite, content.bottom.isFinite
+    else { return false }
     let across = content.right - content.left
     let down = content.bottom - content.top
-    guard across > 0, down > 0 else { return 1 }
-    return max(0, min(width / across, height / down))
+    return across.isFinite && down.isFinite && across > 0 && down > 0
+  }
+
+  init(
+    content: (left: Double, top: Double, right: Double, bottom: Double),
+    width: Double,
+    height: Double,
+    actual: Double
+  ) {
+    self.content = content
+    self.width = width
+    self.height = height
+    self.actual = actual
+  }
+
+  /// Failable initializer rejecting non-finite or non-positive projected bounds
+  /// or viewport dimensions.
+  init?(
+    validating content: (left: Double, top: Double, right: Double, bottom: Double),
+    width: Double,
+    height: Double,
+    actual: Double
+  ) {
+    guard Self.hasValidBounds(content),
+      width.isFinite, height.isFinite, width > 0, height > 0,
+      actual.isFinite, actual > 0
+    else { return nil }
+    self.content = content
+    self.width = width
+    self.height = height
+    self.actual = actual
+  }
+
+  /// Constructs an `OverlayViewport` using the scan's projected bounds when
+  /// `homography` is pole-free across `[0, scanWidth] × [0, scanHeight]`,
+  /// falling back to `fallbackContent` whenever projection hits a pole or
+  /// produces non-finite bounds.
+  static func fromProjectedScan(
+    homography: Homography?,
+    scanWidth: Double,
+    scanHeight: Double,
+    fallbackContent: (left: Double, top: Double, right: Double, bottom: Double),
+    width: Double,
+    height: Double,
+    actual: Double
+  ) -> OverlayViewport {
+    let resolvedContent: (left: Double, top: Double, right: Double, bottom: Double)
+    if let homography,
+      let projected = homography.projectedBounds(width: scanWidth, height: scanHeight),
+      hasValidBounds(projected)
+    {
+      resolvedContent = projected
+    } else {
+      resolvedContent = fallbackContent
+    }
+    return OverlayViewport(content: resolvedContent, width: width, height: height, actual: actual)
+  }
+
+  /// The zoom at which the whole content fits the view.
+  var fit: Double {
+    guard Self.hasValidBounds(content),
+      width.isFinite, height.isFinite, width > 0, height > 0
+    else { return 1 }
+    let across = content.right - content.left
+    let down = content.bottom - content.top
+    let ratio = min(width / across, height / down)
+    return ratio.isFinite && ratio > 0 ? ratio : 1
   }
 
   /// The content fitted and centered: its zoom, and the layer's origin in
@@ -95,11 +165,19 @@ struct OverlayViewport {
   /// size; the content centered on an axis where it is smaller than the
   /// view, else filling it, no edge pulled in past the view's.
   func held(_ view: (zoom: Double, x: Double, y: Double)) -> (zoom: Double, x: Double, y: Double) {
-    let zoom = max(fit, min(max(fit, actual), view.zoom))
+    let minZoom = fit
+    let maxZoom = actual.isFinite ? max(minZoom, actual) : minZoom
+    let requestedZoom = view.zoom.isFinite ? view.zoom : minZoom
+    let zoom = max(minZoom, min(maxZoom, requestedZoom))
+    guard Self.hasValidBounds(content),
+      width.isFinite, height.isFinite, width > 0, height > 0
+    else { return (zoom, 0, 0) }
     func axis(_ value: Double, _ low: Double, _ high: Double, _ size: Double) -> Double {
       let extent = (high - low) * zoom
+      guard extent.isFinite else { return 0 }
       if extent <= size { return (size - extent) / 2 - low * zoom }
-      return min(-low * zoom, max(size - high * zoom, value))
+      let finiteValue = value.isFinite ? value : 0
+      return min(-low * zoom, max(size - high * zoom, finiteValue))
     }
     return (zoom, axis(view.x, content.left, content.right, width), axis(view.y, content.top, content.bottom, height))
   }

@@ -28,6 +28,27 @@ struct ArtifactManifest {
     /// image now is not what was sent (user, 2026-10-17). Its size stays, for
     /// the text's page box.
     var blank = false
+
+    /// Whether this canvas can draw an image (valid dimensions, non-empty
+    /// identifier, not blank, and either an allowed live service or at least
+    /// one usable copy).
+    var isDrawable: Bool {
+      ArtifactManifest.isDrawablePage(
+        serviceID: serviceID, width: width, height: height,
+        blank: blank, live: live, hasImages: !images.isEmpty)
+    }
+  }
+
+  /// Upper bound on dense canvas arrays accepted from an authoritative
+  /// manifest so adversarial or malformed payloads cannot exhaust wasm32 memory.
+  static let maxCanvasCount = 100_000
+
+  /// Shared eligibility predicate for a drawable canvas used by both the
+  /// manifest switch confirmation and the viewer's per-page image display.
+  static func isDrawablePage(
+    serviceID: String, width: Int, height: Int, blank: Bool, live: Bool, hasImages: Bool
+  ) -> Bool {
+    !blank && !stringIsEmpty(serviceID) && width > 0 && height > 0 && (live || hasImages)
   }
 
   /// What the page-images switch does with an answer (user, 2026-10-10):
@@ -166,6 +187,13 @@ struct ArtifactManifest {
       manifest.schemaError = true
       return manifest
     }
+    guard entries.count <= Self.maxCanvasCount else {
+      manifest.error = "Invalid manifest format."
+      manifest.unread = false
+      manifest.schemaError = true
+      return manifest
+    }
+    manifest.pages.reserveCapacity(entries.count)
     for entry in entries {
       var safeID = ""
       if let id = extractJSONString(entry, key: "id"), Self.isSafeImageURL(id) {
@@ -236,7 +264,7 @@ struct ArtifactManifest {
   }
 
   var canvasSwitch: CanvasSwitch {
-    for page in pages where !stringIsEmpty(page.serviceID) && page.width > 0 && page.height > 0 {
+    for page in pages where page.isDrawable {
       return .confirmed
     }
     return unread ? .pending : .none

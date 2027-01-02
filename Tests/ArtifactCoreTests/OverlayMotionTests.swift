@@ -51,4 +51,49 @@ final class OverlayMotionTests: XCTestCase {
     XCTAssertEqual(low.y, 0, accuracy: 1e-9)
     XCTAssertEqual(viewport.held((1.5, 0, -5000)).y, 400 - 1200, accuracy: 1e-9)
   }
+
+  func testOverlayViewportRejectsNonFiniteProjectedBoundsAndFallsBackSafely() throws {
+    // Non-finite content bounds are rejected by validating init and never reduce fit to 0 or NaN.
+    XCTAssertNil(
+      OverlayViewport(
+        validating: (-.infinity, 0, .infinity, 100), width: 800, height: 600, actual: 1))
+    XCTAssertNil(
+      OverlayViewport(
+        validating: (0, .nan, 400, 800), width: 800, height: 600, actual: 1))
+
+    let infinite = OverlayViewport(
+      content: (-.infinity, -.infinity, .infinity, .infinity), width: 800, height: 600, actual: 2)
+    XCTAssertEqual(infinite.fit, 1, accuracy: 1e-9)
+    let fitted = infinite.fitted
+    XCTAssertTrue(fitted.zoom.isFinite && fitted.zoom > 0)
+    XCTAssertTrue(fitted.x.isFinite && fitted.y.isFinite)
+
+    // Pole on the scan edge falls back cleanly to the unprojected layer bounds.
+    let poleHomography = try XCTUnwrap(
+      Homography(from: [0, 0, 1024, 0, 768, 512, 256, 512], to: [0, 0, 1024, 0, 1024, 1024, 0, 1024]))
+    let fallback = (left: 0.0, top: 0.0, right: 400.0, bottom: 800.0)
+    let recovered = OverlayViewport.fromProjectedScan(
+      homography: poleHomography,
+      scanWidth: 1024, scanHeight: 1024,
+      fallbackContent: fallback,
+      width: 1000, height: 400, actual: 1)
+    XCTAssertEqual(recovered.fit, 0.5, accuracy: 1e-9)
+    XCTAssertEqual(recovered.content.right, 400, accuracy: 1e-9)
+    XCTAssertEqual(recovered.content.bottom, 800, accuracy: 1e-9)
+
+    // Valid mild keystone uses the projected finite bounds.
+    let mild = try XCTUnwrap(
+      Homography(
+        from: [60, 40, 964, 50, 984, 980, 40, 970],
+        to: [0, 0, 800, 0, 800, 1000, 0, 1000],
+        domain: (0, 0, 1024, 1024)))
+    let projectedViewport = OverlayViewport.fromProjectedScan(
+      homography: mild,
+      scanWidth: 1024, scanHeight: 1024,
+      fallbackContent: fallback,
+      width: 1000, height: 1000, actual: 2)
+    XCTAssertTrue(projectedViewport.fit.isFinite && projectedViewport.fit > 0)
+    XCTAssertLessThan(projectedViewport.content.left, 0)
+    XCTAssertGreaterThan(projectedViewport.content.right, 800)
+  }
 }

@@ -345,4 +345,82 @@ final class VerticalMeasurementTests: XCTestCase {
     XCTAssertTrue(BidiRunMeasurement.requiresComplexShaping(Array("ᠮᠠᠨᠵᡠ".utf8)))
     XCTAssertTrue(BidiRunMeasurement.requiresComplexShaping(Array("e\u{0301}".utf8)))
   }
+
+  // MARK: - 6. Slightly overlapping columns and tightly spaced horizontal lines
+
+  func testSlightlyOverlappingVerticalColumnsRemainSeparateWithoutTransitiveBridging() {
+    // Two vertical columns occupying [0, 20] and [18, 38] (2px overlap).
+    let twoColsClient = [
+      InkExtent.MeasuredRect(left: 0, top: 10, right: 20, bottom: 90),
+      InkExtent.MeasuredRect(left: 18, top: 10, right: 38, bottom: 90),
+    ]
+    XCTAssertFalse(InkExtent.isSingleLine(twoColsClient, axis: .verticalLR))
+    XCTAssertFalse(InkExtent.isSingleLine(twoColsClient, axis: .verticalRL))
+
+    let twoColRects = [
+      InkExtent.MeasuredRect(left: 0, top: 10, right: 20, bottom: 30),
+      InkExtent.MeasuredRect(left: 0, top: 30, right: 20, bottom: 50),
+      InkExtent.MeasuredRect(left: 18, top: 10, right: 38, bottom: 30),
+      InkExtent.MeasuredRect(left: 18, top: 30, right: 38, bottom: 50),
+    ]
+    let (twoBytes, twoGlyphs) = Self.glyphTuples(for: "天地宇宙", rects: twoColRects)
+    let twoRuns = InkExtent.groupGlyphs(twoGlyphs, axis: .verticalLR)
+    XCTAssertEqual(twoRuns.count, 2)
+    XCTAssertEqual(String(decoding: twoBytes[twoRuns[0].from..<twoRuns[0].to], as: UTF8.self), "天地")
+    XCTAssertEqual(String(decoding: twoBytes[twoRuns[1].from..<twoRuns[1].to], as: UTF8.self), "宇宙")
+
+    // Three overlapping vertical columns [0, 20], [16, 36], [32, 52] split into three intact runs.
+    let threeColRects = [
+      InkExtent.MeasuredRect(left: 0, top: 10, right: 20, bottom: 30),
+      InkExtent.MeasuredRect(left: 0, top: 30, right: 20, bottom: 50),
+      InkExtent.MeasuredRect(left: 16, top: 10, right: 36, bottom: 30),
+      InkExtent.MeasuredRect(left: 16, top: 30, right: 36, bottom: 50),
+      InkExtent.MeasuredRect(left: 32, top: 10, right: 52, bottom: 30),
+      InkExtent.MeasuredRect(left: 32, top: 30, right: 52, bottom: 50),
+    ]
+    let (threeBytes, threeGlyphs) = Self.glyphTuples(for: "天地玄宇宙洪", rects: threeColRects)
+    XCTAssertFalse(InkExtent.isSingleLine(threeColRects, axis: .verticalLR))
+    let threeRuns = InkExtent.groupGlyphs(threeGlyphs, axis: .verticalLR)
+    XCTAssertEqual(threeRuns.count, 3)
+    XCTAssertEqual(String(decoding: threeBytes[threeRuns[0].from..<threeRuns[0].to], as: UTF8.self), "天地")
+    XCTAssertEqual(String(decoding: threeBytes[threeRuns[1].from..<threeRuns[1].to], as: UTF8.self), "玄宇")
+    XCTAssertEqual(String(decoding: threeBytes[threeRuns[2].from..<threeRuns[2].to], as: UTF8.self), "宙洪")
+
+    // Stable column reference prevents transitive bridging: [0, 20] followed by shifted [9, 29]
+    // (11px > 10px overlap) does NOT expand the reference interval to capture [18, 38].
+    let bridgingRects = [
+      InkExtent.MeasuredRect(left: 0, top: 10, right: 20, bottom: 30),
+      InkExtent.MeasuredRect(left: 9, top: 30, right: 29, bottom: 50),
+      InkExtent.MeasuredRect(left: 18, top: 10, right: 38, bottom: 30),
+    ]
+    let (bridgeBytes, bridgeGlyphs) = Self.glyphTuples(for: "天地宇", rects: bridgingRects)
+    let bridgeRuns = InkExtent.groupGlyphs(bridgeGlyphs, axis: .verticalLR)
+    XCTAssertEqual(bridgeRuns.count, 2)
+    XCTAssertEqual(String(decoding: bridgeBytes[bridgeRuns[0].from..<bridgeRuns[0].to], as: UTF8.self), "天地")
+    XCTAssertEqual(String(decoding: bridgeBytes[bridgeRuns[1].from..<bridgeRuns[1].to], as: UTF8.self), "宇")
+  }
+
+  func testTightlySpacedOverlappingHorizontalLinesRemainSeparate() {
+    // Tight/negative-leading horizontal lines occupying Y [0, 20] and [17, 37] (3px overlap).
+    let tightClient = [
+      InkExtent.MeasuredRect(left: 10, top: 0, right: 120, bottom: 20),
+      InkExtent.MeasuredRect(left: 10, top: 17, right: 120, bottom: 37),
+    ]
+    XCTAssertFalse(InkExtent.isSingleLine(tightClient, axis: .horizontalLTR))
+
+    let tightGlyphRects = [
+      InkExtent.MeasuredRect(left: 10, top: 0, right: 20, bottom: 20),
+      InkExtent.MeasuredRect(left: 20, top: 1, right: 30, bottom: 21),
+      InkExtent.MeasuredRect(left: 10, top: 17, right: 20, bottom: 37),
+      InkExtent.MeasuredRect(left: 20, top: 17, right: 30, bottom: 37),
+      InkExtent.MeasuredRect(left: 10, top: 34, right: 20, bottom: 54),
+      InkExtent.MeasuredRect(left: 20, top: 34, right: 30, bottom: 54),
+    ]
+    let (bytes, glyphs) = Self.glyphTuples(for: "abcdef", rects: tightGlyphRects)
+    let runs = InkExtent.groupGlyphs(glyphs, axis: .horizontalLTR)
+    XCTAssertEqual(runs.count, 3)
+    XCTAssertEqual(String(decoding: bytes[runs[0].from..<runs[0].to], as: UTF8.self), "ab")
+    XCTAssertEqual(String(decoding: bytes[runs[1].from..<runs[1].to], as: UTF8.self), "cd")
+    XCTAssertEqual(String(decoding: bytes[runs[2].from..<runs[2].to], as: UTF8.self), "ef")
+  }
 }

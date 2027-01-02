@@ -562,6 +562,65 @@ final class ViewerOverlayCropAndNavigationTests: XCTestCase {
     XCTAssertTrue(settledUntouched.persist)
   }
 
+  func testProvisionalPageInputSuppressesDuplicateCommitAfterEnterWhileStillSupersedingOtherPendingTargets() throws {
+    // 1. Provisional mode (`manifestPending == true`, 10 provisional pages, on page 3 -> index 2).
+    var nav = ArtifactNavigationState(savedIndex: 2)
+    let tenProvisional = (0..<10).map { "https://iiif.example/p\($0)" }
+    _ = try XCTUnwrap(
+      nav.resolveOpen(in: tenProvisional, authoritative: false, manifestSettled: false, parseFollowsFrame: false))
+    XCTAssertEqual(nav.authority, .provisional)
+
+    // Typing page 5 (index 4) and pressing Enter commits once.
+    XCTAssertTrue(nav.shouldCommitPageInput(targetIndex: 4, currentFrameIndex: 2, explicit: true))
+    let enterAction = nav.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 4),
+      source: .manual, mismatch: .clampCanvasIndex,
+      serviceIDs: tenProvisional, pagesInitialized: true, manifestPending: true, parseFollowsFrame: false)
+    XCTAssertEqual(enterAction, .loadProvisional(index: 4))
+
+    // Immediate `change` and `blur` fired by `pageInput?.blur()` for the same index 4 must be suppressed.
+    XCTAssertFalse(nav.shouldCommitPageInput(targetIndex: 4, currentFrameIndex: 4, explicit: true))
+    XCTAssertFalse(nav.shouldCommitPageInput(targetIndex: 4, currentFrameIndex: 4, explicit: false))
+
+    // 2. Overshoot page 100 (index 99) while provisional defers without changing frameIndex (still 4);
+    //    subsequent `change` and `blur` for index 99 must also be suppressed.
+    XCTAssertTrue(nav.shouldCommitPageInput(targetIndex: 99, currentFrameIndex: 4, explicit: true))
+    let deferAction = nav.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 99),
+      source: .manual, mismatch: .clampCanvasIndex,
+      serviceIDs: tenProvisional, pagesInitialized: true, manifestPending: true, parseFollowsFrame: false)
+    XCTAssertEqual(deferAction, .deferUntilReady(displayIndex: 99))
+    XCTAssertFalse(nav.shouldCommitPageInput(targetIndex: 99, currentFrameIndex: 4, explicit: true))
+    XCTAssertFalse(nav.shouldCommitPageInput(targetIndex: 99, currentFrameIndex: 4, explicit: false))
+
+    // Explicitly confirming displayed page 5 (index 4) supersedes the pending overshoot target (99),
+    // and then immediate `change`/`blur` for index 4 is suppressed again.
+    XCTAssertTrue(nav.shouldCommitPageInput(targetIndex: 4, currentFrameIndex: 4, explicit: true))
+    _ = nav.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 4),
+      source: .manual, mismatch: .clampCanvasIndex,
+      serviceIDs: tenProvisional, pagesInitialized: true, manifestPending: true, parseFollowsFrame: false)
+    XCTAssertFalse(nav.shouldCommitPageInput(targetIndex: 4, currentFrameIndex: 4, explicit: true))
+
+    // 3. Pending programmatic target on another page is still superseded by explicit Enter on current page.
+    _ = nav.request(
+      ArtifactNavigationTarget(serviceID: "https://iiif.example/p8"),
+      source: .programmatic, mismatch: .ignore,
+      serviceIDs: tenProvisional, pagesInitialized: true, manifestPending: true, parseFollowsFrame: false)
+    XCTAssertTrue(nav.shouldCommitPageInput(targetIndex: 4, currentFrameIndex: 4, explicit: true))
+    XCTAssertFalse(nav.shouldCommitPageInput(targetIndex: 4, currentFrameIndex: 4, explicit: false))
+
+    // 4. Unloaded state (`manifestPending == true`) also suppresses duplicate `change`/`blur` after Enter.
+    var unloaded = ArtifactNavigationState(savedIndex: 0)
+    XCTAssertTrue(unloaded.shouldCommitPageInput(targetIndex: 11, currentFrameIndex: 0, explicit: true))
+    _ = unloaded.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 11),
+      source: .manual, mismatch: .clampCanvasIndex,
+      serviceIDs: [], pagesInitialized: false, manifestPending: true, parseFollowsFrame: false)
+    XCTAssertFalse(unloaded.shouldCommitPageInput(targetIndex: 11, currentFrameIndex: 0, explicit: true))
+    XCTAssertFalse(unloaded.shouldCommitPageInput(targetIndex: 11, currentFrameIndex: 0, explicit: false))
+  }
+
   // MARK: - Single-pass O(N) printed frame label resolution
 
   func testResolveFrameLabelsComputesPrintedLabelsInOnePassWithRepeatedServices() {
@@ -633,5 +692,131 @@ final class ViewerOverlayCropAndNavigationTests: XCTestCase {
       windowed: false
     ) { [] }
     XCTAssertEqual(textOnlyEmpty, ["", ""])
+  }
+
+  // MARK: - Deferred invalid navigation honors declared mismatch policy
+
+  func testDeferredInvalidNavigationMatchesSettledMismatchBehavior() throws {
+    let threePages = ["https://iiif.example/p0", "https://iiif.example/p1", "https://iiif.example/p2"]
+
+    // 1. Saved index 1: invalid `.ignore` canvas index 99 before manifest arrives preserves index 1,
+    //    matching the identical request dispatched after manifest settlement.
+    var deferredIgnore = ArtifactNavigationState(savedIndex: 1)
+    let deferResult = deferredIgnore.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 99),
+      source: .programmatic, mismatch: .ignore,
+      serviceIDs: [], pagesInitialized: false, manifestPending: true, parseFollowsFrame: false)
+    XCTAssertEqual(deferResult, .deferUntilReady(displayIndex: nil))
+    let openedDeferred = try XCTUnwrap(
+      deferredIgnore.resolveOpen(in: threePages, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+
+    var settledIgnore = ArtifactNavigationState(savedIndex: 1)
+    let openedSettled = try XCTUnwrap(
+      settledIgnore.resolveOpen(in: threePages, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    let postAction = settledIgnore.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 99),
+      source: .programmatic, mismatch: .ignore,
+      serviceIDs: threePages, pagesInitialized: true, manifestPending: false, parseFollowsFrame: false)
+    XCTAssertEqual(postAction, .ignore)
+    XCTAssertEqual(openedDeferred.index, openedSettled.index)
+    XCTAssertEqual(openedDeferred.index, 1)
+    XCTAssertEqual(openedDeferred.persist, openedSettled.persist)
+
+    // 2. Initial target preserved when a deferred invalid `.ignore` request arrives before settlement.
+    var withInitial = ArtifactNavigationState(startService: "", startCanvas: 0, savedIndex: 2)
+    _ = withInitial.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 99),
+      source: .programmatic, mismatch: .ignore,
+      serviceIDs: [], pagesInitialized: false, manifestPending: true, parseFollowsFrame: false)
+    let resolvedInitial = try XCTUnwrap(
+      withInitial.resolveOpen(in: threePages, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(resolvedInitial.index, 0)
+
+    // 3. `.fallbackInBoundsIndex` ignores out-of-bounds indices while accepting in-bounds fallback indices identically.
+    var fallbackOOB = ArtifactNavigationState(savedIndex: 1)
+    _ = fallbackOOB.request(
+      ArtifactNavigationTarget(serviceID: "missing", canvasIndex: 99),
+      source: .programmatic, mismatch: .fallbackInBoundsIndex,
+      serviceIDs: [], pagesInitialized: false, manifestPending: true, parseFollowsFrame: false)
+    let resolvedOOB = try XCTUnwrap(
+      fallbackOOB.resolveOpen(in: threePages, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(resolvedOOB.index, 1)
+
+    var fallbackInBounds = ArtifactNavigationState(savedIndex: 1)
+    _ = fallbackInBounds.request(
+      ArtifactNavigationTarget(serviceID: "missing", canvasIndex: 2),
+      source: .programmatic, mismatch: .fallbackInBoundsIndex,
+      serviceIDs: [], pagesInitialized: false, manifestPending: true, parseFollowsFrame: false)
+    let resolvedInBounds = try XCTUnwrap(
+      fallbackInBounds.resolveOpen(in: threePages, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(resolvedInBounds.index, 2)
+
+    // 4. Committed authoritative selection is preserved if an invalid `.ignore` request arrives during reload.
+    var reloading = ArtifactNavigationState(savedIndex: 0)
+    _ = reloading.resolveOpen(in: threePages, authoritative: true, manifestSettled: true, parseFollowsFrame: false)
+    let move = reloading.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 2),
+      source: .manual, mismatch: .clampCanvasIndex,
+      serviceIDs: threePages, pagesInitialized: true, manifestPending: false, parseFollowsFrame: false)
+    XCTAssertEqual(move, .load(index: 2, persist: true))
+    _ = reloading.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 99),
+      source: .programmatic, mismatch: .ignore,
+      serviceIDs: threePages, pagesInitialized: true, manifestPending: true, parseFollowsFrame: false)
+    reloading.prepareForAuthoritativeReload(currentFrameIndex: 2, serviceIDs: threePages, pagesInitialized: true)
+    let reloaded = try XCTUnwrap(
+      reloading.resolveOpen(in: threePages, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(reloaded.index, 2)
+  }
+
+  // MARK: - Single committed crop per service across repeated occurrences
+
+  func testRepeatedServiceCropStoreSynchronizesEditsClearsAndDelayedMaterialization() throws {
+    let services = ["https://iiif.example/A", "https://iiif.example/B", "https://iiif.example/A"]
+    var store = ArtifactCropStore()
+    let restoredBox = try XCTUnwrap(ArtifactCropMode.Box(x: 100, y: 200, w: 300, h: 400))
+    let payload = ArtifactCropMode.Payload(
+      services: ["https://iiif.example/A"],
+      crops: [ArtifactCropMode.Entry(service: "https://iiif.example/A", box: restoredBox)],
+      restore: true)
+    XCTAssertEqual(store.applyMode(payload), [])
+
+    // Materialize occurrence 0 and occurrence 2 for service A: both read the same committed box.
+    var materialized: [Int: ArtifactCropMode.Box?] = [:]
+    for idx in [0, 2] {
+      materialized[idx] = store.crop(for: services[idx])
+    }
+    XCTAssertEqual(materialized[0] ?? nil, restoredBox)
+    XCTAssertEqual(materialized[2] ?? nil, restoredBox)
+
+    // User edits occurrence 0: single outward change event, sibling occurrence 2 synced silently,
+    // and delayed materialization of a third occurrence sees the updated box.
+    let editedBox = try XCTUnwrap(ArtifactCropMode.Box(x: 150, y: 250, w: 350, h: 450))
+    var emittedEvents: [String] = []
+    emittedEvents.append(store.applyUserCrop(service: services[0], box: editedBox))
+    for idx in materialized.keys where services[idx] == services[0] {
+      materialized[idx] = store.crop(for: services[idx])
+    }
+    XCTAssertEqual(emittedEvents, ["https://iiif.example/A 150 250 350 450"])
+    XCTAssertEqual(materialized[0] ?? nil, editedBox)
+    XCTAssertEqual(materialized[2] ?? nil, editedBox)
+    XCTAssertEqual(store.crop(for: "https://iiif.example/A"), editedBox)
+
+    // User clears occurrence 0: single outward clear event, sibling occurrence 2 cleared silently,
+    // and revisiting occurrence 0 or materializing a future occurrence starts clear.
+    emittedEvents.append(store.applyUserCrop(service: services[0], box: nil))
+    for idx in materialized.keys where services[idx] == services[0] {
+      materialized[idx] = store.crop(for: services[idx])
+    }
+    XCTAssertEqual(emittedEvents.count, 2)
+    XCTAssertEqual(emittedEvents.last, "https://iiif.example/A")
+    XCTAssertNil(materialized[0] ?? nil)
+    XCTAssertNil(materialized[2] ?? nil)
+    XCTAssertNil(store.crop(for: "https://iiif.example/A"))
+
+    // Clearing via host command emits at most one service name even with multiple occurrences.
+    _ = store.applyUserCrop(service: "https://iiif.example/A", box: editedBox)
+    XCTAssertEqual(store.clear(service: "https://iiif.example/A"), ["https://iiif.example/A"])
+    XCTAssertEqual(store.clear(service: "https://iiif.example/A"), [])
   }
 }

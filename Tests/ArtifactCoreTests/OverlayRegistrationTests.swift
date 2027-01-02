@@ -450,4 +450,63 @@ final class OverlayRegistrationTests: XCTestCase {
     }
     XCTAssertEqual(pairCount, 11)
   }
+
+  func testMixedAxisMarginalNotesProjectRetainedBaselineEndpointsOntoOwnBlockAxis() throws {
+    // Horizontal page containing a vertical-LR marginal note whose transformed baseline
+    // runs from (25, 100) to (25, 200). Even if a stale page-axis scalar (150) sat on `box`,
+    // retaining `baselineEndpoints` ensures vertical grouping and logical projection use X = 25.
+    let verticalEndpoints = [25.0, 100.0, 25.0, 200.0]
+    XCTAssertEqual(OverlayRegistration.projectBaseline(verticalEndpoints, axis: .verticalLR), 25.0)
+    XCTAssertEqual(OverlayRegistration.projectBaseline(verticalEndpoints, axis: .verticalRL), 25.0)
+    XCTAssertEqual(OverlayRegistration.projectBaseline(verticalEndpoints, axis: .horizontalLTR), 150.0)
+
+    let rawVerticalLR = OverlayRegistration.ScanRow(
+      box: StructureRow(left: 15, top: 100, right: 35, bottom: 200, baseline: 150),
+      lines: [[15, 100, 35, 100, 35, 200, 15, 200]],
+      baselineEndpoints: verticalEndpoints)
+    let groupedLR = OverlayRegistration.scanRows([rawVerticalLR], axis: .verticalLR)
+    XCTAssertEqual(groupedLR.count, 1)
+    XCTAssertEqual(groupedLR[0].box.baseline, 25.0)
+
+    let editionLR = StructureRow(
+      left: 15, top: 100, right: 35, bottom: 200, alignment: .left, em: 14, baseline: 25.0)
+    let logicalScanLR = OverlayRegistration.logicalRow(groupedLR[0], axis: .verticalLR)
+    let logicalEditionLR = OverlayRegistration.logicalRow(editionLR, axis: .verticalLR)
+    XCTAssertEqual(logicalScanLR.baseline, 25.0)
+    XCTAssertTrue(StructurePairing.within(logicalEditionLR, logicalScanLR, leading: 24))
+
+    // Horizontal page containing a vertical-RL note: logical block coordinate is -X = -25.
+    let groupedRL = OverlayRegistration.scanRows([rawVerticalLR], axis: .verticalRL)
+    XCTAssertEqual(groupedRL.count, 1)
+    XCTAssertEqual(groupedRL[0].box.baseline, 25.0)
+    let logicalScanRL = OverlayRegistration.logicalRow(groupedRL[0], axis: .verticalRL)
+    let logicalEditionRL = OverlayRegistration.logicalRow(editionLR, axis: .verticalRL)
+    XCTAssertEqual(logicalScanRL.baseline, -25.0)
+    XCTAssertTrue(StructurePairing.within(logicalEditionRL, logicalScanRL, leading: 24))
+
+    // Shifted vertical-LR note comparison shifts the projected X baseline by shift.x, not shift.y.
+    let shiftedLR = OverlayRegistration.logicalRow(
+      groupedLR[0], shiftedBy: (x: 15.0, y: 100.0), axis: .verticalLR)
+    XCTAssertEqual(shiftedLR.baseline, 10.0)
+    XCTAssertEqual(shiftedLR.left, 0.0)
+    XCTAssertEqual(shiftedLR.top, 0.0)
+
+    // Vertical page containing a horizontal marginal note whose baseline runs from (100, 36) to (300, 36).
+    // Even if a vertical page initially stored mean X = 200, projecting on `.horizontalLTR` yields Y = 36.
+    let horizEndpoints = [100.0, 36.0, 300.0, 36.0]
+    let rawHorizNote = OverlayRegistration.ScanRow(
+      box: StructureRow(left: 100, top: 20, right: 300, bottom: 40, baseline: 200),
+      lines: [[100, 20, 300, 20, 300, 40, 100, 40]],
+      baselineEndpoints: horizEndpoints)
+    let groupedHoriz = OverlayRegistration.scanRows([rawHorizNote], axis: .horizontalLTR)
+    XCTAssertEqual(groupedHoriz.count, 1)
+    XCTAssertEqual(groupedHoriz[0].box.baseline, 36.0)
+
+    let editionHoriz = StructureRow(
+      left: 100, top: 20, right: 300, bottom: 40, alignment: .left, em: 16, baseline: 36.0)
+    let logicalScanHoriz = OverlayRegistration.logicalRow(groupedHoriz[0], axis: .horizontalLTR)
+    let logicalEditionHoriz = OverlayRegistration.logicalRow(editionHoriz, axis: .horizontalLTR)
+    XCTAssertEqual(logicalScanHoriz.baseline, 36.0)
+    XCTAssertTrue(StructurePairing.within(logicalEditionHoriz, logicalScanHoriz, leading: 20))
+  }
 }

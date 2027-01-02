@@ -95,11 +95,17 @@ internal struct CropInteractionState: Sendable {
     }
   }
 
-  mutating func finishDrag(zoom: Double, minimumScreenPixels: Double = 4) -> FinishResult {
+  mutating func finishDrag(
+    zoom: Double, minimumScreenPixels: Double = 4,
+    screenScaleX: Double = 1, screenScaleY: Double = 1
+  ) -> FinishResult {
     activeDrag = nil
     previousCrop = nil
+    let sx = screenScaleX.isFinite && screenScaleX > 0 ? screenScaleX : 1
+    let sy = screenScaleY.isFinite && screenScaleY > 0 ? screenScaleY : 1
     guard zoom.isFinite, zoom > 0, box.isValid,
-      box.width * zoom >= minimumScreenPixels, box.height * zoom >= minimumScreenPixels
+      box.width * zoom * sx >= minimumScreenPixels,
+      box.height * zoom * sy >= minimumScreenPixels
     else {
       let emitClear = clear()
       return .clear(emitClear: emitClear)
@@ -202,9 +208,63 @@ internal struct RegionEditDragSnapshot: Equatable, Sendable {
 internal enum FrameCoordinates {
   static let zoneExtent = 1000.0
 
+  /// Screen pixels per CSS layout pixel (`viewport / layout`) along each axis.
+  static func screenScale(
+    viewportWidth: Double, viewportHeight: Double,
+    layoutWidth: Double? = nil, layoutHeight: Double? = nil
+  ) -> (x: Double, y: Double)? {
+    guard viewportWidth.isFinite, viewportHeight.isFinite,
+      viewportWidth > 0, viewportHeight > 0
+    else { return nil }
+    let width = layoutWidth ?? viewportWidth
+    let height = layoutHeight ?? viewportHeight
+    guard width.isFinite, width > 0, height.isFinite, height > 0 else { return nil }
+    let sx = viewportWidth / width
+    let sy = viewportHeight / height
+    guard sx.isFinite, sy.isFinite, sx > 0, sy > 0 else { return nil }
+    return (sx, sy)
+  }
+
+  /// Converts a client-space pointer coordinate into the viewport's CSS layout
+  /// coordinate space, compensating for ancestor CSS transforms.
+  static func layoutPoint(
+    clientX: Double, clientY: Double,
+    viewportX: Double, viewportY: Double, viewportWidth: Double, viewportHeight: Double,
+    layoutWidth: Double? = nil, layoutHeight: Double? = nil
+  ) -> (x: Double, y: Double)? {
+    guard clientX.isFinite, clientY.isFinite,
+      viewportX.isFinite, viewportY.isFinite,
+      let scale = screenScale(
+        viewportWidth: viewportWidth, viewportHeight: viewportHeight,
+        layoutWidth: layoutWidth, layoutHeight: layoutHeight)
+    else { return nil }
+    let x = (clientX - viewportX) / scale.x
+    let y = (clientY - viewportY) / scale.y
+    guard x.isFinite, y.isFinite else { return nil }
+    return (x, y)
+  }
+
+  /// Converts a client-space drag delta `(deltaClientX, deltaClientY)` into
+  /// the viewport's CSS layout coordinate space.
+  static func layoutDelta(
+    deltaClientX: Double, deltaClientY: Double,
+    viewportWidth: Double, viewportHeight: Double,
+    layoutWidth: Double? = nil, layoutHeight: Double? = nil
+  ) -> (dx: Double, dy: Double)? {
+    guard deltaClientX.isFinite, deltaClientY.isFinite,
+      let scale = screenScale(
+        viewportWidth: viewportWidth, viewportHeight: viewportHeight,
+        layoutWidth: layoutWidth, layoutHeight: layoutHeight)
+    else { return nil }
+    let dx = deltaClientX / scale.x
+    let dy = deltaClientY / scale.y
+    guard dx.isFinite, dy.isFinite else { return nil }
+    return (dx, dy)
+  }
+
   /// Converts a viewport client point into normalized `0–1000` scan coordinates;
   /// returns `nil` when any input is non-finite, frame/viewport/zoom dimensions
-  /// are non-positive, or the point lies outside the image bounds.
+  /// are non-positive, or the point lies outside the viewport or image bounds.
   static func spacePoint(
     clientX: Double, clientY: Double,
     viewportX: Double, viewportY: Double, viewportWidth: Double, viewportHeight: Double,
@@ -220,15 +280,152 @@ internal enum FrameCoordinates {
     else { return nil }
     let dx = clientX - viewportX, dy = clientY - viewportY
     guard dx >= 0, dx <= viewportWidth, dy >= 0, dy <= viewportHeight else { return nil }
-    let width = layoutWidth ?? viewportWidth, height = layoutHeight ?? viewportHeight
-    guard width.isFinite, width > 0, height.isFinite, height > 0 else { return nil }
-    let x = (dx * (width / viewportWidth) - panX) / zoom
-    let y = (dy * (height / viewportHeight) - panY) / zoom
+    guard let lp = layoutPoint(
+      clientX: clientX, clientY: clientY,
+      viewportX: viewportX, viewportY: viewportY,
+      viewportWidth: viewportWidth, viewportHeight: viewportHeight,
+      layoutWidth: layoutWidth, layoutHeight: layoutHeight)
+    else { return nil }
+    let x = (lp.x - panX) / zoom
+    let y = (lp.y - panY) / zoom
     guard x.isFinite, y.isFinite, x >= 0, y >= 0, x <= frameWidth, y <= frameHeight else { return nil }
     let sx = x / frameWidth * zoneExtent
     let sy = y / frameHeight * zoneExtent
     guard sx.isFinite, sy.isFinite else { return nil }
     return (sx, sy)
+  }
+
+  /// Converts a client-space pointer coordinate (including drags extending past
+  /// the viewport edge) into image-pixel coordinates clamped to
+  /// `[0, frameWidth] × [0, frameHeight]`.
+  static func framePoint(
+    clientX: Double, clientY: Double,
+    viewportX: Double, viewportY: Double, viewportWidth: Double, viewportHeight: Double,
+    panX: Double, panY: Double, zoom: Double,
+    frameWidth: Double, frameHeight: Double,
+    layoutWidth: Double? = nil, layoutHeight: Double? = nil
+  ) -> (x: Double, y: Double)? {
+    guard panX.isFinite, panY.isFinite, zoom.isFinite, zoom > 0,
+      frameWidth.isFinite, frameHeight.isFinite, frameWidth > 0, frameHeight > 0,
+      let lp = layoutPoint(
+        clientX: clientX, clientY: clientY,
+        viewportX: viewportX, viewportY: viewportY,
+        viewportWidth: viewportWidth, viewportHeight: viewportHeight,
+        layoutWidth: layoutWidth, layoutHeight: layoutHeight)
+    else { return nil }
+    let x = (lp.x - panX) / zoom
+    let y = (lp.y - panY) / zoom
+    guard x.isFinite, y.isFinite else { return nil }
+    return (max(0, min(frameWidth, x)), max(0, min(frameHeight, y)))
+  }
+
+  /// Resolves which part of a crop box (`"nw"`, `"ne"`, `"sw"`, `"se"`,
+  /// `"move"`, or `""`) lies under a client-space pointer, applying
+  /// `screenReach` explicitly in screen pixels while evaluating box geometry in
+  /// CSS layout pixels.
+  static func cropPart(
+    clientX: Double, clientY: Double,
+    viewportX: Double, viewportY: Double, viewportWidth: Double, viewportHeight: Double,
+    panX: Double, panY: Double, zoom: Double,
+    cropX: Double, cropY: Double, cropWidth: Double, cropHeight: Double,
+    layoutWidth: Double? = nil, layoutHeight: Double? = nil,
+    screenReach: Double = 8.0
+  ) -> String {
+    guard cropWidth.isFinite, cropHeight.isFinite, cropWidth > 0, cropHeight > 0,
+      cropX.isFinite, cropY.isFinite, panX.isFinite, panY.isFinite,
+      zoom.isFinite, zoom > 0, screenReach.isFinite, screenReach >= 0,
+      let scale = screenScale(
+        viewportWidth: viewportWidth, viewportHeight: viewportHeight,
+        layoutWidth: layoutWidth, layoutHeight: layoutHeight),
+      let lp = layoutPoint(
+        clientX: clientX, clientY: clientY,
+        viewportX: viewportX, viewportY: viewportY,
+        viewportWidth: viewportWidth, viewportHeight: viewportHeight,
+        layoutWidth: layoutWidth, layoutHeight: layoutHeight)
+    else { return "" }
+    let left = panX + cropX * zoom
+    let top = panY + cropY * zoom
+    let right = left + cropWidth * zoom
+    let bottom = top + cropHeight * zoom
+    let nearLeft = abs((lp.x - left) * scale.x) <= screenReach
+    let nearRight = abs((lp.x - right) * scale.x) <= screenReach
+    let nearTop = abs((lp.y - top) * scale.y) <= screenReach
+    let nearBottom = abs((lp.y - bottom) * scale.y) <= screenReach
+    if nearTop && nearLeft { return "nw" }
+    if nearTop && nearRight { return "ne" }
+    if nearBottom && nearLeft { return "sw" }
+    if nearBottom && nearRight { return "se" }
+    if lp.x > left && lp.x < right && lp.y > top && lp.y < bottom { return "move" }
+    return ""
+  }
+
+  /// Resolves the nearest polygon vertex within `screenReach` screen pixels of
+  /// a client-space pointer, or `-1` when none is within reach.
+  static func vertexAt(
+    clientX: Double, clientY: Double,
+    viewportX: Double, viewportY: Double, viewportWidth: Double, viewportHeight: Double,
+    panX: Double, panY: Double, zoom: Double,
+    frameWidth: Double, frameHeight: Double,
+    vertices: [Int],
+    layoutWidth: Double? = nil, layoutHeight: Double? = nil,
+    screenReach: Double = 8.0
+  ) -> Int {
+    guard frameWidth.isFinite, frameHeight.isFinite, frameWidth > 0, frameHeight > 0,
+      panX.isFinite, panY.isFinite, zoom.isFinite, zoom > 0,
+      screenReach.isFinite, screenReach >= 0,
+      let scale = screenScale(
+        viewportWidth: viewportWidth, viewportHeight: viewportHeight,
+        layoutWidth: layoutWidth, layoutHeight: layoutHeight),
+      let lp = layoutPoint(
+        clientX: clientX, clientY: clientY,
+        viewportX: viewportX, viewportY: viewportY,
+        viewportWidth: viewportWidth, viewportHeight: viewportHeight,
+        layoutWidth: layoutWidth, layoutHeight: layoutHeight)
+    else { return -1 }
+    var found = -1
+    var nearest = screenReach * screenReach
+    var index = 0
+    while index * 2 + 1 < vertices.count {
+      let vx = panX + Double(vertices[index * 2]) / zoneExtent * frameWidth * zoom
+      let vy = panY + Double(vertices[index * 2 + 1]) / zoneExtent * frameHeight * zoom
+      let dx = (lp.x - vx) * scale.x
+      let dy = (lp.y - vy) * scale.y
+      let distance = dx * dx + dy * dy
+      if distance <= nearest {
+        nearest = distance
+        found = index
+      }
+      index += 1
+    }
+    return found
+  }
+
+  /// Converts a two-finger touch pair from client coordinates into CSS layout
+  /// centroid and separation distance.
+  static func pinchGeometry(
+    clientX0: Double, clientY0: Double, clientX1: Double, clientY1: Double,
+    viewportX: Double, viewportY: Double, viewportWidth: Double, viewportHeight: Double,
+    layoutWidth: Double? = nil, layoutHeight: Double? = nil
+  ) -> (distance: Double, centerX: Double, centerY: Double)? {
+    guard let p0 = layoutPoint(
+      clientX: clientX0, clientY: clientY0,
+      viewportX: viewportX, viewportY: viewportY,
+      viewportWidth: viewportWidth, viewportHeight: viewportHeight,
+      layoutWidth: layoutWidth, layoutHeight: layoutHeight),
+      let p1 = layoutPoint(
+        clientX: clientX1, clientY: clientY1,
+        viewportX: viewportX, viewportY: viewportY,
+        viewportWidth: viewportWidth, viewportHeight: viewportHeight,
+        layoutWidth: layoutWidth, layoutHeight: layoutHeight)
+    else { return nil }
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let distance = (dx * dx + dy * dy).squareRoot()
+    guard distance.isFinite, distance > 0 else { return nil }
+    let centerX = (p0.x + p1.x) / 2
+    let centerY = (p0.y + p1.y) / 2
+    guard centerX.isFinite, centerY.isFinite else { return nil }
+    return (distance, centerX, centerY)
   }
 
   /// Normalizes a raw `<surface>` point `(x, y)` using its declared origin and
@@ -718,14 +915,27 @@ internal enum FrameInteractivity {
     /// `desiredCenterX`/`desiredCenterY` across passive viewport clamps).
     var desiredRegion: ViewerZoom.Region? { surface.desiredRegion }
 
+    /// Current explicit gesture revision on this frame's surface.
+    var gestureRevision: Int { surface.gestureRevision }
+
+    /// Captures the reader's desired region tagged with this frame's identity
+    /// and current gesture revision.
+    func captureRegion() -> ViewerZoom.CapturedRegion? {
+      surface.captureRegion(frameID: root.id)
+    }
+
     /// Pre-resize region captured before `ResizeObserver` / `syncViewport`
     /// clamps pan or zoom, so an Escape-exit `fullscreenchange` firing after
-    /// `ResizeObserver` restores the reader's pre-exit focus cleanly.
-    private var lastStableRegion: ViewerZoom.Region?
+    /// `ResizeObserver` restores the reader's pre-exit focus cleanly unless a
+    /// newer reader gesture superseded it.
+    private var lastStableRegion: ViewerZoom.CapturedRegion?
 
-    func takeStableRegion() -> ViewerZoom.Region? {
+    func takeStableRegion() -> ViewerZoom.CapturedRegion? {
       let kept = lastStableRegion
       lastStableRegion = nil
+      guard let kept, kept.isValid(forFrameID: root.id, gestureRevision: surface.gestureRevision) else {
+        return nil
+      }
       return kept
     }
 
@@ -735,9 +945,9 @@ internal enum FrameInteractivity {
 
     private func captureStableRegionBeforeResize() {
       guard lastStableRegion == nil, frameW > 0, frameH > 0, viewportW > 0, viewportH > 0,
-        let desired = surface.desiredRegion
+        let captured = surface.captureRegion(frameID: root.id)
       else { return }
-      lastStableRegion = desired
+      lastStableRegion = captured
     }
 
     /// The image's size in its pixels, its fit (the viewport's pixels per
@@ -820,9 +1030,9 @@ internal enum FrameInteractivity {
     private var cropStartX: Double = 0
     private var cropStartY: Double = 0
     private var cropBox: DOM.Element?
-    /// Told "<service> x y w h" (0–1000) as the box is drawn, moved or
-    /// resized, and "<service>" once it is cleared.
-    var onCrop: ((String) -> Void)?
+    /// Told the committed 0–1000 crop box as it is drawn, moved or resized,
+    /// and `nil` once it is cleared.
+    var onCrop: ((ArtifactCropMode.Box?) -> Void)?
 
     /// The region the page's markup names where the caret or the pointer
     /// is, in the 0–1000 space (width 0: none), and its element over the
@@ -993,19 +1203,25 @@ internal enum FrameInteractivity {
       endDrag()
       clearRegion()
       clearElement()
+      showWord([], scrollIntoView: false)
+      showQuote([], lemma: [], selected: [])
+      showFind([], current: [])
     }
 
     /// Laid again after a container transition (fullscreen, markup pane
-    /// toggled), preserving the live or supplied normalized viewport region
-    /// and clamping only where the new bounds require it.
-    func refit(preserving region: ViewerZoom.Region? = nil) {
+    /// toggled), preserving a frame- and gesture-revision-valid capture and
+    /// discarding stale captures when a newer reader gesture occurred.
+    func refit(preserving captured: ViewerZoom.CapturedRegion? = nil) {
       guard frameW > 0, frameH > 0, let vp = viewport, let rect = vp.getBoundingClientRect() else { return }
       let width = rect.width > 0 ? rect.width : 900
       let height = rect.height > 0 ? rect.height : 500
-      let kept = region ?? takeStableRegion() ?? (viewportW > 0 && viewportH > 0 ? surface.desiredRegion : nil)
+      let validCaptured = captured.flatMap {
+        $0.isValid(forFrameID: root.id, gestureRevision: surface.gestureRevision) ? $0 : nil
+      }
+      let kept = validCaptured ?? takeStableRegion()
       lastStableRegion = nil
-      surface.refitPreservingRegion(
-        kept,
+      surface.refitPreservingCapture(
+        kept, frameID: root.id,
         viewportWidth: width, viewportHeight: height,
         fit: ViewerZoom.Surface.fit(
           frameWidth: surface.frameWidth, frameHeight: surface.frameHeight, viewportWidth: width,
@@ -1351,19 +1567,7 @@ internal enum FrameInteractivity {
     func showSpot(centerX: Double, centerY: Double, zoom value: Double) {
       guard frameW > 0, frameH > 0, minZoom > 0 else { return }
       lastStableRegion = nil
-      zoom = max(minZoom, min(maxZoom, value))
-      atFit = surface.isFit(zoom)
-      surface.desiredScale = atFit ? nil : zoom / minZoom
-      if surface.desiredScale != nil, centerX.isFinite, centerY.isFinite {
-        surface.desiredCenterX = centerX
-        surface.desiredCenterY = centerY
-      } else {
-        surface.desiredCenterX = nil
-        surface.desiredCenterY = nil
-      }
-      panX = viewportW / 2 - centerX * Double(frameW) * zoom
-      panY = viewportH / 2 - centerY * Double(frameH) * zoom
-      clampPan()
+      surface.setSpot(centerX: centerX, centerY: centerY, zoom: value)
       updateTransform()
     }
 
@@ -1551,15 +1755,37 @@ internal enum FrameInteractivity {
       }
     }
 
+    private func viewportLayoutMetrics(rect: DOM.Rect) -> (width: Double, height: Double) {
+      let width: Double
+      if viewportW > 0 {
+        width = viewportW
+      } else if let offsetWidth = viewport?.offsetWidth, offsetWidth > 0 {
+        width = offsetWidth
+      } else {
+        width = rect.width
+      }
+      let height: Double
+      if viewportH > 0 {
+        height = viewportH
+      } else if let offsetHeight = viewport?.offsetHeight, offsetHeight > 0 {
+        height = offsetHeight
+      } else {
+        height = rect.height
+      }
+      return (width, height)
+    }
+
     /// A point of the viewport in the 0–1000 space over the image; nil off
     /// it, on non-finite inputs, or before the image has a positive size.
     func spacePoint(clientX: Double, clientY: Double) -> (x: Double, y: Double)? {
       guard frameW > 0, frameH > 0, let rect = viewport?.getBoundingClientRect() else { return nil }
+      let layout = viewportLayoutMetrics(rect: rect)
       return FrameCoordinates.spacePoint(
         clientX: clientX, clientY: clientY,
         viewportX: rect.x, viewportY: rect.y, viewportWidth: rect.width, viewportHeight: rect.height,
         panX: panX, panY: panY, zoom: zoom,
-        frameWidth: Double(frameW), frameHeight: Double(frameH), layoutWidth: viewportW, layoutHeight: viewportH)
+        frameWidth: Double(frameW), frameHeight: Double(frameH),
+        layoutWidth: layout.width, layoutHeight: layout.height)
     }
 
     /// The space a zone's corners are in, over the whole image.
@@ -1847,9 +2073,18 @@ internal enum FrameInteractivity {
         readout?.setAttribute(.hidden, "")
         return
       }
-      let x = (clientX - rect.x - panX) / zoom
-      let y = (clientY - rect.y - panY) / zoom
-      guard x.isFinite, y.isFinite, x >= 0, y >= 0, x <= Double(frameW), y <= Double(frameH) else {
+      let layout = viewportLayoutMetrics(rect: rect)
+      guard let space = FrameCoordinates.spacePoint(
+        clientX: clientX, clientY: clientY,
+        viewportX: rect.x, viewportY: rect.y, viewportWidth: rect.width, viewportHeight: rect.height,
+        panX: panX, panY: panY, zoom: zoom,
+        frameWidth: Double(frameW), frameHeight: Double(frameH),
+        layoutWidth: layout.width, layoutHeight: layout.height),
+        let lp = FrameCoordinates.layoutPoint(
+          clientX: clientX, clientY: clientY,
+          viewportX: rect.x, viewportY: rect.y, viewportWidth: rect.width, viewportHeight: rect.height,
+          layoutWidth: layout.width, layoutHeight: layout.height)
+      else {
         readout?.setAttribute(.hidden, "")
         return
       }
@@ -1857,12 +2092,12 @@ internal enum FrameInteractivity {
       guard let readout else { return }
       readout.textContent = stringJoin(
         [
-          intToString(Int((x / Double(frameW) * 1000).rounded())), ", ",
-          intToString(Int((y / Double(frameH) * 1000).rounded())),
+          intToString(Int(space.x.rounded())), ", ",
+          intToString(Int(space.y.rounded())),
         ], separator: "")
       readout.removeAttribute(.hidden)
-      readout.style.setProperty("left", pixels(clientX - rect.x + 12))
-      readout.style.setProperty("top", pixels(clientY - rect.y + 12))
+      readout.style.setProperty("left", pixels(lp.x + 12))
+      readout.style.setProperty("top", pixels(lp.y + 12))
     }
 
     private func percent(_ value: Int) -> String {
@@ -1939,7 +2174,7 @@ internal enum FrameInteractivity {
       let had = cropState.clear() || hadPending
       if wasCropDragging { endDrag() }
       drawCrop()
-      if notify && had { onCrop?(serviceID) }
+      if notify && had { onCrop?(nil) }
     }
 
     /// The box in the 0–1000 space, rounded, kept inside it.
@@ -1957,10 +2192,9 @@ internal enum FrameInteractivity {
     private func reportCrop() {
       guard cropW > 0, cropH > 0 else { return }
       let box = cropBox1000
-      guard box.w > 0, box.h > 0 else { return }
+      guard let committed = ArtifactCropMode.Box(x: box.x, y: box.y, w: box.w, h: box.h) else { return }
       cropState.markCommitted()
-      onCrop?(stringJoin([serviceID, intToString(box.x), intToString(box.y), intToString(box.w), intToString(box.h)],
-        separator: " "))
+      onCrop?(committed)
     }
 
     private func drawCrop() {
@@ -2010,23 +2244,15 @@ internal enum FrameInteractivity {
     /// or -1.
     private func vertexAt(clientX: Double, clientY: Double) -> Int {
       guard editing, frameW > 0, frameH > 0, let rect = viewport?.getBoundingClientRect() else { return -1 }
-      let x = clientX - rect.x
-      let y = clientY - rect.y
-      let reach = 8.0
-      var found = -1
-      var nearest = reach * reach
-      var index = 0
-      while index * 2 + 1 < vertices.count {
-        let vx = panX + Double(vertices[index * 2]) / 1000 * Double(frameW) * zoom
-        let vy = panY + Double(vertices[index * 2 + 1]) / 1000 * Double(frameH) * zoom
-        let distance = (x - vx) * (x - vx) + (y - vy) * (y - vy)
-        if distance <= nearest {
-          nearest = distance
-          found = index
-        }
-        index += 1
-      }
-      return found
+      let layout = viewportLayoutMetrics(rect: rect)
+      return FrameCoordinates.vertexAt(
+        clientX: clientX, clientY: clientY,
+        viewportX: rect.x, viewportY: rect.y, viewportWidth: rect.width, viewportHeight: rect.height,
+        panX: panX, panY: panY, zoom: zoom,
+        frameWidth: Double(frameW), frameHeight: Double(frameH),
+        vertices: vertices,
+        layoutWidth: layout.width, layoutHeight: layout.height,
+        screenReach: 8.0)
     }
 
     /// A drag on a vertex's handle: the vertex follows the pointer, kept
@@ -2112,35 +2338,30 @@ internal enum FrameInteractivity {
 
     /// A point of the viewport in image pixels, kept on the image.
     private func framePoint(clientX: Double, clientY: Double) -> (x: Double, y: Double) {
-      guard zoom > 0, zoom.isFinite, frameW > 0, frameH > 0 else { return (0, 0) }
-      let rect = viewport?.getBoundingClientRect()
-      let x = (clientX - (rect?.x ?? 0) - panX) / zoom
-      let y = (clientY - (rect?.y ?? 0) - panY) / zoom
-      guard x.isFinite, y.isFinite else { return (0, 0) }
-      return (max(0, min(Double(frameW), x)), max(0, min(Double(frameH), y)))
+      guard zoom > 0, zoom.isFinite, frameW > 0, frameH > 0,
+        let rect = viewport?.getBoundingClientRect()
+      else { return (0, 0) }
+      let layout = viewportLayoutMetrics(rect: rect)
+      return FrameCoordinates.framePoint(
+        clientX: clientX, clientY: clientY,
+        viewportX: rect.x, viewportY: rect.y, viewportWidth: rect.width, viewportHeight: rect.height,
+        panX: panX, panY: panY, zoom: zoom,
+        frameWidth: Double(frameW), frameHeight: Double(frameH),
+        layoutWidth: layout.width, layoutHeight: layout.height) ?? (0, 0)
     }
 
     /// Where a point of the viewport stands on the box: on a corner's
     /// handle (within a handle's reach of it), inside, or off it.
     private func cropPart(clientX: Double, clientY: Double) -> String {
       guard cropW > 0, cropH > 0, let rect = viewport?.getBoundingClientRect() else { return "" }
-      let x = clientX - rect.x
-      let y = clientY - rect.y
-      let left = panX + cropX * zoom
-      let top = panY + cropY * zoom
-      let right = left + cropW * zoom
-      let bottom = top + cropH * zoom
-      let reach = 8.0
-      let nearLeft = abs(x - left) <= reach
-      let nearRight = abs(x - right) <= reach
-      let nearTop = abs(y - top) <= reach
-      let nearBottom = abs(y - bottom) <= reach
-      if nearTop && nearLeft { return "nw" }
-      if nearTop && nearRight { return "ne" }
-      if nearBottom && nearLeft { return "sw" }
-      if nearBottom && nearRight { return "se" }
-      if x > left && x < right && y > top && y < bottom { return "move" }
-      return ""
+      let layout = viewportLayoutMetrics(rect: rect)
+      return FrameCoordinates.cropPart(
+        clientX: clientX, clientY: clientY,
+        viewportX: rect.x, viewportY: rect.y, viewportWidth: rect.width, viewportHeight: rect.height,
+        panX: panX, panY: panY, zoom: zoom,
+        cropX: cropX, cropY: cropY, cropWidth: cropW, cropHeight: cropH,
+        layoutWidth: layout.width, layoutHeight: layout.height,
+        screenReach: 8.0)
     }
 
     /// A drag on the box: a handle resizes it, its body moves it, and
@@ -2228,12 +2449,21 @@ internal enum FrameInteractivity {
             drawCrop()
           }
         } else {
-          let result = cropState.finishDrag(zoom: zoom)
+          let scale: (x: Double, y: Double)
+          if let rect = viewport?.getBoundingClientRect() {
+            let layout = viewportLayoutMetrics(rect: rect)
+            scale = FrameCoordinates.screenScale(
+              viewportWidth: rect.width, viewportHeight: rect.height,
+              layoutWidth: layout.width, layoutHeight: layout.height) ?? (1, 1)
+          } else {
+            scale = (1, 1)
+          }
+          let result = cropState.finishDrag(zoom: zoom, screenScaleX: scale.x, screenScaleY: scale.y)
           endDrag()
           switch result {
           case .clear(let emitClear):
             drawCrop()
-            if emitClear { onCrop?(serviceID) }
+            if emitClear { onCrop?(nil) }
           case .commit:
             drawCrop()
             reportCrop()
@@ -2294,11 +2524,21 @@ internal enum FrameInteractivity {
       return true
     }
 
+    private func viewportLayoutDelta(deltaClientX: Double, deltaClientY: Double) -> (dx: Double, dy: Double) {
+      guard let rect = viewport?.getBoundingClientRect() else { return (deltaClientX, deltaClientY) }
+      let layout = viewportLayoutMetrics(rect: rect)
+      return FrameCoordinates.layoutDelta(
+        deltaClientX: deltaClientX, deltaClientY: deltaClientY,
+        viewportWidth: rect.width, viewportHeight: rect.height,
+        layoutWidth: layout.width, layoutHeight: layout.height) ?? (deltaClientX, deltaClientY)
+    }
+
     private func flushDragPan() {
       guard let pt = pendingDragPan else { return }
       pendingDragPan = nil
       lastStableRegion = nil
-      surface.pan(toX: dragPanX + (pt.x - dragStartX), y: dragPanY + (pt.y - dragStartY))
+      let delta = viewportLayoutDelta(deltaClientX: pt.x - dragStartX, deltaClientY: pt.y - dragStartY)
+      surface.pan(toX: dragPanX + delta.dx, y: dragPanY + delta.dy)
       updateTransform()
       tellRegion()
     }
@@ -2341,7 +2581,7 @@ internal enum FrameInteractivity {
           drawCrop()
         case .cleared(let emitClear):
           drawCrop()
-          if emitClear { onCrop?(serviceID) }
+          if emitClear { onCrop?(nil) }
         }
       }
     }
@@ -2356,26 +2596,29 @@ internal enum FrameInteractivity {
       if !isInteractive {
         touchPinchStart = nil
         touchPanStart = nil
-        event.preventDefault()
         return
       }
       if event.touchCount == 2 {
         let x0 = event.touchClientX(0), y0 = event.touchClientY(0)
         let x1 = event.touchClientX(1), y1 = event.touchClientY(1)
-        let distance = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).squareRoot()
-        if distance > 0 {
-          event.preventDefault()
-          touchPanStart = nil
-          if let box = viewport?.getBoundingClientRect(), zoom > 0 {
-            let cx = (x0 + x1) / 2 - box.x
-            let cy = (y0 + y1) / 2 - box.y
+        if let box = viewport?.getBoundingClientRect(), zoom > 0 {
+          let layout = viewportLayoutMetrics(rect: box)
+          if let geom = FrameCoordinates.pinchGeometry(
+            clientX0: x0, clientY0: y0, clientX1: x1, clientY1: y1,
+            viewportX: box.x, viewportY: box.y, viewportWidth: box.width, viewportHeight: box.height,
+            layoutWidth: layout.width, layoutHeight: layout.height)
+          {
+            event.preventDefault()
+            touchPanStart = nil
             touchPinchStart = ViewerZoom.TouchPinch(
-              distance: distance, zoom: zoom,
-              contentX: (cx - panX) / zoom, contentY: (cy - panY) / zoom,
-              centerX: cx, centerY: cy)
+              distance: geom.distance, zoom: zoom,
+              contentX: (geom.centerX - panX) / zoom, contentY: (geom.centerY - panY) / zoom,
+              centerX: geom.centerX, centerY: geom.centerY)
           } else {
             touchPinchStart = nil
           }
+        } else {
+          touchPinchStart = nil
         }
       } else if event.touchCount == 1 {
         touchPinchStart = nil
@@ -2390,7 +2633,6 @@ internal enum FrameInteractivity {
       if !isInteractive {
         touchPinchStart = nil
         touchPanStart = nil
-        event.preventDefault()
         return
       }
       guard let vp = viewport else { return }
@@ -2398,31 +2640,36 @@ internal enum FrameInteractivity {
         guard frameW > 0, frameH > 0, let box = vp.getBoundingClientRect() else { return }
         let x0 = event.touchClientX(0), y0 = event.touchClientY(0)
         let x1 = event.touchClientX(1), y1 = event.touchClientY(1)
-        let distance = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).squareRoot()
-        guard distance > 0 else { return }
+        let layout = viewportLayoutMetrics(rect: box)
+        guard let geom = FrameCoordinates.pinchGeometry(
+          clientX0: x0, clientY0: y0, clientX1: x1, clientY1: y1,
+          viewportX: box.x, viewportY: box.y, viewportWidth: box.width, viewportHeight: box.height,
+          layoutWidth: layout.width, layoutHeight: layout.height)
+        else { return }
         event.preventDefault()
-        let cx = (x0 + x1) / 2 - box.x
-        let cy = (y0 + y1) / 2 - box.y
         guard let start = touchPinchStart else {
           if zoom > 0 {
             touchPinchStart = ViewerZoom.TouchPinch(
-              distance: distance, zoom: zoom,
-              contentX: (cx - panX) / zoom, contentY: (cy - panY) / zoom,
-              centerX: cx, centerY: cy)
+              distance: geom.distance, zoom: zoom,
+              contentX: (geom.centerX - panX) / zoom, contentY: (geom.centerY - panY) / zoom,
+              centerX: geom.centerX, centerY: geom.centerY)
           }
           touchPanStart = nil
           return
         }
-        guard let targetZoom = start.zoom(forDistance: distance) else { return }
-        pinch(to: targetZoom, contentX: start.contentX, contentY: start.contentY, toX: cx, y: cy)
+        guard let targetZoom = start.zoom(forDistance: geom.distance) else { return }
+        pinch(
+          to: targetZoom, contentX: start.contentX, contentY: start.contentY,
+          toX: geom.centerX, y: geom.centerY)
         return
       }
       if event.touchCount == 1, let start = touchPanStart {
         event.preventDefault()
         lastStableRegion = nil
-        surface.pan(
-          toX: start.panX + (event.touchClientX(0) - start.x),
-          y: start.panY + (event.touchClientY(0) - start.y))
+        let delta = viewportLayoutDelta(
+          deltaClientX: event.touchClientX(0) - start.x,
+          deltaClientY: event.touchClientY(0) - start.y)
+        surface.pan(toX: start.panX + delta.dx, y: start.panY + delta.dy)
         updateTransform()
         tellRegion()
       }
@@ -2586,7 +2833,7 @@ internal enum FrameInteractivity {
     /// the viewport, kept for the session.
     private func zoom(to value: Double, aboutX cx: Double, y cy: Double) {
       // Held still by the overlay.
-      guard !locked else { return }
+      guard !locked, value.isFinite, value > 0 else { return }
       lastStableRegion = nil
       surface.zoom(to: value, aboutX: cx, y: cy)
       keepZoom()
@@ -2599,7 +2846,7 @@ internal enum FrameInteractivity {
     private func pinch(
       to value: Double, contentX: Double, contentY: Double, toX cx: Double, y cy: Double
     ) {
-      guard !locked else { return }
+      guard !locked, value.isFinite, value > 0 else { return }
       lastStableRegion = nil
       surface.pinch(to: value, contentX: contentX, contentY: contentY, toX: cx, y: cy)
       keepZoom()

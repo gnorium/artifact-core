@@ -59,6 +59,17 @@ internal enum SVGDrawingHitTest {
     #endif
   }
 
+  @inline(__always)
+  private static func degreesToRadians(_ degrees: Double) -> Double {
+    guard degrees.isFinite else { return Double.nan }
+    let radPerDeg = Double.pi / 180.0
+    if Swift.abs(degrees) <= 1e15 {
+      let reduced = degrees - (degrees / 360.0).rounded(.towardZero) * 360.0
+      return reduced * radPerDeg
+    }
+    return degrees * radPerDeg
+  }
+
   // MARK: - 2D Affine Transform Matrix `[a c e; b d f; 0 0 1]`
 
   struct Matrix2D: Sendable, Equatable {
@@ -111,7 +122,7 @@ internal enum SVGDrawingHitTest {
     }
 
     static func rotate(degrees: Double, cx: Double = 0, cy: Double = 0) -> Matrix2D {
-      let rad = degrees * Double.pi / 180.0
+      let rad = degreesToRadians(degrees)
       let cs = svgCos(rad)
       let sn = svgSin(rad)
       let r = Matrix2D(a: cs, b: sn, c: -sn, d: cs, e: 0, f: 0)
@@ -122,11 +133,11 @@ internal enum SVGDrawingHitTest {
     }
 
     static func skewX(degrees: Double) -> Matrix2D {
-      Matrix2D(a: 1, b: 0, c: svgTan(degrees * Double.pi / 180.0), d: 1, e: 0, f: 0)
+      Matrix2D(a: 1, b: 0, c: svgTan(degreesToRadians(degrees)), d: 1, e: 0, f: 0)
     }
 
     static func skewY(degrees: Double) -> Matrix2D {
-      Matrix2D(a: 1, b: svgTan(degrees * Double.pi / 180.0), c: 0, d: 1, e: 0, f: 0)
+      Matrix2D(a: 1, b: svgTan(degreesToRadians(degrees)), c: 0, d: 1, e: 0, f: 0)
     }
 
     /// Parses an SVG `transform` attribute (or CSS `matrix(...)` value).
@@ -297,11 +308,25 @@ internal enum SVGDrawingHitTest {
     var fillRuleEvenOdd: Bool = false
     var hasStroke: Bool = false
     var strokeWidth: Double = 1.0
+    var strokeWidthPercent: Bool = false
 
     static let rootDefault = PaintStyle()
 
     var canPaint: Bool {
       visible && !pointerEventsNone && (hasFill || (hasStroke && strokeWidth > 0))
+    }
+
+    func resolvedStrokeWidth(containerWidth: Double, containerHeight: Double) -> Double {
+      guard hasStroke, strokeWidth > 0, strokeWidth.isFinite else { return 0 }
+      if strokeWidthPercent {
+        guard containerWidth.isFinite, containerHeight.isFinite, containerWidth >= 0, containerHeight >= 0 else {
+          return 0
+        }
+        let diag = ((containerWidth * containerWidth + containerHeight * containerHeight) / 2.0).squareRoot()
+        let resolved = (strokeWidth / 100.0) * diag
+        return resolved.isFinite ? resolved : 0
+      }
+      return strokeWidth
     }
 
     func applying(
@@ -360,8 +385,9 @@ internal enum SVGDrawingHitTest {
       if let sw = strokeWidth {
         let trimmed = stringTrim(sw)
         if !stringIsEmpty(trimmed) && !stringEquals(stringLowercased(trimmed), "inherit") {
-          if let parsed = parseLeadingDouble(trimmed), parsed.isFinite, parsed >= 0 {
-            next.strokeWidth = parsed
+          if let parsed = LengthSpec.parse(trimmed), parsed.value.isFinite, parsed.value >= 0 {
+            next.strokeWidth = parsed.value
+            next.strokeWidthPercent = parsed.isPercent
           }
         }
       }
@@ -404,28 +430,49 @@ internal enum SVGDrawingHitTest {
 
   enum ShapeKind: Sendable {
     case path(subpaths: [Subpath], bounds: Bounds)
-    case rect(x: Double, y: Double, width: Double, height: Double, rx: Double, ry: Double)
-    case circle(cx: Double, cy: Double, r: Double)
-    case ellipse(cx: Double, cy: Double, rx: Double, ry: Double)
-    case line(x1: Double, y1: Double, x2: Double, y2: Double)
+    case rect(x: LengthSpec, y: LengthSpec, width: LengthSpec, height: LengthSpec, rx: LengthSpec?, ry: LengthSpec?)
+    case circle(cx: LengthSpec, cy: LengthSpec, r: LengthSpec)
+    case ellipse(cx: LengthSpec, cy: LengthSpec, rx: LengthSpec, ry: LengthSpec)
+    case line(x1: LengthSpec, y1: LengthSpec, x2: LengthSpec, y2: LengthSpec)
     case poly(points: [Double], closed: Bool, bounds: Bounds)
 
+    var hasPercentLength: Bool {
+      switch self {
+      case .path, .poly:
+        return false
+      case .rect(let x, let y, let w, let h, let rx, let ry):
+        return x.isPercent || y.isPercent || w.isPercent || h.isPercent
+          || (rx?.isPercent ?? false) || (ry?.isPercent ?? false)
+      case .circle(let cx, let cy, let r):
+        return cx.isPercent || cy.isPercent || r.isPercent
+      case .ellipse(let cx, let cy, let rx, let ry):
+        return cx.isPercent || cy.isPercent || rx.isPercent || ry.isPercent
+      case .line(let x1, let y1, let x2, let y2):
+        return x1.isPercent || y1.isPercent || x2.isPercent || y2.isPercent
+      }
+    }
+
     var localBounds: Bounds? {
+      guard !hasPercentLength else { return nil }
       switch self {
       case .path(_, let b): return b
       case .rect(let x, let y, let w, let h, _, _):
-        guard w >= 0, h >= 0 else { return nil }
-        return Bounds(minX: x, minY: y, maxX: x + w, maxY: y + h)
+        guard w.value >= 0, h.value >= 0 else { return nil }
+        return Bounds(minX: x.value, minY: y.value, maxX: x.value + w.value, maxY: y.value + h.value)
       case .circle(let cx, let cy, let r):
-        guard r >= 0 else { return nil }
-        return Bounds(minX: cx - r, minY: cy - r, maxX: cx + r, maxY: cy + r)
+        guard r.value >= 0 else { return nil }
+        return Bounds(
+          minX: cx.value - r.value, minY: cy.value - r.value,
+          maxX: cx.value + r.value, maxY: cy.value + r.value)
       case .ellipse(let cx, let cy, let rx, let ry):
-        guard rx >= 0, ry >= 0 else { return nil }
-        return Bounds(minX: cx - rx, minY: cy - ry, maxX: cx + rx, maxY: cy + ry)
+        guard rx.value >= 0, ry.value >= 0 else { return nil }
+        return Bounds(
+          minX: cx.value - rx.value, minY: cy.value - ry.value,
+          maxX: cx.value + rx.value, maxY: cy.value + ry.value)
       case .line(let x1, let y1, let x2, let y2):
         return Bounds(
-          minX: Swift.min(x1, x2), minY: Swift.min(y1, y2),
-          maxX: Swift.max(x1, x2), maxY: Swift.max(y1, y2))
+          minX: Swift.min(x1.value, x2.value), minY: Swift.min(y1.value, y2.value),
+          maxX: Swift.max(x1.value, x2.value), maxY: Swift.max(y1.value, y2.value))
       case .poly(_, _, let b): return b
       }
     }
@@ -435,23 +482,42 @@ internal enum SVGDrawingHitTest {
     let kind: ShapeKind
     let inverseTransform: Matrix2D
     let style: PaintStyle
-    /// World-space bounding box including half-stroke margin for O(1) rejection.
-    let worldBounds: Bounds
+    /// World-space bounding box including half-stroke margin for O(1) rejection
+    /// when all lengths are absolute; `nil` when resolved against viewport percentages.
+    let worldBounds: Bounds?
 
-    func hitTest(worldX: Double, worldY: Double) -> Bool {
+    func hitTest(
+      worldX: Double, worldY: Double, containerWidth: Double, containerHeight: Double
+    ) -> Bool {
       guard style.canPaint else { return false }
-      guard worldBounds.contains(x: worldX, y: worldY, margin: edgeEpsilon) else { return false }
+      if let worldBounds, !worldBounds.contains(x: worldX, y: worldY, margin: edgeEpsilon) {
+        return false
+      }
       let local = inverseTransform.apply(x: worldX, y: worldY)
       guard local.x.isFinite, local.y.isFinite else { return false }
-      return hitTestLocal(x: local.x, y: local.y)
+      return hitTestLocal(
+        x: local.x, y: local.y, containerWidth: containerWidth, containerHeight: containerHeight)
     }
 
-    private func hitTestLocal(x: Double, y: Double) -> Bool {
-      let halfStroke = (style.hasStroke && style.strokeWidth > 0) ? style.strokeWidth / 2.0 : -1.0
+    private func hitTestLocal(
+      x: Double, y: Double, containerWidth: Double, containerHeight: Double
+    ) -> Bool {
+      let resolvedSW = style.resolvedStrokeWidth(
+        containerWidth: containerWidth, containerHeight: containerHeight)
+      let halfStroke = (style.hasStroke && resolvedSW > 0) ? resolvedSW / 2.0 : -1.0
 
       switch kind {
-      case .rect(let rx0, let ry0, let w, let h, let rx, let ry):
-        guard w > 0, h > 0 else { return false }
+      case .rect(let xSpec, let ySpec, let wSpec, let hSpec, let rxSpec, let rySpec):
+        let rx0 = xSpec.resolve(reference: containerWidth)
+        let ry0 = ySpec.resolve(reference: containerHeight)
+        let w = wSpec.resolve(reference: containerWidth)
+        let h = hSpec.resolve(reference: containerHeight)
+        guard rx0.isFinite, ry0.isFinite, w.isFinite, h.isFinite, w > 0, h > 0 else { return false }
+        let rxResolved = rxSpec.map { $0.resolve(reference: containerWidth) }
+        let ryResolved = rySpec.map { $0.resolve(reference: containerHeight) }
+        let rx = Swift.max(0, rxResolved ?? ryResolved ?? 0)
+        let ry = Swift.max(0, ryResolved ?? rxResolved ?? 0)
+        guard rx.isFinite, ry.isFinite else { return false }
         if style.hasFill && pointInRoundedRect(x: x, y: y, rx0: rx0, ry0: ry0, w: w, h: h, rx: rx, ry: ry) {
           return true
         }
@@ -461,8 +527,12 @@ internal enum SVGDrawingHitTest {
         }
         return false
 
-      case .circle(let cx, let cy, let r):
-        guard r > 0 else { return false }
+      case .circle(let cxSpec, let cySpec, let rSpec):
+        let cx = cxSpec.resolve(reference: containerWidth)
+        let cy = cySpec.resolve(reference: containerHeight)
+        let diag = ((containerWidth * containerWidth + containerHeight * containerHeight) / 2.0).squareRoot()
+        let r = rSpec.resolve(reference: diag)
+        guard cx.isFinite, cy.isFinite, r.isFinite, r > 0 else { return false }
         let dx = x - cx
         let dy = y - cy
         let dist = (dx * dx + dy * dy).squareRoot()
@@ -470,8 +540,12 @@ internal enum SVGDrawingHitTest {
         if halfStroke >= 0 && Swift.abs(dist - r) <= halfStroke + edgeEpsilon { return true }
         return false
 
-      case .ellipse(let cx, let cy, let rx, let ry):
-        guard rx > 0, ry > 0 else { return false }
+      case .ellipse(let cxSpec, let cySpec, let rxSpec, let rySpec):
+        let cx = cxSpec.resolve(reference: containerWidth)
+        let cy = cySpec.resolve(reference: containerHeight)
+        let rx = rxSpec.resolve(reference: containerWidth)
+        let ry = rySpec.resolve(reference: containerHeight)
+        guard cx.isFinite, cy.isFinite, rx.isFinite, ry.isFinite, rx > 0, ry > 0 else { return false }
         let nx = (x - cx) / rx
         let ny = (y - cy) / ry
         let normSq = nx * nx + ny * ny
@@ -481,8 +555,13 @@ internal enum SVGDrawingHitTest {
         }
         return false
 
-      case .line(let x1, let y1, let x2, let y2):
+      case .line(let x1Spec, let y1Spec, let x2Spec, let y2Spec):
         guard halfStroke >= 0 else { return false }
+        let x1 = x1Spec.resolve(reference: containerWidth)
+        let y1 = y1Spec.resolve(reference: containerHeight)
+        let x2 = x2Spec.resolve(reference: containerWidth)
+        let y2 = y2Spec.resolve(reference: containerHeight)
+        guard x1.isFinite, y1.isFinite, x2.isFinite, y2.isFinite else { return false }
         return distanceToSegment(px: x, py: y, x1: x1, y1: y1, x2: x2, y2: y2) <= halfStroke + edgeEpsilon
 
       case .poly(let pts, let closed, let bounds):
@@ -531,8 +610,8 @@ internal enum SVGDrawingHitTest {
       let trimmed = stringTrim(raw)
       guard !stringIsEmpty(trimmed) else { return nil }
       if stringEndsWith(trimmed, "%") {
-        let numStr = stringSubstring(trimmed, from: 0, to: trimmed.utf8.count - 1)
-        guard let v = parseLeadingDouble(numStr), v.isFinite else { return nil }
+        let numStr = stringTrim(stringSubstring(trimmed, from: 0, to: trimmed.utf8.count - 1))
+        guard let v = parseDouble(numStr), v.isFinite else { return nil }
         return LengthSpec(value: v, isPercent: true)
       }
       guard let v = parseLeadingDouble(trimmed), v.isFinite else { return nil }
@@ -553,9 +632,21 @@ internal enum SVGDrawingHitTest {
     let style: PaintStyle
   }
 
+  struct CompiledViewport: Sendable {
+    let x: LengthSpec
+    let y: LengthSpec
+    let width: LengthSpec?
+    let height: LengthSpec?
+    let viewBox: ViewBox?
+    let preserveAspectRatio: PreserveAspectRatio
+    let inverseTransform: Matrix2D
+    let nodes: [CompiledNode]
+  }
+
   enum CompiledNode: Sendable {
     case shape(CompiledShape)
     case use(CompiledUse)
+    case viewport(CompiledViewport)
   }
 
   struct SymbolDef: Sendable {
@@ -642,7 +733,39 @@ internal enum SVGDrawingHitTest {
     for node in nodes {
       switch node {
       case .shape(let shape):
-        if shape.hitTest(worldX: x, worldY: y) { return true }
+        if shape.hitTest(
+          worldX: x, worldY: y, containerWidth: containerWidth, containerHeight: containerHeight)
+        {
+          return true
+        }
+      case .viewport(let vp):
+        let local = vp.inverseTransform.apply(x: x, y: y)
+        guard local.x.isFinite, local.y.isFinite else { continue }
+        let vx = local.x - vp.x.resolve(reference: containerWidth)
+        let vy = local.y - vp.y.resolve(reference: containerHeight)
+        let vpW = vp.width?.resolve(reference: containerWidth) ?? containerWidth
+        let vpH = vp.height?.resolve(reference: containerHeight) ?? containerHeight
+        guard vpW.isFinite, vpH.isFinite, vpW > 0, vpH > 0 else { continue }
+        guard vx >= -edgeEpsilon, vx <= vpW + edgeEpsilon,
+          vy >= -edgeEpsilon, vy <= vpH + edgeEpsilon
+        else { continue }
+        if let innerVB = vp.viewBox {
+          let mapped = vp.preserveAspectRatio.mapNormalized(
+            u: vx / vpW, v: vy / vpH, viewBox: innerVB, viewportWidth: vpW, viewportHeight: vpH)
+          if hitTestNodes(
+            vp.nodes, x: mapped.x, y: mapped.y,
+            containerWidth: innerVB.width, containerHeight: innerVB.height,
+            in: doc, depth: depth + 1, resolveExternal: resolveExternal)
+          {
+            return true
+          }
+        } else if hitTestNodes(
+          vp.nodes, x: vx, y: vy,
+          containerWidth: vpW, containerHeight: vpH,
+          in: doc, depth: depth + 1, resolveExternal: resolveExternal)
+        {
+          return true
+        }
       case .use(let useRef):
         guard useRef.style.visible && !useRef.style.pointerEventsNone else { continue }
         let local = useRef.inverseTransform.apply(x: x, y: y)
@@ -660,18 +783,26 @@ internal enum SVGDrawingHitTest {
 
         if !stringIsEmpty(useRef.fragmentID) {
           guard let sym = targetDoc.symbol(forID: useRef.fragmentID) else { continue }
-          if sym.isViewportElement, let symVB = sym.viewBox {
+          if sym.isViewportElement {
             let refW = useRef.width?.resolve(reference: containerWidth) ?? containerWidth
             let refH = useRef.height?.resolve(reference: containerHeight) ?? containerHeight
             guard refW > 0, refH > 0 else { continue }
-            guard ux >= -edgeEpsilon, ux <= refW + edgeEpsilon,
-              uy >= -edgeEpsilon, uy <= refH + edgeEpsilon
-            else { continue }
-            let mapped = sym.preserveAspectRatio.mapNormalized(
-              u: ux / refW, v: uy / refH, viewBox: symVB, viewportWidth: refW, viewportHeight: refH)
-            if hitTestNodes(
-              sym.nodes, x: mapped.x, y: mapped.y,
-              containerWidth: symVB.width, containerHeight: symVB.height,
+            if let symVB = sym.viewBox {
+              guard ux >= -edgeEpsilon, ux <= refW + edgeEpsilon,
+                uy >= -edgeEpsilon, uy <= refH + edgeEpsilon
+              else { continue }
+              let mapped = sym.preserveAspectRatio.mapNormalized(
+                u: ux / refW, v: uy / refH, viewBox: symVB, viewportWidth: refW, viewportHeight: refH)
+              if hitTestNodes(
+                sym.nodes, x: mapped.x, y: mapped.y,
+                containerWidth: symVB.width, containerHeight: symVB.height,
+                in: targetDoc, depth: depth + 1, resolveExternal: resolveExternal)
+              {
+                return true
+              }
+            } else if hitTestNodes(
+              sym.nodes, x: ux, y: uy,
+              containerWidth: refW, containerHeight: refH,
               in: targetDoc, depth: depth + 1, resolveExternal: resolveExternal)
             {
               return true
@@ -704,7 +835,8 @@ internal enum SVGDrawingHitTest {
             }
           } else if hitTestNodes(
             targetDoc.nodes, x: ux, y: uy,
-            containerWidth: containerWidth, containerHeight: containerHeight,
+            containerWidth: refW > 0 ? refW : containerWidth,
+            containerHeight: refH > 0 ? refH : containerHeight,
             in: targetDoc, depth: depth + 1, resolveExternal: resolveExternal)
           {
             return true
@@ -1007,13 +1139,35 @@ internal enum SVGDrawingHitTest {
       x0: Double, y0: Double, x1: Double, y1: Double,
       x2: Double, y2: Double, x3: Double, y3: Double, depth: Int
     ) {
+      guard x0.isFinite, y0.isFinite, x1.isFinite, y1.isFinite,
+        x2.isFinite, y2.isFinite, x3.isFinite, y3.isFinite
+      else { return }
       let dx = x3 - x0
       let dy = y3 - y0
-      let d2 = Swift.abs((x1 - x3) * dy - (y1 - y3) * dx)
-      let d3 = Swift.abs((x2 - x3) * dy - (y2 - y3) * dx)
       let lenSq = dx * dx + dy * dy
       let flatness = 0.25
-      if depth >= maxCurveDepth || (d2 + d3) * (d2 + d3) <= flatness * flatness * (lenSq + 1e-6) {
+      let flatSq = flatness * flatness
+      let isFlat: Bool
+      if depth >= maxCurveDepth {
+        isFlat = true
+      } else if !lenSq.isFinite {
+        isFlat = false
+      } else if lenSq <= 1e-6 {
+        // Near-zero chord (including closed loops where start == end): measure
+        // control-point displacement from start so loops subdivide cleanly.
+        let c1x = x1 - x0
+        let c1y = y1 - y0
+        let c2x = x2 - x0
+        let c2y = y2 - y0
+        let ctrlSq = Swift.max(c1x * c1x + c1y * c1y, c2x * c2x + c2y * c2y)
+        isFlat = ctrlSq.isFinite && ctrlSq <= flatSq
+      } else {
+        let d2 = Swift.abs((x1 - x3) * dy - (y1 - y3) * dx)
+        let d3 = Swift.abs((x2 - x3) * dy - (y2 - y3) * dx)
+        let sum = d2 + d3
+        isFlat = sum.isFinite && sum * sum <= flatSq * lenSq
+      }
+      if isFlat {
         appendPoint(x3, y3)
         return
       }
@@ -1041,6 +1195,9 @@ internal enum SVGDrawingHitTest {
       x1: Double, y1: Double, rxIn: Double, ryIn: Double,
       phiDeg: Double, largeArc: Bool, sweep: Bool, x2: Double, y2: Double
     ) {
+      guard x1.isFinite, y1.isFinite, x2.isFinite, y2.isFinite,
+        rxIn.isFinite, ryIn.isFinite, phiDeg.isFinite
+      else { return }
       var rx = Swift.abs(rxIn)
       var ry = Swift.abs(ryIn)
       guard rx > 1e-9 && ry > 1e-9 else {
@@ -1049,60 +1206,150 @@ internal enum SVGDrawingHitTest {
       }
       if Swift.abs(x1 - x2) <= 1e-9 && Swift.abs(y1 - y2) <= 1e-9 { return }
 
-      let phi = phiDeg * Double.pi / 180.0
+      let phi = degreesToRadians(phiDeg)
       let cosPhi = svgCos(phi)
       let sinPhi = svgSin(phi)
+      guard cosPhi.isFinite, sinPhi.isFinite else {
+        appendPoint(x2, y2)
+        return
+      }
       let dx2 = (x1 - x2) * 0.5
       let dy2 = (y1 - y2) * 0.5
       let x1p = cosPhi * dx2 + sinPhi * dy2
       let y1p = -sinPhi * dx2 + cosPhi * dy2
-
-      var rxSq = rx * rx
-      var rySq = ry * ry
-      let x1pSq = x1p * x1p
-      let y1pSq = y1p * y1p
-
-      let lambda = x1pSq / rxSq + y1pSq / rySq
-      if lambda > 1.0 {
-        let scale = lambda.squareRoot()
-        rx *= scale
-        ry *= scale
-        rxSq = rx * rx
-        rySq = ry * ry
+      guard x1p.isFinite, y1p.isFinite else {
+        appendPoint(x2, y2)
+        return
       }
 
-      let num = Swift.max(0.0, rxSq * rySq - rxSq * y1pSq - rySq * x1pSq)
-      let den = rxSq * y1pSq + rySq * x1pSq
-      let factor = den > 1e-18 ? (num / den).squareRoot() : 0.0
-      let sign = (largeArc == sweep) ? -1.0 : 1.0
-      let cxp = sign * factor * (rx * y1p / ry)
-      let cyp = sign * factor * (-ry * x1p / rx)
+      // Normalize radii and transformed half-chord before squaring so large
+      // finite radii cannot overflow intermediate products to Inf / NaN.
+      let normScale = Swift.max(Swift.max(rx, ry), Swift.max(Swift.abs(x1p), Swift.abs(y1p)))
+      guard normScale.isFinite, normScale > 0 else {
+        appendPoint(x2, y2)
+        return
+      }
+      let nrx = rx / normScale
+      let nry = ry / normScale
+      let nx1p = x1p / normScale
+      let ny1p = y1p / normScale
+      guard nrx > 0, nry > 0 else {
+        appendPoint(x2, y2)
+        return
+      }
 
+      var u1 = nx1p / nrx
+      var v1 = ny1p / nry
+      guard u1.isFinite, v1.isFinite else {
+        appendPoint(x2, y2)
+        return
+      }
+
+      let uvMax = Swift.max(Swift.abs(u1), Swift.abs(v1))
+      let lambda: Double
+      if uvMax > 1.0 {
+        let su = u1 / uvMax
+        let sv = v1 / uvMax
+        let rootLambda = uvMax * (su * su + sv * sv).squareRoot()
+        guard rootLambda.isFinite, rootLambda > 0 else {
+          appendPoint(x2, y2)
+          return
+        }
+        rx *= rootLambda
+        ry *= rootLambda
+        guard rx.isFinite, ry.isFinite else {
+          appendPoint(x2, y2)
+          return
+        }
+        u1 /= rootLambda
+        v1 /= rootLambda
+        lambda = 1.0
+      } else {
+        let rawLambda = u1 * u1 + v1 * v1
+        if rawLambda > 1.0 {
+          let rootLambda = rawLambda.squareRoot()
+          rx *= rootLambda
+          ry *= rootLambda
+          guard rx.isFinite, ry.isFinite else {
+            appendPoint(x2, y2)
+            return
+          }
+          u1 /= rootLambda
+          v1 /= rootLambda
+          lambda = 1.0
+        } else {
+          lambda = rawLambda
+        }
+      }
+
+      // Short arcs whose radii vastly exceed the chord are indistinguishable
+      // from a straight segment and avoid catastrophic trig cancellation.
+      if !largeArc && lambda < 1e-14 {
+        appendPoint(x2, y2)
+        return
+      }
+      guard lambda > 1e-300 else {
+        appendPoint(x2, y2)
+        return
+      }
+
+      let factor = (Swift.max(0.0, 1.0 - lambda) / lambda).squareRoot()
+      guard factor.isFinite else {
+        appendPoint(x2, y2)
+        return
+      }
+      let sign = (largeArc == sweep) ? -1.0 : 1.0
+      let cxp = sign * factor * (rx * v1)
+      let cyp = sign * factor * (-ry * u1)
       let cx = cosPhi * cxp - sinPhi * cyp + (x1 + x2) * 0.5
       let cy = sinPhi * cxp + cosPhi * cyp + (y1 + y2) * 0.5
+      guard cxp.isFinite, cyp.isFinite, cx.isFinite, cy.isFinite else {
+        appendPoint(x2, y2)
+        return
+      }
 
       func vectorAngle(_ ux: Double, _ uy: Double, _ vx: Double, _ vy: Double) -> Double {
         svgAtan2(ux * vy - uy * vx, ux * vx + uy * vy)
       }
 
-      let ux = (x1p - cxp) / rx
-      let uy = (y1p - cyp) / ry
-      let vx = (-x1p - cxp) / rx
-      let vy = (-y1p - cyp) / ry
+      let ux = u1 - sign * factor * v1
+      let uy = v1 + sign * factor * u1
+      let vx = -u1 - sign * factor * v1
+      let vy = -v1 + sign * factor * u1
+      guard ux.isFinite, uy.isFinite, vx.isFinite, vy.isFinite else {
+        appendPoint(x2, y2)
+        return
+      }
       let theta1 = vectorAngle(1.0, 0.0, ux, uy)
       var deltaTheta = vectorAngle(ux, uy, vx, vy)
+      guard theta1.isFinite, deltaTheta.isFinite else {
+        appendPoint(x2, y2)
+        return
+      }
       if !sweep && deltaTheta > 0 { deltaTheta -= 2.0 * Double.pi }
       else if sweep && deltaTheta < 0 { deltaTheta += 2.0 * Double.pi }
 
-      let segments = Swift.max(1, Swift.min(64, Int((Swift.abs(deltaTheta) / (Double.pi / 12.0)).rounded(.up))))
+      let rawSegments = (Swift.abs(deltaTheta) / (Double.pi / 12.0)).rounded(.up)
+      guard rawSegments.isFinite else {
+        appendPoint(x2, y2)
+        return
+      }
+      let clampedSegments = Swift.max(1.0, Swift.min(64.0, rawSegments))
+      let segments = Int(clampedSegments)
       for s in 1...segments {
+        if s == segments {
+          appendPoint(x2, y2)
+          break
+        }
         let t = Double(s) / Double(segments)
         let angle = theta1 + deltaTheta * t
         let ca = svgCos(angle)
         let sa = svgSin(angle)
         let px = cosPhi * rx * ca - sinPhi * ry * sa + cx
         let py = sinPhi * rx * ca + cosPhi * ry * sa + cy
-        appendPoint(px, py)
+        if px.isFinite && py.isFinite {
+          appendPoint(px, py)
+        }
       }
     }
 
@@ -1263,9 +1510,18 @@ internal enum SVGDrawingHitTest {
   private static func buildCompiledShape(
     kind: ShapeKind, transform: Matrix2D, style: PaintStyle
   ) -> CompiledShape? {
-    guard style.canPaint, let localBounds = kind.localBounds, let inv = transform.inverted() else {
+    guard style.canPaint, let inv = transform.inverted() else {
       return nil
     }
+    if kind.hasPercentLength || style.strokeWidthPercent {
+      return CompiledShape(
+        kind: kind,
+        inverseTransform: inv,
+        style: style,
+        worldBounds: nil
+      )
+    }
+    guard let localBounds = kind.localBounds else { return nil }
     let halfStroke = (style.hasStroke && style.strokeWidth > 0) ? style.strokeWidth / 2.0 : 0.0
     let expanded = Bounds(
       minX: localBounds.minX - halfStroke,
@@ -1273,11 +1529,15 @@ internal enum SVGDrawingHitTest {
       maxX: localBounds.maxX + halfStroke,
       maxY: localBounds.maxY + halfStroke
     )
+    let world = expanded.transformed(by: transform)
+    guard world.minX.isFinite, world.minY.isFinite, world.maxX.isFinite, world.maxY.isFinite else {
+      return nil
+    }
     return CompiledShape(
       kind: kind,
       inverseTransform: inv,
       style: style,
-      worldBounds: expanded.transformed(by: transform)
+      worldBounds: world
     )
   }
 
@@ -1308,41 +1568,40 @@ internal enum SVGDrawingHitTest {
   private static func compileShapeKind(
     tag: String, attr: (String) -> String?
   ) -> ShapeKind? {
+    let zero = LengthSpec(value: 0, isPercent: false)
     if stringEquals(tag, "path") {
       guard let d = attr("d"), let parsed = parsePathSubpaths(d) else { return nil }
       return .path(subpaths: parsed.subpaths, bounds: parsed.bounds)
     }
     if stringEquals(tag, "rect") {
-      guard let w = attr("width").flatMap(parseLeadingDouble), w > 0,
-        let h = attr("height").flatMap(parseLeadingDouble), h > 0
+      guard let w = LengthSpec.parse(attr("width")), w.value > 0,
+        let h = LengthSpec.parse(attr("height")), h.value > 0
       else { return nil }
-      let x = attr("x").flatMap(parseLeadingDouble) ?? 0
-      let y = attr("y").flatMap(parseLeadingDouble) ?? 0
-      let rxOpt = attr("rx").flatMap(parseLeadingDouble)
-      let ryOpt = attr("ry").flatMap(parseLeadingDouble)
-      let rx = Swift.max(0, rxOpt ?? ryOpt ?? 0)
-      let ry = Swift.max(0, ryOpt ?? rxOpt ?? 0)
+      let x = LengthSpec.parse(attr("x")) ?? zero
+      let y = LengthSpec.parse(attr("y")) ?? zero
+      let rx = LengthSpec.parse(attr("rx"))
+      let ry = LengthSpec.parse(attr("ry"))
       return .rect(x: x, y: y, width: w, height: h, rx: rx, ry: ry)
     }
     if stringEquals(tag, "circle") {
-      guard let r = attr("r").flatMap(parseLeadingDouble), r > 0 else { return nil }
-      let cx = attr("cx").flatMap(parseLeadingDouble) ?? 0
-      let cy = attr("cy").flatMap(parseLeadingDouble) ?? 0
+      guard let r = LengthSpec.parse(attr("r")), r.value > 0 else { return nil }
+      let cx = LengthSpec.parse(attr("cx")) ?? zero
+      let cy = LengthSpec.parse(attr("cy")) ?? zero
       return .circle(cx: cx, cy: cy, r: r)
     }
     if stringEquals(tag, "ellipse") {
-      guard let rx = attr("rx").flatMap(parseLeadingDouble), rx > 0,
-        let ry = attr("ry").flatMap(parseLeadingDouble), ry > 0
+      guard let rx = LengthSpec.parse(attr("rx")), rx.value > 0,
+        let ry = LengthSpec.parse(attr("ry")), ry.value > 0
       else { return nil }
-      let cx = attr("cx").flatMap(parseLeadingDouble) ?? 0
-      let cy = attr("cy").flatMap(parseLeadingDouble) ?? 0
+      let cx = LengthSpec.parse(attr("cx")) ?? zero
+      let cy = LengthSpec.parse(attr("cy")) ?? zero
       return .ellipse(cx: cx, cy: cy, rx: rx, ry: ry)
     }
     if stringEquals(tag, "line") {
-      let x1 = attr("x1").flatMap(parseLeadingDouble) ?? 0
-      let y1 = attr("y1").flatMap(parseLeadingDouble) ?? 0
-      let x2 = attr("x2").flatMap(parseLeadingDouble) ?? 0
-      let y2 = attr("y2").flatMap(parseLeadingDouble) ?? 0
+      let x1 = LengthSpec.parse(attr("x1")) ?? zero
+      let y1 = LengthSpec.parse(attr("y1")) ?? zero
+      let x2 = LengthSpec.parse(attr("x2")) ?? zero
+      let y2 = LengthSpec.parse(attr("y2")) ?? zero
       return .line(x1: x1, y1: y1, x2: x2, y2: y2)
     }
     if stringEquals(tag, "polygon") || stringEquals(tag, "polyline") {
@@ -1603,7 +1862,26 @@ internal enum SVGDrawingHitTest {
         return
       }
 
-      // `<g>`, `<a>`, nested `<svg>`, etc.
+      if stringEquals(node.tag, "svg") {
+        guard let inv = ctm.inverted() else { return }
+        var innerNodes: [CompiledNode] = []
+        for child in node.children {
+          compileNode(child, parentTransform: .identity, inheritedStyle: nextStyle, into: &innerNodes)
+        }
+        out.append(.viewport(CompiledViewport(
+          x: LengthSpec.parse(node.attribute("x")) ?? LengthSpec(value: 0, isPercent: false),
+          y: LengthSpec.parse(node.attribute("y")) ?? LengthSpec(value: 0, isPercent: false),
+          width: LengthSpec.parse(node.attribute("width")),
+          height: LengthSpec.parse(node.attribute("height")),
+          viewBox: node.attribute("viewbox").flatMap(ViewBox.parse),
+          preserveAspectRatio: node.attribute("preserveaspectratio").map(PreserveAspectRatio.parse) ?? .default,
+          inverseTransform: inv,
+          nodes: innerNodes
+        )))
+        return
+      }
+
+      // `<g>`, `<a>`, etc.
       for child in node.children {
         compileNode(child, parentTransform: ctm, inheritedStyle: nextStyle, into: &out)
       }
@@ -1937,6 +2215,25 @@ internal enum SVGDrawingHitTest {
             style: nextStyle
           )
           out.append(.use(useRef))
+          return
+        }
+
+        if stringEquals(tag, "svg") {
+          guard let inv = ctm.inverted() else { return }
+          var innerNodes: [CompiledNode] = []
+          for child in elementChildren(of: el) {
+            compileElement(child, parentTransform: .identity, inheritedStyle: nextStyle, into: &innerNodes)
+          }
+          out.append(.viewport(CompiledViewport(
+            x: LengthSpec.parse(el.getAttribute("x")) ?? LengthSpec(value: 0, isPercent: false),
+            y: LengthSpec.parse(el.getAttribute("y")) ?? LengthSpec(value: 0, isPercent: false),
+            width: LengthSpec.parse(el.getAttribute("width")),
+            height: LengthSpec.parse(el.getAttribute("height")),
+            viewBox: el.getAttribute("viewBox").flatMap(ViewBox.parse),
+            preserveAspectRatio: el.getAttribute("preserveAspectRatio").map(PreserveAspectRatio.parse) ?? .default,
+            inverseTransform: inv,
+            nodes: innerNodes
+          )))
           return
         }
 

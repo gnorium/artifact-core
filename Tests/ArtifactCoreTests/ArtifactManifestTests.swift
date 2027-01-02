@@ -173,6 +173,88 @@ final class ArtifactManifestTests: XCTestCase {
     return [element] + element.children.flatMap { elements(in: $0) }
   }
 
+  func testBlankOnlyAndNonLiveWithoutCopiesManifestsDoNotConfirmSwitchWhilePreservingDimensions() {
+    let blankOnly = ArtifactManifest.parse(
+      #"{"canvases":[{"id":"/scan","w":400,"h":600,"l":"p. 1","blank":true}]}"#)
+    XCTAssertEqual(blankOnly.pages.count, 1)
+    XCTAssertEqual(blankOnly.pages[0].width, 400)
+    XCTAssertEqual(blankOnly.pages[0].height, 600)
+    XCTAssertEqual(blankOnly.pages[0].label, "p. 1")
+    XCTAssertTrue(blankOnly.pages[0].blank)
+    XCTAssertFalse(blankOnly.pages[0].isDrawable)
+    XCTAssertEqual(blankOnly.canvasSwitch, .none)
+
+    let nonLiveNoCopies = ArtifactManifest.parse(
+      #"{"canvases":[{"id":"/scan-1","w":400,"h":600,"l":"p. 1","live":false},{"id":"/scan-2","w":500,"h":700,"l":"p. 2","live":false,"imgs":["javascript:alert(1)"]}]}"#)
+    XCTAssertEqual(nonLiveNoCopies.pages.count, 2)
+    XCTAssertEqual(nonLiveNoCopies.pages.map(\.width), [400, 500])
+    XCTAssertEqual(nonLiveNoCopies.pages.map(\.height), [600, 700])
+    XCTAssertEqual(nonLiveNoCopies.pages.map(\.label), ["p. 1", "p. 2"])
+    XCTAssertEqual(nonLiveNoCopies.pages.map(\.isDrawable), [false, false])
+    XCTAssertEqual(nonLiveNoCopies.canvasSwitch, .none)
+
+    // Mixed manifest with a blank page, a non-live empty page, and a non-live archived copy:
+    // preserves order and dimensions for all three while confirming the switch for the drawable copy.
+    let mixed = ArtifactManifest.parse(
+      #"{"canvases":[{"id":"/s1","w":400,"h":600,"blank":true},{"id":"/s2","w":420,"h":620,"live":false},{"id":"/s3","w":440,"h":640,"live":false,"imgs":["https://archive.example/s3.jpg"]}]}"#)
+    XCTAssertEqual(mixed.pages.map(\.width), [400, 420, 440])
+    XCTAssertEqual(mixed.pages.map(\.height), [600, 620, 640])
+    XCTAssertEqual(mixed.pages.map(\.isDrawable), [false, false, true])
+    XCTAssertEqual(mixed.canvasSwitch, .confirmed)
+  }
+
+  func testManifestSwitchRecoveryPreservesToggleAcrossUnreadAndMalformedRetries() {
+    let validJSON = #"{"canvases":[{"id":"https://h/i1","w":400,"h":600,"l":"p. 1"}]}"#
+
+    // 1. `null` -> valid recovery keeps toggle suspended and then confirms.
+    var nullRecovery = ArtifactManifestSwitchState()
+    XCTAssertEqual(
+      nullRecovery.apply(ArtifactManifest.parse("null")),
+      .retryAutomatically(hasError: false))
+    XCTAssertTrue(nullRecovery.hasToggleReference)
+    XCTAssertEqual(nullRecovery.toggle, .suspended)
+    XCTAssertEqual(
+      nullRecovery.apply(ArtifactManifest.parse(validJSON)),
+      .confirmed(pageCount: 1))
+    XCTAssertTrue(nullRecovery.isConfirmed)
+
+    // 2. Empty / whitespace -> valid recovery keeps toggle suspended and then confirms.
+    for empty in ["", "   \n\t  "] {
+      var whitespaceRecovery = ArtifactManifestSwitchState()
+      XCTAssertEqual(
+        whitespaceRecovery.apply(ArtifactManifest.parse(empty)),
+        .retryAutomatically(hasError: false))
+      XCTAssertTrue(whitespaceRecovery.hasToggleReference)
+      XCTAssertEqual(whitespaceRecovery.toggle, .suspended)
+      XCTAssertEqual(
+        whitespaceRecovery.apply(ArtifactManifest.parse(validJSON)),
+        .confirmed(pageCount: 1))
+      XCTAssertTrue(whitespaceRecovery.isConfirmed)
+    }
+
+    // 3. Malformed response -> manual retry -> valid recovery keeps toggle suspended (not dropped).
+    var malformedRecovery = ArtifactManifestSwitchState()
+    XCTAssertEqual(
+      malformedRecovery.apply(ArtifactManifest.parse("<html>500</html>")),
+      .showManualRetryError(schemaError: true))
+    XCTAssertFalse(malformedRecovery.manifestLoaded)
+    XCTAssertFalse(malformedRecovery.manifestPending)
+    XCTAssertTrue(malformedRecovery.hasToggleReference)
+    XCTAssertEqual(malformedRecovery.toggle, .suspended)
+    XCTAssertEqual(
+      malformedRecovery.apply(ArtifactManifest.parse(validJSON)),
+      .confirmed(pageCount: 1))
+    XCTAssertTrue(malformedRecovery.isConfirmed)
+
+    // 4. Settled blank-only manifest without error drops the toggle for good.
+    var settledNone = ArtifactManifestSwitchState()
+    XCTAssertEqual(
+      settledNone.apply(ArtifactManifest.parse(#"{"canvases":[{"id":"/scan","w":400,"h":600,"blank":true}]}"#)),
+      .settledNoImages)
+    XCTAssertFalse(settledNone.hasToggleReference)
+    XCTAssertEqual(settledNone.toggle, .dropped)
+  }
+
   func testTheServerDrawsTheSwitchUnconfirmed() throws {
     let node = ArtifactView(manifestURL: "/testaments/manifest?url=x", canvasSwitch: true) {
       div {}.data("service-id", "https://h/i1")

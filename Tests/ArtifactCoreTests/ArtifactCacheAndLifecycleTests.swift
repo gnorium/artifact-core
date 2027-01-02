@@ -26,6 +26,51 @@ final class ArtifactCacheAndLifecycleTests: XCTestCase {
     XCTAssertEqual(load.cooldownRestarts, 1)
   }
 
+  func testFailedWidthOnOneServiceDoesNotExhaustUncachedThumbnailForAnotherServiceOnSameHost() {
+    let host = HostHealth(name: "iiif.example")
+    let serviceA = "https://iiif.example/iiif/book-a"
+    let serviceB = "https://iiif.example/iiif/book-b"
+
+    // Image A fails at width 256 on the shared host.
+    let resA = host.beginRequest(.whole, probe: false, now: 100)
+    host.finishRequest(resA, outcome: .failed(after: 400), now: 500)
+    host.markBad(service: serviceA, width: 256, now: 500, after: 400)
+    XCTAssertTrue(host.isBad(service: serviceA, width: 256, now: 550))
+    XCTAssertFalse(host.isBad(service: serviceB, width: 256, now: 550))
+
+    // Uncached thumbnail for Image B (`measured: false`, single width 256) attempts immediately.
+    let thumbCandidatesB = ServiceImageCandidate.thumbnailCandidates(info: nil, deviceWidth: 256)
+    XCTAssertEqual(thumbCandidatesB.count, 1)
+    var thumbLoadB = ServiceImageLoadState(maxAttemptsPerLoad: 2)
+    thumbLoadB.configure(candidateCount: thumbCandidatesB.count)
+    let stepB = thumbLoadB.nextStep(
+      measured: false,
+      isBad: { idx in
+        let c = thumbCandidatesB[idx]
+        return host.isBad(service: serviceB, width: c.width, height: c.height, now: 550)
+      },
+      gateClosed: host.gate(.whole, now: 550) == .closed,
+      nextChangeDelay: host.nextChange(now: 550, service: serviceB).map { $0 - 550 })
+    XCTAssertEqual(stepB, .loadCandidate(index: 0))
+    XCTAssertFalse(thumbLoadB.hasExhausted)
+
+    // Even a fresh unmeasured thumbnail for the SAME service A waits on cooldown
+    // rather than immediately exhausting with zero attempts.
+    let thumbCandidatesA = ServiceImageCandidate.thumbnailCandidates(info: nil, deviceWidth: 256)
+    var thumbLoadA = ServiceImageLoadState(maxAttemptsPerLoad: 2)
+    thumbLoadA.configure(candidateCount: thumbCandidatesA.count)
+    let stepA = thumbLoadA.nextStep(
+      measured: false,
+      isBad: { idx in
+        let c = thumbCandidatesA[idx]
+        return host.isBad(service: serviceA, width: c.width, height: c.height, now: 550)
+      },
+      gateClosed: host.gate(.whole, now: 550) == .closed,
+      nextChangeDelay: host.nextChange(now: 550, service: serviceA).map { $0 - 550 })
+    XCTAssertEqual(stepA, .wait(delayMs: 350))
+    XCTAssertFalse(thumbLoadA.hasExhausted)
+  }
+
   func testRetryInvalidatesEarlierWaitersOnSharedInfoRead() {
     var load = ServiceImageLoadState()
     let original = load.generation

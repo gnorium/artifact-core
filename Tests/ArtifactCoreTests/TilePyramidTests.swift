@@ -170,4 +170,93 @@ final class TilePyramidTests: XCTestCase {
     XCTAssertTrue(huge.serves(width: 2000))
     XCTAssertTrue(huge.visibleTiles(scale: 32, panX: -1e15, panY: 0, zoom: 1, viewportWidth: 800, viewportHeight: 600).isEmpty)
   }
+
+  func testClippedNarrowEdgeTilesAvoidProportionalHeightOvershootAcrossScales() throws {
+    let base = "https://img.example/iiif/edge"
+
+    // 1025x1024 with 256px tiles at scale 2: rightmost tile is 1x512 -> intended 1x256.
+    // Level 2 (supportsSizeByWh) emits exact `1,256`.
+    let level2Scale2 = try XCTUnwrap(
+      ServiceInfo.parse(
+        #"{"@context":"http://iiif.io/api/image/3/context.json","type":"ImageService3","profile":"level2","width":1025,"height":1024,"maxHeight":256,"tiles":[{"width":256,"scaleFactors":[1,2,4,8]}]}"#
+      ))
+    let p2 = TilePyramid(width: 1025, height: 1024, info: level2Scale2)
+    XCTAssertEqual(
+      p2.tileURL(service: base, scale: 2, column: 2, row: 0, format: "jpg"),
+      base + "/1024,0,1,512/1,256/0/default.jpg")
+    // Interior full tile still emits canonical proportional `256,`.
+    XCTAssertEqual(
+      p2.tileURL(service: base, scale: 2, column: 0, row: 0, format: "jpg"),
+      base + "/0,0,512,512/256,/0/default.jpg")
+
+    // Level 1 (proportional-only: supportsArbitrarySizes + supportsSizeByH, no sizeByWh):
+    // switches to height-axis `,256` so 1x512 scales to 1x256 (within maxHeight 256), never 1x512.
+    let level1Scale2 = try XCTUnwrap(
+      ServiceInfo.parse(
+        #"{"@context":"http://iiif.io/api/image/3/context.json","type":"ImageService3","profile":"level1","width":1025,"height":1024,"maxHeight":256,"tiles":[{"width":256,"scaleFactors":[1,2,4,8]}]}"#
+      ))
+    let p1 = TilePyramid(width: 1025, height: 1024, info: level1Scale2)
+    XCTAssertEqual(
+      p1.tileURL(service: base, scale: 2, column: 2, row: 0, format: "jpg"),
+      base + "/1024,0,1,512/,256/0/default.jpg")
+
+    // Odd-width edge regions at scale 4 (3x1024) and scale 8 (5x2048):
+    // level 2 uses exact `1,256`; level 1 uses `,256`.
+    let level2Scale4 = try XCTUnwrap(
+      ServiceInfo.parse(
+        #"{"@context":"http://iiif.io/api/image/3/context.json","type":"ImageService3","profile":"level2","width":1027,"height":1024,"maxHeight":256,"tiles":[{"width":256,"scaleFactors":[1,2,4,8]}]}"#
+      ))
+    let p2s4 = TilePyramid(width: 1027, height: 1024, info: level2Scale4)
+    XCTAssertEqual(
+      p2s4.tileURL(service: base, scale: 4, column: 1, row: 0, format: "jpg"),
+      base + "/1024,0,3,1024/1,256/0/default.jpg")
+
+    let level1Scale4 = try XCTUnwrap(
+      ServiceInfo.parse(
+        #"{"@context":"http://iiif.io/api/image/3/context.json","type":"ImageService3","profile":"level1","width":1027,"height":1024,"maxHeight":256,"tiles":[{"width":256,"scaleFactors":[1,2,4,8]}]}"#
+      ))
+    let p1s4 = TilePyramid(width: 1027, height: 1024, info: level1Scale4)
+    XCTAssertEqual(
+      p1s4.tileURL(service: base, scale: 4, column: 1, row: 0, format: "jpg"),
+      base + "/1024,0,3,1024/,256/0/default.jpg")
+
+    let level2Scale8 = try XCTUnwrap(
+      ServiceInfo.parse(
+        #"{"@context":"http://iiif.io/api/image/3/context.json","type":"ImageService3","profile":"level2","width":2053,"height":2048,"maxHeight":256,"tiles":[{"width":256,"scaleFactors":[1,2,4,8]}]}"#
+      ))
+    let p2s8 = TilePyramid(width: 2053, height: 2048, info: level2Scale8)
+    XCTAssertEqual(
+      p2s8.tileURL(service: base, scale: 8, column: 1, row: 0, format: "jpg"),
+      base + "/2048,0,5,2048/1,256/0/default.jpg")
+
+    let level1Scale8 = try XCTUnwrap(
+      ServiceInfo.parse(
+        #"{"@context":"http://iiif.io/api/image/3/context.json","type":"ImageService3","profile":"level1","width":2053,"height":2048,"maxHeight":256,"tiles":[{"width":256,"scaleFactors":[1,2,4,8]}]}"#
+      ))
+    let p1s8 = TilePyramid(width: 2053, height: 2048, info: level1Scale8)
+    XCTAssertEqual(
+      p1s8.tileURL(service: base, scale: 8, column: 1, row: 0, format: "jpg"),
+      base + "/2048,0,5,2048/,256/0/default.jpg")
+
+    // Bottom 1px-tall edge tile (512x1 at scale 2): width axis `256,` yields 256x1 without overshoot.
+    let level1Bottom = try XCTUnwrap(
+      ServiceInfo.parse(
+        #"{"@context":"http://iiif.io/api/image/3/context.json","type":"ImageService3","profile":"level1","width":1024,"height":1025,"maxWidth":256,"tiles":[{"width":256,"scaleFactors":[1,2]}]}"#
+      ))
+    let p1Bottom = TilePyramid(width: 1024, height: 1025, info: level1Bottom)
+    XCTAssertEqual(
+      p1Bottom.tileURL(service: base, scale: 2, column: 0, row: 2, format: "jpg"),
+      base + "/0,1024,512,1/256,/0/default.jpg")
+
+    // Width-only service (`level0` with only `sizeByW`) clamps width to respect `maxHeight`.
+    let sizeByWOnly = try XCTUnwrap(
+      ServiceInfo.parse(
+        #"{"@context":"http://iiif.io/api/image/3/context.json","type":"ImageService3","profile":"level0","extraFeatures":["sizeByW"],"width":1281,"height":1024,"maxHeight":256,"tiles":[{"width":256,"scaleFactors":[1,4]}]}"#
+      ))
+    let pWOnly = TilePyramid(width: 1281, height: 1024, info: sizeByWOnly)
+    // Edge region is 257x1024 at scale 4: 65, would yield ceil(1024*65/257)=259 > 256, so clamps to 64,.
+    XCTAssertEqual(
+      pWOnly.tileURL(service: base, scale: 4, column: 1, row: 0, format: "jpg"),
+      base + "/1024,0,257,1024/64,/0/default.jpg")
+  }
 }

@@ -176,8 +176,9 @@ final class IIIFURLAndScaleFallbackTests: XCTestCase {
       maxWidth: 512, maxHeight: nil, maxArea: nil, format: "jpg")
     let pyramid = TilePyramid(width: 4096, height: 4096, info: info)
 
-    // All derived whole widths (4096, 2048, 1024) exceed maxWidth (512).
-    XCTAssertTrue(pyramid.wholeLadder.isEmpty)
+    // Tile-derived widths (4096, 2048, 1024) all exceed maxWidth (512), so
+    // arbitrary-sizing whole-image selection synthesizes the largest legal rung (512).
+    XCTAssertEqual(pyramid.wholeLadder.first, 512)
     // Ideal scale is 1, whose 30x17 = 510 visible tiles exceed the 256-tile cap.
     XCTAssertEqual(pyramid.tileScale(needed: 3840), 1)
     XCTAssertTrue(
@@ -257,5 +258,125 @@ final class IIIFURLAndScaleFallbackTests: XCTestCase {
     XCTAssertNil(
       noTiles.fittedVisibleTiles(
         needed: 3840, panX: 0, panY: 0, zoom: 1, viewportWidth: 3840, viewportHeight: 2160))
+  }
+
+  // MARK: - Size-limited IIIF services & whole-image / constrained max fallback
+
+  func testCappedLevel2ServiceSynthesizesLegalWholeImageFallbackForCompositorAndThumbnails() throws {
+    let json = """
+      {
+        "@context": "http://iiif.io/api/image/3/context.json",
+        "type": "ImageService3",
+        "profile": "level2",
+        "width": 4096,
+        "height": 4096,
+        "maxWidth": 512,
+        "tiles": [{"width": 128, "scaleFactors": [1]}]
+      }
+      """
+    let info = try XCTUnwrap(ServiceInfo.parse(json))
+    let pyramid = TilePyramid(width: 4096, height: 4096, info: info)
+
+    // Tile grid at scale 1 requires 1024 tiles (> 256 cap), returning nil.
+    XCTAssertNil(
+      pyramid.fittedVisibleTiles(
+        needed: 4096, panX: 0, panY: 0, zoom: 1, viewportWidth: 4096, viewportHeight: 4096))
+
+    // Legal whole-image ladder is synthesized independently of tile scaleFactors.
+    XCTAssertEqual(pyramid.wholeLadder.first, 512)
+    XCTAssertEqual(pyramid.wholeWidth(atLeast: 4096) { _ in false }, 512)
+
+    // Compositor request planner selects the legal 512px whole-image fallback instead of nothing.
+    let plan = CompositorRequestPlan.plan(
+      pyramid: pyramid,
+      viewportW: 4096, viewportH: 4096,
+      panX: 0, panY: 0, zoom: 1, density: 1,
+      tileGate: .open, wholeGate: .open,
+      unusable: { _, _ in false })
+    XCTAssertEqual(plan.mode, .whole(width: 512))
+    XCTAssertTrue(plan.degraded)
+    XCTAssertEqual(plan.copyWidths.last, 512)
+
+    let opening = CompositorRequestPlan.openingURLs(
+      serviceID: "https://img.example/iiif/capped",
+      pyramid: pyramid, viewportW: 800, viewportH: 800, density: 1, format: info.format,
+      unusable: { _, _ in false })
+    XCTAssertEqual(opening.last, "https://img.example/iiif/capped/full/512,/0/default.jpg")
+
+    // Thumbnail and largest candidates produce legal capped requests (never empty).
+    let thumb200 = ServiceImageCandidate.thumbnailCandidates(info: info, deviceWidth: 200)
+    XCTAssertEqual(thumb200.first?.width, 256)
+    XCTAssertEqual(thumb200.first?.path, "full/256,/0/default.jpg")
+    let thumb800 = ServiceImageCandidate.thumbnailCandidates(info: info, deviceWidth: 800)
+    XCTAssertEqual(thumb800.first?.width, 512)
+    XCTAssertEqual(thumb800.first?.path, "full/512,/0/default.jpg")
+    let largest = ServiceImageCandidate.largestCandidates(info: info, fallbackWidth: 1000)
+    XCTAssertEqual(largest.first?.width, 512)
+    XCTAssertEqual(largest.first?.path, "full/512,/0/default.jpg")
+
+    // Portrait maxWidth implicitly constrains height, and maxArea constrains total pixels.
+    let portraitInfo = try XCTUnwrap(
+      ServiceInfo.parse(
+        #"{"@context":"http://iiif.io/api/image/3/context.json","type":"ImageService3","profile":"level2","width":1000,"height":4000,"maxWidth":500,"tiles":[{"width":128,"scaleFactors":[1,2]}]}"#
+      ))
+    let portraitPyramid = TilePyramid(width: 1000, height: 4000, info: portraitInfo)
+    XCTAssertEqual(portraitPyramid.wholeLadder.first, 125)  // 125x500 fits implicit maxHeight 500
+
+    let areaInfo = try XCTUnwrap(
+      ServiceInfo.parse(
+        #"{"@context":"http://iiif.io/api/image/3/context.json","type":"ImageService3","profile":"level2","width":4000,"height":4000,"maxArea":250000,"tiles":[{"width":128,"scaleFactors":[1,2]}]}"#
+      ))
+    let areaPyramid = TilePyramid(width: 4000, height: 4000, info: areaInfo)
+    XCTAssertEqual(areaPyramid.wholeLadder.first, 500)  // 500x500 == 250,000
+  }
+
+  func testCappedLevel0ImageAPI3ServiceUsesConstrainedMaxForCompositorAndThumbnails() throws {
+    let json = """
+      {
+        "@context": "http://iiif.io/api/image/3/context.json",
+        "type": "ImageService3",
+        "profile": "level0",
+        "width": 4096,
+        "height": 4096,
+        "maxWidth": 512,
+        "tiles": [{"width": 128, "scaleFactors": [1]}]
+      }
+      """
+    let info = try XCTUnwrap(ServiceInfo.parse(json))
+    let pyramid = TilePyramid(width: 4096, height: 4096, info: info)
+
+    XCTAssertTrue(pyramid.wholeSizeLadder.isEmpty)
+    XCTAssertTrue(pyramid.canRequestWholeMax)
+    XCTAssertEqual(pyramid.wholeMaxPath(format: info.format), "full/max/0/default.jpg")
+
+    // When the only tile scale exceeds 256 tiles, compositor falls back to constrained `max`.
+    let plan = CompositorRequestPlan.plan(
+      pyramid: pyramid,
+      viewportW: 4096, viewportH: 4096,
+      panX: 0, panY: 0, zoom: 1, density: 1,
+      tileGate: .open, wholeGate: .open,
+      unusable: { _, _ in false })
+    XCTAssertEqual(plan.mode, .wholeMax)
+    XCTAssertTrue(plan.copyWholeMax)
+    XCTAssertTrue(plan.degraded)
+
+    let opening = CompositorRequestPlan.openingURLs(
+      serviceID: "https://img.example/iiif/level0",
+      pyramid: pyramid, viewportW: 800, viewportH: 800, density: 1, format: info.format,
+      unusable: { _, _ in false })
+    XCTAssertEqual(opening, ["https://img.example/iiif/level0/full/max/0/default.jpg"])
+
+    // Thumbnail and largest candidates select constrained `max`.
+    let thumb = ServiceImageCandidate.thumbnailCandidates(info: info, deviceWidth: 256)
+    XCTAssertEqual(thumb, [ServiceImageCandidate(width: 0, height: 0, path: "full/max/0/default.jpg")])
+    let largest = ServiceImageCandidate.largestCandidates(info: info, fallbackWidth: 800)
+    XCTAssertEqual(largest, [ServiceImageCandidate(width: 0, height: 0, path: "full/max/0/default.jpg")])
+
+    // Malformed max limits still refuse `max` conservatively.
+    let badLimit = try XCTUnwrap(
+      ServiceInfo.parse(
+        #"{"@context":"http://iiif.io/api/image/3/context.json","type":"ImageService3","profile":"level0","width":4096,"height":4096,"maxWidth":0}"#
+      ))
+    XCTAssertFalse(TilePyramid(width: 4096, height: 4096, info: badLimit).canRequestWholeMax)
   }
 }

@@ -637,6 +637,99 @@ final class ViewerZoomTests: XCTestCase {
     XCTAssertNil(s.desiredScale)
   }
 
+  func testZeroAndNonFiniteVerticalWheelDeltasPreserveDesiredScaleDuringTemporaryFitClamp() {
+    // Horizontal-only and non-finite vertical deltas return nil before preventing default or mutating zoom.
+    XCTAssertNil(ViewerZoom.wheelZoomFactor(deltaY: 0, deltaMode: 0, viewportHeight: 800))
+    XCTAssertNil(ViewerZoom.wheelZoomFactor(deltaY: -0.0, deltaMode: 1, viewportHeight: 800))
+    XCTAssertNil(ViewerZoom.wheelZoomFactor(deltaY: 0, deltaMode: 2, viewportHeight: 800))
+    XCTAssertNil(ViewerZoom.wheelZoomFactor(deltaY: .nan, deltaMode: 0, viewportHeight: 800))
+    XCTAssertNil(ViewerZoom.wheelZoomFactor(deltaY: .infinity, deltaMode: 0, viewportHeight: 800))
+    XCTAssertNil(ViewerZoom.wheelZoomFactor(deltaY: -.infinity, deltaMode: 1, viewportHeight: 800))
+
+    // Simulate a 2x zoom preference temporarily clamped to fit on a page that fits at actual size.
+    var s = surface(frame: (1000, 800), viewport: (500, 400))
+    s.zoom(to: 1.0, aboutX: 250, y: 200)
+    XCTAssertEqual(s.desiredScale ?? 0, 2.0, accuracy: 1e-9)
+    s.resize(viewportWidth: 1000, viewportHeight: 800, fit: 1.0)
+    XCTAssertTrue(s.atFit)
+    XCTAssertEqual(s.desiredScale ?? 0, 2.0, accuracy: 1e-9)
+
+    // Horizontal-only wheel event (deltaY == 0) is ignored and must not clear desiredScale.
+    if let factor = ViewerZoom.wheelZoomFactor(deltaY: 0, deltaMode: 0, viewportHeight: 800) {
+      s.zoom(to: s.zoom * factor, aboutX: 500, y: 400)
+    }
+    XCTAssertEqual(s.desiredScale ?? 0, 2.0, accuracy: 1e-9)
+
+    // Returning to a larger scan / smaller viewport restores 2x fit intact.
+    s.resize(viewportWidth: 500, viewportHeight: 400, fit: 0.5)
+    XCTAssertEqual(s.scale, 2.0, accuracy: 1e-9)
+    XCTAssertEqual(s.desiredScale ?? 0, 2.0, accuracy: 1e-9)
+  }
+
+  func testDetachedTextPaneResizeFullHalfFullPreservesNormalizedCenterWithoutEnqueuingSync() throws {
+    // 1000x1000 page in a 500x500 pane at relative scale 2 (zoom = 1.0):
+    // centered at (0.5, 0.5) with scroll (250, 250), plus an asymmetric center (0.35, 0.65) with scroll (100, 400).
+    let scenarios: [(cx: Double, cy: Double, fullScrollX: Double, fullScrollY: Double, halfScrollX: Double, halfScrollY: Double)] = [
+      (0.5, 0.5, 250, 250, 125, 125),
+      (0.35, 0.65, 100, 400, 50, 200),
+    ]
+    var pendingSync = ViewerZoom.PendingMatch()
+
+    for scenario in scenarios {
+      // Capture normalized center at full 500x500 viewport.
+      let captured = try XCTUnwrap(
+        ViewerZoom.DetachedPageCenter.capture(
+          layerID: 77,
+          offset: (-scenario.fullScrollX, -scenario.fullScrollY),
+          extent: (1000, 1000),
+          screen: (1, 1),
+          inset: (0, 0),
+          viewport: (500, 500)))
+      XCTAssertEqual(captured.centerX, scenario.cx, accuracy: 1e-9)
+      XCTAssertEqual(captured.centerY, scenario.cy, accuracy: 1e-9)
+
+      // Halve pane to 250x250 (zoom halves to 0.5 -> rendered size 500x500);
+      // old scroll offset is currently still at fullScroll before restoration.
+      let halfAxes = (
+        x: ViewerZoom.PageAxis(
+          offset: -scenario.fullScrollX, extent: 500, screenScale: 1, inset: 0, viewport: 250),
+        y: ViewerZoom.PageAxis(
+          offset: -scenario.fullScrollY, extent: 500, screenScale: 1, inset: 0, viewport: 250)
+      )
+      let halfScroll = ViewerZoom.pageScroll(
+        fits: false,
+        previous: (scenario.fullScrollX, scenario.fullScrollY),
+        current: (scenario.fullScrollX, scenario.fullScrollY),
+        offset: nil, screen: (1, 1), anchor: nil, point: nil, zoom: 0.5,
+        restoreCenter: (captured.centerX, captured.centerY),
+        axes: halfAxes)
+      XCTAssertEqual(halfScroll.x, scenario.halfScrollX, accuracy: 1e-9)
+      XCTAssertEqual(halfScroll.y, scenario.halfScrollY, accuracy: 1e-9)
+      XCTAssertEqual((halfScroll.x + 125) / 500, scenario.cx, accuracy: 1e-9)
+      XCTAssertEqual((halfScroll.y + 125) / 500, scenario.cy, accuracy: 1e-9)
+
+      // Resize back to full 500x500 (zoom restores to 1.0 -> rendered size 1000x1000);
+      // even if the browser clamped scroll to (0, 0) during expansion, both fractions restore cleanly.
+      let fullAxes = (
+        x: ViewerZoom.PageAxis(offset: 0, extent: 1000, screenScale: 1, inset: 0, viewport: 500),
+        y: ViewerZoom.PageAxis(offset: 0, extent: 1000, screenScale: 1, inset: 0, viewport: 500)
+      )
+      let restoredFull = ViewerZoom.pageScroll(
+        fits: false,
+        previous: (0, 0),
+        current: (0, 0),
+        offset: nil, screen: (1, 1), anchor: nil, point: nil, zoom: 1.0,
+        restoreCenter: (captured.centerX, captured.centerY),
+        axes: fullAxes)
+      XCTAssertEqual(restoredFull.x, scenario.fullScrollX, accuracy: 1e-9)
+      XCTAssertEqual(restoredFull.y, scenario.fullScrollY, accuracy: 1e-9)
+      XCTAssertEqual((restoredFull.x + 250) / 1000, scenario.cx, accuracy: 1e-9)
+      XCTAssertEqual((restoredFull.y + 250) / 1000, scenario.cy, accuracy: 1e-9)
+    }
+
+    XCTAssertNil(pendingSync.take(), "Passive detached center restoration must not enqueue into gesture sync")
+  }
+
   func testLocalAnchorCompensatesForScreenScaleAndNormalizesWheelDelta() {
     // Under a 0.5× ancestor FLIP transform (`boxWidth = 400`, `offsetWidth = 800`),
     // a pointer at `clientX = 300` (midpoint of `box` starting at `x = 100`) maps to
@@ -746,5 +839,39 @@ final class ViewerZoomTests: XCTestCase {
     edge.lay(viewportWidth: 400, viewportHeight: 400, fit: 0.2, scale: 2.0)
     XCTAssertNil(edge.desiredCenterX)
     XCTAssertNil(edge.desiredCenterY)
+  }
+
+  func testScaleBoxHorizontalMarginReservesLeftOverhangWithoutClipping() {
+    // No overhang matches classic centering and clamps to 0 when overflowing.
+    XCTAssertEqual(ViewerZoom.scaleBoxMinMarginX(leftOverhang: 0, zoom: 1.5), 0)
+    XCTAssertEqual(
+      ViewerZoom.scaleBoxHorizontalMargin(scaleBoxWidth: 400, centerWidth: 600, minMarginX: 0), 100)
+    XCTAssertEqual(
+      ViewerZoom.scaleBoxHorizontalMargin(scaleBoxWidth: 700, centerWidth: 600, minMarginX: 0), 0)
+
+    // With 32px unscaled left overhang at zoom 1.5 -> minMarginX = 48px.
+    let minX = ViewerZoom.scaleBoxMinMarginX(leftOverhang: 32, zoom: 1.5)
+    XCTAssertEqual(minX, 48)
+    // Zoomed past viewport width (`scaleBoxWidth > centerWidth`): keeps 48px margin so
+    // overhanging children stay at x >= 0 inside the LTR scrollport.
+    XCTAssertEqual(
+      ViewerZoom.scaleBoxHorizontalMargin(scaleBoxWidth: 700, centerWidth: 600, minMarginX: minX), 48)
+    // Tight fit where naive centering `(600 - 540)/2 = 30 < 48`: nudges right to 48px.
+    XCTAssertEqual(
+      ViewerZoom.scaleBoxHorizontalMargin(scaleBoxWidth: 540, centerWidth: 600, minMarginX: minX), 48)
+    // Wide pane where centered `(800 - 540)/2 = 130 >= 48`: stays centered at 130px.
+    XCTAssertEqual(
+      ViewerZoom.scaleBoxHorizontalMargin(scaleBoxWidth: 540, centerWidth: 800, minMarginX: minX), 130)
+    // Anchored/desired margin below minX clamps up to minX rather than 0.
+    XCTAssertEqual(
+      ViewerZoom.scaleBoxHorizontalMargin(scaleBoxWidth: 540, centerWidth: 800, minMarginX: minX, desired: 10), 48)
+    // Exact fit rounding: `layoutFloor(natural * fit) + scaleBoxMinMarginX(overhang, fit) <= paneWidth`.
+    let paneWidth = ViewerZoom.layoutFloor(520.3)
+    let naturalWidth = 500.0
+    let overhang = 33.7
+    let fit = paneWidth / (naturalWidth + overhang)
+    let boxW = ViewerZoom.layoutFloor(naturalWidth * fit)
+    let reserve = ViewerZoom.scaleBoxMinMarginX(leftOverhang: overhang, zoom: fit)
+    XCTAssertLessThanOrEqual(boxW + reserve, paneWidth)
   }
 }

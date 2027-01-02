@@ -67,8 +67,11 @@ final class ViewerGeometryAndComparisonTests: XCTestCase {
   // MARK: - Permanent schema errors halt retries
 
   func testManifestSchemaClassifiesPermanentErrorsApartFromTransientFailures() {
-    // Transient / retryable payloads.
+    // Transient / retryable payloads (aligned with `ArtifactManifest.parse`).
     XCTAssertFalse(ArtifactManifestSchema.isPermanentSchemaError(nil))
+    XCTAssertFalse(ArtifactManifestSchema.isPermanentSchemaError(""))
+    XCTAssertFalse(ArtifactManifestSchema.isPermanentSchemaError("   "))
+    XCTAssertFalse(ArtifactManifestSchema.isPermanentSchemaError("null"))
     XCTAssertFalse(
       ArtifactManifestSchema.isPermanentSchemaError(
         #"{"canvases":[],"error":"The source URL took too long.","unread":true}"#))
@@ -79,9 +82,6 @@ final class ViewerGeometryAndComparisonTests: XCTestCase {
       ArtifactManifestSchema.isPermanentSchemaError(
         #"{"canvases":[{"id":"https://h/i1","w":400,"h":600}]}"#))
     // Permanent malformed/schema errors.
-    XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError(""))
-    XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError("   "))
-    XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError("null"))
     XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError("<html>500</html>"))
     XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError("[]"))
     XCTAssertTrue(ArtifactManifestSchema.isPermanentSchemaError(#"{"label":"Missing canvases"}"#))
@@ -583,5 +583,120 @@ final class ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertFalse(ArtifactComparison.isGeometryClose(base, exactRight))
     XCTAssertFalse(ArtifactComparison.isGeometryClose(base, exactBottom))
     XCTAssertFalse(ArtifactComparison.isGeometryClose(base, nanRow))
+  }
+
+  // MARK: - Transient archive failure recovery & comparison isolation
+
+  func testArchivedImageFailureRetriesWithoutBlankingManifestOrDisturbingPrimaryFrame() {
+    let manifest = ArtifactManifest.parse(
+      #"{"canvases":[{"id":"https://h/i1","w":800,"h":1200,"live":false,"imgs":["https://archive.example/i1.jpg"]}]}"#)
+    XCTAssertEqual(manifest.pages.count, 1)
+    let page = manifest.pages[0]
+    XCTAssertFalse(page.blank)
+    XCTAssertFalse(page.live)
+    XCTAssertTrue(page.isDrawable)
+
+    // 1. Transient failure on primary archived image marks primary failed without mutating blankness.
+    var loadState = ArtifactFrameLoadState()
+    XCTAssertFalse(loadState.setFailed(true, isComparison: false))
+    XCTAssertTrue(loadState.primaryFailed)
+    XCTAssertFalse(loadState.comparisonFailed)
+    XCTAssertTrue(loadState.hasFailure)
+
+    // Retry retries primary only; successful reload clears failure and signals recovery.
+    let retryPrimary = loadState.consumeRetry()
+    XCTAssertTrue(retryPrimary.primary)
+    XCTAssertFalse(retryPrimary.comparison)
+    XCTAssertFalse(loadState.hasFailure)
+
+    // Even if `handleNoImage` fires defensively on a drawable archived canvas, it records a retryable failure.
+    XCTAssertEqual(
+      loadState.handleNoImage(drawable: page.isDrawable, isComparison: false),
+      .recordFailure(isComparison: false))
+    XCTAssertTrue(loadState.primaryFailed)
+    XCTAssertTrue(loadState.setFailed(false, isComparison: false))
+    XCTAssertFalse(loadState.hasFailure)
+
+    // 2. Successful primary image + failed comparison image leaves primary intact and retries only comparison.
+    XCTAssertFalse(loadState.setFailed(true, isComparison: true))
+    XCTAssertFalse(loadState.primaryFailed)
+    XCTAssertTrue(loadState.comparisonFailed)
+    XCTAssertTrue(loadState.hasFailure)
+    let retryCompare = loadState.consumeRetry()
+    XCTAssertFalse(retryCompare.primary)
+    XCTAssertTrue(retryCompare.comparison)
+
+    // Inherently non-drawable comparison canvas hides only comparison without disturbing primary.
+    XCTAssertEqual(
+      loadState.handleNoImage(drawable: false, isComparison: true),
+      .hideFrame(isComparison: true))
+    XCTAssertFalse(loadState.primaryFailed)
+    XCTAssertFalse(loadState.comparisonFailed)
+  }
+
+  // MARK: - Sparse windowed pagination for large declared document counts
+
+  func testLargeWindowedPageCountUsesSparseStorageProportionalToMaterializedWindow() throws {
+    XCTAssertEqual(ArtifactPageInput.parsePageCount("2147483647"), 2_147_483_647)
+    XCTAssertEqual(ArtifactPageInput.parsePageCount("0"), 0)
+    XCTAssertEqual(ArtifactPageInput.parsePageCount("-5"), 0)
+    XCTAssertEqual(ArtifactPageInput.parsePageCount("not-a-number"), 0)
+
+    let declaredCount = 2_147_483_647
+    var pages = ArtifactPageIndex(
+      sparseCount: declaredCount,
+      services: [
+        1000: "https://iiif.example/shared",
+        1001: "https://iiif.example/mid",
+        1002: "https://iiif.example/shared",
+      ])
+    XCTAssertTrue(pages.isSparse)
+    XCTAssertEqual(pages.count, declaredCount)
+    XCTAssertEqual(pages.materializedCount, 3)
+    XCTAssertEqual(pages.service(at: 0), "")
+    XCTAssertEqual(pages.service(at: 1000), "https://iiif.example/shared")
+    XCTAssertEqual(pages.service(at: 1001), "https://iiif.example/mid")
+    XCTAssertEqual(pages.service(at: 1002), "https://iiif.example/shared")
+    XCTAssertEqual(pages.service(at: declaredCount - 1), "")
+
+    // Occurrence and reverse lookup stay proportional to the 3 materialized panes.
+    XCTAssertEqual(pages.occurrenceOf(service: "https://iiif.example/shared", atIndex: 1000), 0)
+    XCTAssertEqual(pages.occurrenceOf(service: "https://iiif.example/shared", atIndex: 1002), 1)
+    XCTAssertEqual(pages.frameIndex(ofService: "https://iiif.example/shared", occurrence: 0), 1000)
+    XCTAssertEqual(pages.frameIndex(ofService: "https://iiif.example/shared", occurrence: 1), 1002)
+
+    // Matching, navigation, and label resolution work cleanly with zero dense allocation.
+    let panes = [
+      ArtifactPaneMatcher.PaneIdentity(position: 0, serviceID: "https://iiif.example/shared", pageIndex: 1000, occurrence: nil),
+      ArtifactPaneMatcher.PaneIdentity(position: 1, serviceID: "https://iiif.example/mid", pageIndex: 1001, occurrence: nil),
+      ArtifactPaneMatcher.PaneIdentity(position: 2, serviceID: "https://iiif.example/shared", pageIndex: 1002, occurrence: nil),
+    ]
+    XCTAssertEqual(
+      ArtifactPaneMatcher.matchPane(
+        targetIndex: 1002, targetService: "https://iiif.example/shared", pages: pages, panes: panes, windowed: true),
+      2)
+    XCTAssertNil(
+      ArtifactPaneMatcher.matchPane(
+        targetIndex: 500_000, targetService: "", pages: pages, panes: panes, windowed: true))
+
+    var nav = ArtifactNavigationState(startService: "", startCanvas: 1001, savedIndex: 0)
+    let opened = try XCTUnwrap(
+      nav.resolveOpen(in: pages, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(opened.index, 1001)
+    XCTAssertTrue(opened.persist)
+
+    XCTAssertEqual(
+      pages.resolveSparseLabel(
+        at: 1001, manifestURL: "/manifest", hostPrintedPage: "", windowed: true, fetchPanes: { [] }),
+      "1002")
+    XCTAssertEqual(
+      pages.resolveSparseLabel(
+        at: declaredCount - 1, manifestURL: "/manifest", hostPrintedPage: "", windowed: true, fetchPanes: { [] }),
+      "2147483647")
+
+    // Adding a newly materialized pane updates only the sparse entry map.
+    pages.setService("https://iiif.example/late", at: 2_000_000)
+    XCTAssertEqual(pages.materializedCount, 4)
+    XCTAssertEqual(pages.service(at: 2_000_000), "https://iiif.example/late")
   }
 }

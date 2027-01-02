@@ -23,8 +23,13 @@ struct Homography {
   /// The one that takes `source`'s four points to `destination`'s, each
   /// x and y in turn: the eight unknowns' linear system (two rows a
   /// point), solved by Gaussian elimination with partial pivoting. Nil
-  /// where three of the points are on one line.
-  init?(from source: [Double], to destination: [Double]) {
+  /// where three of the points are on one line or a projection pole hits
+  /// the registration quadrilateral or optional `domain` rectangle.
+  init?(
+    from source: [Double],
+    to destination: [Double],
+    domain: (minX: Double, minY: Double, maxX: Double, maxY: Double)? = nil
+  ) {
     guard source.count == 8, destination.count == 8 else { return nil }
     var rows: [[Double]] = []
     for corner in 0..<4 {
@@ -32,6 +37,7 @@ struct Homography {
       let y = source[2 * corner + 1]
       let u = destination[2 * corner]
       let v = destination[2 * corner + 1]
+      guard x.isFinite, y.isFinite, u.isFinite, v.isFinite else { return nil }
       rows.append([x, y, 1, 0, 0, 0, -u * x, -u * y, u])
       rows.append([0, 0, 0, x, y, 1, -v * x, -v * y, v])
     }
@@ -57,20 +63,106 @@ struct Homography {
       guard coefficient.isFinite else { return nil }
       solved.append(coefficient)
     }
-    // Crossed corners can solve all eight equations but put a projection
-    // pole inside the page. The affine denominator must keep its sign.
-    var positive: Bool?
+    let candidate = Homography(values: solved + [1])
+    var checkPoints: [(Double, Double)] = []
+    checkPoints.reserveCapacity(domain == nil ? 4 : 8)
     for corner in 0..<4 {
-      let w = solved[6] * source[2 * corner] + solved[7] * source[2 * corner + 1] + 1
-      guard w.isFinite, abs(w) > Self.singular else { return nil }
-      if let positive, positive != (w > 0) { return nil }
-      positive = w > 0
+      checkPoints.append((source[2 * corner], source[2 * corner + 1]))
     }
-    values = solved + [1]
+    if let domain {
+      guard domain.minX.isFinite, domain.minY.isFinite,
+        domain.maxX.isFinite, domain.maxY.isFinite,
+        domain.maxX >= domain.minX, domain.maxY >= domain.minY
+      else { return nil }
+      checkPoints.append((domain.minX, domain.minY))
+      checkPoints.append((domain.maxX, domain.minY))
+      checkPoints.append((domain.maxX, domain.maxY))
+      checkPoints.append((domain.minX, domain.maxY))
+    }
+    guard candidate.isValid(over: checkPoints) else { return nil }
+    values = candidate.values
   }
 
   /// Below this a pivot is no pivot: the points do not span the plane.
   private static let singular = 1e-12
+
+  /// Minimum safe projective denominator magnitude to keep points bounded
+  /// away from the horizon pole.
+  static let minDenominator = 1e-6
+
+  /// Evaluates the projective denominator `g·x + h·y + 1` at `(x, y)`.
+  func denominator(x: Double, y: Double) -> Double {
+    values[6] * x + values[7] * y + values[8]
+  }
+
+  /// Whether the affine denominator keeps a single sign and stays strictly
+  /// above `minDenominator` at every vertex of `points` (and therefore across
+  /// their entire convex hull).
+  func isValid(over points: [(Double, Double)]) -> Bool {
+    guard values.count == 9, !points.isEmpty else { return false }
+    var positive: Bool?
+    for (x, y) in points {
+      guard x.isFinite, y.isFinite else { return false }
+      let w = denominator(x: x, y: y)
+      guard w.isFinite, abs(w) > Self.minDenominator else { return false }
+      let isPos = w > 0
+      if let positive, positive != isPos { return false }
+      positive = isPos
+    }
+    return true
+  }
+
+  /// Whether the projective transform has no pole anywhere on the closed
+  /// rectangle `[minX, maxX] × [minY, maxY]`.
+  func isValid(overRect minX: Double, _ minY: Double, _ maxX: Double, _ maxY: Double) -> Bool {
+    guard minX.isFinite, minY.isFinite, maxX.isFinite, maxY.isFinite,
+      maxX >= minX, maxY >= minY
+    else { return false }
+    return isValid(over: [(minX, minY), (maxX, minY), (maxX, maxY), (minX, maxY)])
+  }
+
+  /// Whether the projective transform has no pole anywhere on the full scan
+  /// domain `[0, width] × [0, height]`.
+  func isValid(overScanWidth width: Double, height: Double) -> Bool {
+    guard width.isFinite, height.isFinite, width > 0, height > 0 else { return false }
+    return isValid(overRect: 0, 0, width, height)
+  }
+
+  /// Failable projective mapping returning `nil` for non-finite inputs,
+  /// near-zero denominators, or non-finite projected coordinates.
+  func tryApply(x: Double, y: Double) -> (x: Double, y: Double)? {
+    guard values.count == 9, x.isFinite, y.isFinite else { return nil }
+    let w = values[6] * x + values[7] * y + values[8]
+    guard w.isFinite, abs(w) > Self.minDenominator else { return nil }
+    let ox = (values[0] * x + values[1] * y + values[2]) / w
+    let oy = (values[3] * x + values[4] * y + values[5]) / w
+    guard ox.isFinite, oy.isFinite else { return nil }
+    return (ox, oy)
+  }
+
+  /// Projects all four corners of `[0, width] × [0, height]` after validating
+  /// denominator sign and magnitude across the full scan domain; returns `nil`
+  /// if any pole lies on the scan or the projected bounds are non-finite.
+  func projectedBounds(
+    width: Double, height: Double
+  ) -> (left: Double, top: Double, right: Double, bottom: Double)? {
+    guard isValid(overScanWidth: width, height: height) else { return nil }
+    var left = Double.infinity
+    var top = Double.infinity
+    var right = -Double.infinity
+    var bottom = -Double.infinity
+    for (x, y) in [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)] {
+      guard let point = tryApply(x: x, y: y) else { return nil }
+      if point.x < left { left = point.x }
+      if point.y < top { top = point.y }
+      if point.x > right { right = point.x }
+      if point.y > bottom { bottom = point.y }
+    }
+    guard left.isFinite, top.isFinite, right.isFinite, bottom.isFinite,
+      right > left, bottom > top
+    else { return nil }
+    return (left: left, top: top, right: right, bottom: bottom)
+  }
 
   /// Where it takes a point.
   func apply(x: Double, y: Double) -> (x: Double, y: Double) {

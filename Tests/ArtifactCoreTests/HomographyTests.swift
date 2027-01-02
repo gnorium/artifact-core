@@ -39,4 +39,43 @@ final class HomographyTests: XCTestCase {
   func testThreeCornersOnOneLineHaveNoHomography() {
     XCTAssertNil(Homography(from: [0, 0, 1, 1, 2, 2, 0, 5], to: Self.destination))
   }
+
+  func testDomainValidationRejectsProjectionPoleOnScanEdgeAndInsideScan() throws {
+    let square: [Double] = [0, 0, 1024, 0, 1024, 1024, 0, 1024]
+
+    // Trapezoid whose denominator is w(x, y) = 1 - y / 1024: positive on all four
+    // registration corners (y in [0, 512]) but zero along the scan bottom edge y = 1024.
+    let edgePoleQuad: [Double] = [0, 0, 1024, 0, 768, 512, 256, 512]
+    XCTAssertNil(
+      Homography(from: edgePoleQuad, to: square, domain: (minX: 0, minY: 0, maxX: 1024, maxY: 1024)))
+    let unconstrainedEdge = try XCTUnwrap(Homography(from: edgePoleQuad, to: square))
+    XCTAssertFalse(unconstrainedEdge.isValid(overScanWidth: 1024, height: 1024))
+    XCTAssertNil(unconstrainedEdge.tryApply(x: 0, y: 1024))
+    XCTAssertNil(unconstrainedEdge.projectedBounds(width: 1024, height: 1024))
+
+    // SyncTransform also rejects a registration quad whose inverse hits a pole on the scan edge.
+    XCTAssertNil(
+      OverlayRegistration.SyncTransform(
+        textBlock: [0, 0, 512, 512],
+        scanZone: [0, 0, 1000, 0, 750, 500, 250, 500],
+        scanSize: (1024, 1024)))
+
+    // Pole strictly inside the surrounding scan (y = 800 on a 1024x1024 scan, sign flips at y = 1024).
+    let interiorPoleQuad: [Double] = [0, 0, 1024, 0, 768, 400, 256, 400]
+    XCTAssertNil(
+      Homography(from: interiorPoleQuad, to: square, domain: (minX: 0, minY: 0, maxX: 1024, maxY: 1024)))
+    let unconstrainedInterior = try XCTUnwrap(Homography(from: interiorPoleQuad, to: square))
+    XCTAssertFalse(unconstrainedInterior.isValid(overScanWidth: 1024, height: 1024))
+    XCTAssertNil(unconstrainedInterior.projectedBounds(width: 1024, height: 1024))
+
+    // Valid mild keystone remains accepted across the entire 1024x1024 scan.
+    let mildKeystone: [Double] = [60, 40, 964, 50, 984, 980, 40, 970]
+    let valid = try XCTUnwrap(
+      Homography(from: mildKeystone, to: [0, 0, 800, 0, 800, 1000, 0, 1000], domain: (0, 0, 1024, 1024)))
+    XCTAssertTrue(valid.isValid(overScanWidth: 1024, height: 1024))
+    let bounds = try XCTUnwrap(valid.projectedBounds(width: 1024, height: 1024))
+    XCTAssertTrue(bounds.left.isFinite && bounds.top.isFinite && bounds.right.isFinite && bounds.bottom.isFinite)
+    XCTAssertGreaterThan(bounds.right, bounds.left)
+    XCTAssertGreaterThan(bounds.bottom, bounds.top)
+  }
 }

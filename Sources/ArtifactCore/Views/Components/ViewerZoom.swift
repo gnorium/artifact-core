@@ -25,13 +25,57 @@ public enum ViewerZoom {
   /// page's width and height, and its zoom over its fit—so two views of
   /// one page, the image and its text, show the same part of it, each by
   /// its own fit.
-  struct Region {
+  struct Region: Sendable {
     let centerX: Double
     let centerY: Double
     let scale: Double
     /// The most its zoom over its fit can be (the image's actual size
     /// over its fit), which the text mirrors while matched.
     let maxScale: Double
+  }
+
+  /// A pre-transition viewport region tagged with its frame identity and
+  /// explicit gesture revision so newer reader gestures invalidate stale
+  /// transition snapshots before settlement.
+  struct CapturedRegion: Sendable {
+    let frameID: Int32
+    let gestureRevision: Int
+    let region: Region
+
+    func isValid(forFrameID currentFrameID: Int32, gestureRevision currentRevision: Int) -> Bool {
+      frameID == currentFrameID && gestureRevision == currentRevision
+    }
+  }
+
+  /// A detached text pane's normalized viewport center `(centerX, centerY)`
+  /// for a specific leaf (`layerID`), preserved across passive container
+  /// resizes (full -> half -> full) without entering gesture sync.
+  struct DetachedPageCenter: Sendable {
+    let layerID: Int32
+    var centerX: Double
+    var centerY: Double
+
+    static func capture(
+      layerID: Int32,
+      offset: (x: Double, y: Double),
+      extent: (width: Double, height: Double),
+      screen: (x: Double, y: Double),
+      inset: (x: Double, y: Double),
+      viewport: (width: Double, height: Double)
+    ) -> DetachedPageCenter? {
+      guard extent.width > 0, extent.height > 0,
+        screen.x > 0, screen.y > 0,
+        viewport.width > 0, viewport.height > 0
+      else { return nil }
+      let axisX = PageAxis(
+        offset: offset.x, extent: extent.width, screenScale: screen.x,
+        inset: inset.x, viewport: viewport.width)
+      let axisY = PageAxis(
+        offset: offset.y, extent: extent.height, screenScale: screen.y,
+        inset: inset.y, viewport: viewport.height)
+      guard axisX.center.isFinite, axisY.center.isFinite else { return nil }
+      return DetachedPageCenter(layerID: layerID, centerX: axisX.center, centerY: axisY.center)
+    }
   }
   /// Only one pane can lead a pending match. A layout pass can request a
   /// refresh, but must leave an already queued reader gesture in charge.
@@ -205,13 +249,22 @@ public enum ViewerZoom {
   static func pageScroll(
     fits: Bool, previous: (x: Double, y: Double), current: (x: Double, y: Double),
     offset: (x: Double, y: Double)?, screen: (x: Double, y: Double),
-    anchor: (x: Double, y: Double)?, point: (Double, Double)?, zoom: Double
+    anchor: (x: Double, y: Double)?, point: (Double, Double)?, zoom: Double,
+    restoreCenter: (x: Double, y: Double)? = nil,
+    axes: (x: PageAxis, y: PageAxis)? = nil
   ) -> (x: Double, y: Double) {
     if fits { return (0, 0) }
-    guard let offset, let anchor, let point else { return previous }
-    return (
-      current.x + (offset.x - anchor.x) / screen.x + point.0 * zoom,
-      current.y + (offset.y - anchor.y) / screen.y + point.1 * zoom)
+    if let offset, let anchor, let point {
+      return (
+        current.x + (offset.x - anchor.x) / screen.x + point.0 * zoom,
+        current.y + (offset.y - anchor.y) / screen.y + point.1 * zoom)
+    }
+    if let restoreCenter, let axes, restoreCenter.x.isFinite, restoreCenter.y.isFinite {
+      return (
+        axes.x.scroll(to: restoreCenter.x, current: current.x),
+        axes.y.scroll(to: restoreCenter.y, current: current.y))
+    }
+    return previous
   }
 
   static func textScaleFactor(
@@ -243,6 +296,36 @@ public enum ViewerZoom {
     (value * 64).rounded(.down) / 64
   }
 
+  /// `value` (CSS pixels) rounded up to layout's own 1/64th-pixel unit so a
+  /// protective inline-start reserve never falls short of a negative-margin
+  /// overhang.
+  public static func layoutCeil(_ value: Double) -> Double {
+    (value * 64).rounded(.up) / 64
+  }
+
+  /// Minimum `margin-inline-start` on a scaled page wrapper so any child
+  /// protruding `leftOverhang` unscaled CSS pixels left of the layer's border
+  /// edge remains at `x >= 0` inside an LTR scrollport.
+  public static func scaleBoxMinMarginX(leftOverhang: Double, zoom: Double) -> Double {
+    guard leftOverhang.isFinite, zoom.isFinite, leftOverhang > 0, zoom > 0 else { return 0 }
+    return layoutCeil(max(0, leftOverhang * zoom - 1e-9))
+  }
+
+  /// Horizontal margin (`margin-inline-start`) for a scaled page wrapper,
+  /// honoring `minMarginX` so negative-inline-start overhang never clips at
+  /// `x < 0` when the page overflows its pane or centers tightly within it.
+  public static func scaleBoxHorizontalMargin(
+    scaleBoxWidth: Double, centerWidth: Double, minMarginX: Double, desired: Double? = nil
+  ) -> Double {
+    let floorX = minMarginX.isFinite && minMarginX > 0 ? minMarginX : 0
+    guard scaleBoxWidth + floorX <= centerWidth else { return floorX }
+    let maxMargin = max(floorX, centerWidth - scaleBoxWidth)
+    if let desired, desired.isFinite {
+      return layoutFloor(max(floorX, min(maxMargin, desired)))
+    }
+    return layoutFloor(max(floorX, (centerWidth - scaleBoxWidth) / 2))
+  }
+
   /// A wheel's travel counted in one event, at most, so a mouse wheel's
   /// notch is not too fast.
   public static let wheelTravel = 40.0
@@ -266,6 +349,19 @@ public enum ViewerZoom {
   /// travel (`deltaY`), capped.
   public static func wheelFactor(_ deltaY: Double) -> Double {
     1.0 - max(-wheelTravel, min(wheelTravel, deltaY)) * wheelStep
+  }
+
+  /// Returns the multiplicative zoom factor for a wheel event, or `nil` when
+  /// the normalized vertical delta is zero or non-finite (for example, a
+  /// horizontal-only trackpad gesture) so callers neither prevent default nor
+  /// disturb stored zoom preferences.
+  public static func wheelZoomFactor(
+    deltaY: Double, deltaMode: Int, viewportHeight: Double = 0
+  ) -> Double? {
+    guard deltaY.isFinite else { return nil }
+    let delta = normalizedWheelDelta(deltaY, deltaMode: deltaMode, viewportHeight: viewportHeight)
+    guard delta.isFinite, delta != 0 else { return nil }
+    return wheelFactor(delta)
   }
 
   /// Converts a client-space pointer coordinate into an element's CSS layout
@@ -351,6 +447,9 @@ public enum ViewerZoom {
     /// Where the image's top left stands in the surface.
     public var panX = 0.0
     public var panY = 0.0
+    /// Monotonic counter incremented on explicit reader gestures and fresh
+    /// page layouts, never on passive container resizes or edge clamps.
+    public private(set) var gestureRevision = 0
 
     public init() {}
 
@@ -442,10 +541,18 @@ public enum ViewerZoom {
       }
     }
 
+    /// Captures the reader's desired region paired with `frameID` and the
+    /// surface's current `gestureRevision`.
+    func captureRegion(frameID: Int32 = 0) -> CapturedRegion? {
+      guard let region = desiredRegion else { return nil }
+      return CapturedRegion(frameID: frameID, gestureRevision: gestureRevision, region: region)
+    }
+
     /// The image at `region`: its zoom over its fit, clamped, the point at
     /// its middle.
     mutating func show(region: Region) {
       guard frameWidth > 0, frameHeight > 0 else { return }
+      gestureRevision &+= 1
       let targetScale = region.scale.isFinite && region.scale > 1.0 + 1e-9 ? region.scale : nil
       desiredScale = targetScale
       if targetScale != nil {
@@ -464,6 +571,26 @@ public enum ViewerZoom {
       clampPan()
     }
 
+    /// Moves the surface directly to a normalized center `(centerX, centerY)`
+    /// and absolute zoom `value` (used when handing off from an overlay).
+    mutating func setSpot(centerX: Double, centerY: Double, zoom value: Double) {
+      guard frameWidth > 0, frameHeight > 0, minZoom > 0, value.isFinite, value > 0 else { return }
+      gestureRevision &+= 1
+      zoom = clamped(value)
+      atFit = isFit(zoom)
+      desiredScale = atFit ? nil : zoom / minZoom
+      if desiredScale != nil, centerX.isFinite, centerY.isFinite {
+        desiredCenterX = centerX
+        desiredCenterY = centerY
+      } else {
+        desiredCenterX = nil
+        desiredCenterY = nil
+      }
+      panX = viewportWidth / 2 - centerX * frameWidth * zoom
+      panY = viewportHeight / 2 - centerY * frameHeight * zoom
+      clampPan()
+    }
+
     /// Laid out afresh in a viewport of this size, whose fit is `fit`: at
     /// `start` times the fit (a zoom over the fit, as `scale` gives it;
     /// clamped to the fit and the actual size) where given, else at the
@@ -473,6 +600,7 @@ public enum ViewerZoom {
     public mutating func lay(
       viewportWidth width: Double, viewportHeight height: Double, fit: Double, scale start: Double? = nil
     ) {
+      gestureRevision &+= 1
       viewportWidth = width
       viewportHeight = height
       minZoom = fit
@@ -607,9 +735,33 @@ public enum ViewerZoom {
       clampPan()
     }
 
+    /// Refits the surface for a container transition using a frame- and
+    /// gesture-revision-tagged capture. When the capture is stale (a newer
+    /// reader gesture occurred or the frame changed), discards it and resizes
+    /// against the live surface state so explicit zoom-to-fit or pan gestures
+    /// during the transition are never overwritten.
+    mutating func refitPreservingCapture(
+      _ captured: CapturedRegion?, frameID: Int32 = 0,
+      viewportWidth width: Double, viewportHeight height: Double, fit: Double,
+      fallbackScale: Double? = nil
+    ) {
+      if let captured, captured.isValid(forFrameID: frameID, gestureRevision: gestureRevision) {
+        refitPreservingRegion(
+          captured.region, viewportWidth: width, viewportHeight: height, fit: fit, fallbackScale: fallbackScale)
+        return
+      }
+      if frameWidth > 0, frameHeight > 0, viewportWidth > 0, viewportHeight > 0 {
+        resize(viewportWidth: width, viewportHeight: height, fit: fit)
+      } else {
+        lay(viewportWidth: width, viewportHeight: height, fit: fit, scale: fallbackScale)
+      }
+    }
+
     /// `value`, clamped to the fit and the actual size, about a point of
     /// the viewport (which stays where it is under the pointer).
     public mutating func zoom(to value: Double, aboutX cx: Double, y cy: Double) {
+      guard value.isFinite, value > 0 else { return }
+      gestureRevision &+= 1
       var newZoom = clamped(value)
       let span = max(frameWidth, frameHeight)
       if value <= zoom, span > 0, span * (newZoom - minZoom) < 1.0 {
@@ -645,6 +797,8 @@ public enum ViewerZoom {
     public mutating func pinch(
       to value: Double, contentX: Double, contentY: Double, toX newCX: Double, y newCY: Double
     ) {
+      guard value.isFinite, value > 0 else { return }
+      gestureRevision &+= 1
       var newZoom = clamped(value)
       let span = max(frameWidth, frameHeight)
       if value < zoom, span > 0, span * (newZoom - minZoom) < 1.0 {
@@ -683,6 +837,7 @@ public enum ViewerZoom {
     /// reveal gesture, clamping to bounds and updating preserved focus center
     /// on pannable axes.
     public mutating func pan(toX x: Double, y: Double) {
+      gestureRevision &+= 1
       panX = x
       panY = y
       clampPan()
@@ -774,13 +929,14 @@ public enum ViewerZoom {
           .wheel,
           { [self] e in
             guard takes() else { return }
-            e.preventDefault()
             let box = element.getBoundingClientRect()
+            guard let factor = ViewerZoom.wheelZoomFactor(
+              deltaY: e.deltaY, deltaMode: e.deltaMode, viewportHeight: box?.height ?? 0)
+            else { return }
+            e.preventDefault()
             let pt = ViewerZoom.localPoint(
               clientX: e.clientX, clientY: e.clientY, element: element, box: box)
-            let delta = ViewerZoom.normalizedWheelDelta(
-              e.deltaY, deltaMode: e.deltaMode, viewportHeight: box?.height ?? 0)
-            zoomTo(current() * ViewerZoom.wheelFactor(delta), pt.x, pt.y)
+            zoomTo(current() * factor, pt.x, pt.y)
           }, capture: false, passive: false)
 
         // Safari's trackpad pinch: WebKit's gesture events, not the ctrl+wheel
@@ -836,4 +992,6 @@ public enum ViewerZoom {
 
 #if SERVER
   extension ViewerZoom.Region: Equatable {}
+  extension ViewerZoom.CapturedRegion: Equatable {}
+  extension ViewerZoom.DetachedPageCenter: Equatable {}
 #endif

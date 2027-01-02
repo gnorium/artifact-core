@@ -491,13 +491,8 @@ enum OverlayRegistration {
     for id in ids {
       guard let zoneIndex = table.value(for: id) else { continue }
       let zone = zones[zoneIndex]
-      let zh = zone.box[3] - zone.box[1]
       if let lineIndex = lines.indices.first(where: { i in
-        guard lines[i] == zone.line else { return false }
-        let bh = boxes[i][3] - boxes[i][1]
-        let shorter = min(bh, zh)
-        let taller = max(bh, zh)
-        return shorter > 0 && taller <= 1.5 * shorter
+        lines[i] == zone.line && compatibleCrossAxis(boxes[i], zone.box, vertical: false)
       }) {
         let box = boxes[lineIndex]
         boxes[lineIndex] = [
@@ -571,8 +566,6 @@ enum OverlayRegistration {
     for id in ids {
       guard let zoneIndex = table.value(for: id) else { continue }
       let zone = zones[zoneIndex]
-      let cross = vertical ? 0 : 1
-      let zh = zone.box[cross + 2] - zone.box[cross]
       let lineOrdinal: Int
       if let existingLine = seenLines.firstIndex(of: zone.line) {
         lineOrdinal = existingLine
@@ -581,11 +574,8 @@ enum OverlayRegistration {
         seenLines.append(zone.line)
       }
       if let fragIndex = fragments.indices.first(where: { i in
-        guard fragments[i].line == zone.line && fragments[i].block == zone.block else { return false }
-        let bh = fragments[i].box[cross + 2] - fragments[i].box[cross]
-        let shorter = min(bh, zh)
-        let taller = max(bh, zh)
-        return shorter > 0 && taller <= 1.5 * shorter
+        fragments[i].line == zone.line && fragments[i].block == zone.block
+          && compatibleCrossAxis(fragments[i].box, zone.box, vertical: vertical)
       }) {
         let box = fragments[fragIndex].box
         fragments[fragIndex].box = [
@@ -915,22 +905,22 @@ enum OverlayRegistration {
         textBlock[2], textBlock[3],
         textBlock[0], textBlock[3],
       ]
-      guard let forward = Homography(from: textCorners, to: scanCorners),
-        let inverse = Homography(from: scanCorners, to: textCorners)
+      guard
+        let forward = Homography(
+          from: textCorners,
+          to: scanCorners,
+          domain: (minX: textBlock[0], minY: textBlock[1], maxX: textBlock[2], maxY: textBlock[3])),
+        let inverse = Homography(
+          from: scanCorners,
+          to: textCorners,
+          domain: (minX: 0, minY: 0, maxX: scanSize.width, maxY: scanSize.height))
       else { return nil }
       self.textToScan = forward
       self.scanToText = inverse
     }
 
     private static func map(_ h: Homography, x: Double, y: Double) -> (x: Double, y: Double)? {
-      guard x.isFinite, y.isFinite else { return nil }
-      let v = h.values
-      let w = v[6] * x + v[7] * y + v[8]
-      guard w.isFinite, abs(w) > 1e-6 else { return nil }
-      let ox = (v[0] * x + v[1] * y + v[2]) / w
-      let oy = (v[3] * x + v[4] * y + v[5]) / w
-      guard ox.isFinite, oy.isFinite else { return nil }
-      return (ox, oy)
+      h.tryApply(x: x, y: y)
     }
 
     /// Analytical horizontal Jacobian norm `||∂(textToScan)/∂x||` at unzoomed
@@ -970,18 +960,35 @@ enum OverlayRegistration {
   // MARK: - Logical-axis projection, vertical scan rows & partitioned highlight bands
 
   /// A row of the scan's structure laid in the shown layer's own pixels: its
-  /// box, its lines' laid corners, and its sorted word boxes.
+  /// box, its lines' laid corners, its sorted word boxes, and optionally its
+  /// transformed baseline endpoints `[x0, y0, x1, y1]` retained until its
+  /// owning group's writing axis is known.
   struct ScanRow {
     var box: StructureRow
     var lines: [[Double]]
     var words: [StructureRow] = []
+    var baselineEndpoints: [Double] = []
+  }
+
+  /// Projects transformed baseline endpoints `[x0, y0, x1, y1]` onto the scalar
+  /// block coordinate for `axis`: mean X for vertical axes, mean Y for
+  /// horizontal axes; `nil` unless four finite coordinates are present.
+  static func projectBaseline(_ endpoints: [Double], axis: InkExtent.WritingAxis) -> Double? {
+    guard endpoints.count == 4,
+      endpoints[0].isFinite, endpoints[1].isFinite,
+      endpoints[2].isFinite, endpoints[3].isFinite
+    else { return nil }
+    return axis.isVertical
+      ? (endpoints[0] + endpoints[2]) / 2
+      : (endpoints[1] + endpoints[3]) / 2
   }
 
   /// Groups laid scan lines into reading-order rows (horizontal) or columns
   /// (`vertical-rl` / `vertical-lr`), partitioned once in `O(N)` by
   /// `box.scanBlock` when `scanBlock >= 0` so multi-column rows never merge
-  /// across column gutters. Sorts word boxes along the
-  /// inline axis (X for horizontal, Y for vertical).
+  /// across column gutters. Projects any retained `baselineEndpoints` onto
+  /// `axis` before merging and sorts word boxes along the inline axis
+  /// (X for horizontal, Y for vertical).
   static func scanRows(_ lines: [ScanRow], axis: InkExtent.WritingAxis = .horizontalLTR) -> [ScanRow] {
     var budget = ComparisonBudget(limit: Int.max)
     return scanRowsChecked(lines, axis: axis, budget: &budget) ?? []
@@ -992,7 +999,12 @@ enum OverlayRegistration {
   ) -> [ScanRow]? {
     guard budget.charge(lines.count) else { return nil }
     var byPartition: [Int: [ScanRow]] = [:]
-    for line in lines {
+    for var line in lines {
+      if let projected = projectBaseline(line.baselineEndpoints, axis: axis) {
+        line.box.baseline = projected
+      } else if axis.isVertical && line.box.baseline == nil {
+        line.box.baseline = (line.box.left + line.box.right) / 2
+      }
       byPartition[line.box.scanBlock, default: []].append(line)
     }
     let partitionCount = byPartition.count
@@ -1039,9 +1051,17 @@ enum OverlayRegistration {
         }
         if merges {
           let last = rows[rows.count - 1]
-          rows[rows.count - 1].box = last.box.joined(line.box)
+          let joinedBox = last.box.joined(line.box)
+          rows[rows.count - 1].box = joinedBox
           rows[rows.count - 1].lines += line.lines
           rows[rows.count - 1].words += line.words
+          if !line.baselineEndpoints.isEmpty {
+            if last.baselineEndpoints.isEmpty
+              || (joinedBox.baseline == line.box.baseline && joinedBox.baseline != last.box.baseline)
+            {
+              rows[rows.count - 1].baselineEndpoints = line.baselineEndpoints
+            }
+          }
           if axis.isVertical {
             rows[rows.count - 1].words.sort { $0.top < $1.top }
           } else if axis.isHorizontalRTL {
@@ -1065,22 +1085,66 @@ enum OverlayRegistration {
   /// - `.verticalLR`: `inline = Y`, `block = X` (columns progress left-to-right).
   /// - `.verticalRL`: `inline = Y`, `block = -X` (columns progress right-to-left).
   static func logicalRow(_ row: StructureRow, axis: InkExtent.WritingAxis) -> StructureRow {
+    let finiteBaseline = row.baseline.flatMap { $0.isFinite ? $0 : nil }
     switch axis {
     case .horizontalLTR, .horizontalRTL:
+      if row.baseline != finiteBaseline {
+        var sanitized = row
+        sanitized.baseline = finiteBaseline
+        return sanitized
+      }
       return row
     case .verticalLR:
-      let colBase = row.baseline ?? ((row.left + row.right) / 2)
+      let colBase = finiteBaseline ?? ((row.left + row.right) / 2)
       return StructureRow(
         left: row.top, top: row.left, right: row.bottom, bottom: row.right,
         alignment: row.alignment, em: row.em, block: row.block,
         baseline: colBase, baselineEm: row.baselineEm, scanBlock: row.scanBlock)
     case .verticalRL:
-      let colBase = row.baseline ?? ((row.left + row.right) / 2)
+      let colBase = finiteBaseline ?? ((row.left + row.right) / 2)
       return StructureRow(
         left: row.top, top: -row.right, right: row.bottom, bottom: -row.left,
         alignment: row.alignment, em: row.em, block: row.block,
         baseline: -colBase, baselineEm: row.baselineEm, scanBlock: row.scanBlock)
     }
+  }
+
+  /// Projects a physical `StructureRow` with retained transformed baseline
+  /// endpoints `[x0, y0, x1, y1]` onto `axis`, ensuring mixed-axis marginal
+  /// notes project their baselines on their own block axis rather than the
+  /// surrounding page's axis.
+  static func logicalRow(
+    _ row: StructureRow, baselineEndpoints: [Double], axis: InkExtent.WritingAxis
+  ) -> StructureRow {
+    var projected = row
+    if let scalar = projectBaseline(baselineEndpoints, axis: axis) {
+      projected.baseline = scalar
+    }
+    return logicalRow(projected, axis: axis)
+  }
+
+  /// Projects a `ScanRow` onto `axis`, re-projecting retained baseline endpoints
+  /// when present.
+  static func logicalRow(_ scanRow: ScanRow, axis: InkExtent.WritingAxis) -> StructureRow {
+    logicalRow(scanRow.box, baselineEndpoints: scanRow.baselineEndpoints, axis: axis)
+  }
+
+  /// Shifts a `ScanRow` by `(shift.x, shift.y)` in physical layer coordinates
+  /// and projects it (with its retained baseline endpoints) onto `axis`.
+  static func logicalRow(
+    _ scanRow: ScanRow, shiftedBy shift: (x: Double, y: Double), axis: InkExtent.WritingAxis
+  ) -> StructureRow {
+    var shifted = scanRow.box
+    shifted.left -= shift.x
+    shifted.top -= shift.y
+    shifted.right -= shift.x
+    shifted.bottom -= shift.y
+    if let scalar = projectBaseline(scanRow.baselineEndpoints, axis: axis) {
+      shifted.baseline = scalar - (axis.isVertical ? shift.x : shift.y)
+    } else if let existing = shifted.baseline, existing.isFinite {
+      shifted.baseline = existing - (axis.isVertical ? shift.x : shift.y)
+    }
+    return logicalRow(shifted, axis: axis)
   }
 
   /// Computes physical `(dx, dy)` registration shifts and row matches across
@@ -1118,11 +1182,58 @@ enum OverlayRegistration {
     return edgeShift(matches, edition: logicalEdition, scan: logicalScan)
   }
 
+  /// Whether two boxes on the same physical block and line have compatible
+  /// cross-axis spans (vertical Y in horizontal text; horizontal X in vertical
+  /// text) so they merge into one visual highlight band.
+  ///
+  /// - Requires genuine cross-axis overlap (`overlap > shorter / 2`).
+  /// - Always merges boxes within the 1.5 cross-axis ratio.
+  /// - When one fragment is taller/wider than a sibling on the same line or
+  ///   column (e.g. capital `P` or tall ascender `ſ`/`f` paired with lowercase
+  ///   `e`, or vertical CJK wide `一` paired with narrow `丨`), merges them when
+  ///   the shorter box sits inside the taller box's cross-axis span
+  ///   (`overlap >= 0.8 * shorter`) without looking like a multi-line or
+  ///   multi-column dropped initial:
+  ///   - Centered containment (`|bigMid - smallMid| < 0.22 * taller`): handles
+  ///     vertical wide+narrow CJK glyphs, ascender+descender glyphs, and
+  ///     mid-line marks while separating asymmetric two-column drop caps.
+  ///   - Horizontal baseline seating (`hiOverhang <= 0.75 * shorter` and
+  ///     `taller <= 3.0 * shorter`): merges capitals/ascenders/descenders on
+  ///     one baseline while keeping two-line dropped initials hanging over the
+  ///     line below separated.
+  static func compatibleCrossAxis(_ a: [Double], _ b: [Double], vertical: Bool) -> Bool {
+    guard a.count == 4, b.count == 4 else { return false }
+    let crossLo = vertical ? 0 : 1
+    let crossHi = crossLo + 2
+    let aLo = a[crossLo], aHi = a[crossHi], bLo = b[crossLo], bHi = b[crossHi]
+    let aSpan = aHi - aLo
+    let bSpan = bHi - bLo
+    let shorter = min(aSpan, bSpan)
+    let taller = max(aSpan, bSpan)
+    guard shorter > 0 else { return false }
+    let overlap = min(aHi, bHi) - max(aLo, bLo)
+    guard overlap > shorter / 2 else { return false }
+    if taller <= 1.5 * shorter { return true }
+    guard overlap >= 0.8 * shorter else { return false }
+    let bigLo = aSpan >= bSpan ? aLo : bLo
+    let bigHi = aSpan >= bSpan ? aHi : bHi
+    let smallLo = aSpan >= bSpan ? bLo : aLo
+    let smallHi = aSpan >= bSpan ? bHi : aHi
+    let bigMid = (bigLo + bigHi) / 2
+    let smallMid = (smallLo + smallHi) / 2
+    if abs(bigMid - smallMid) < 0.22 * taller { return true }
+    if !vertical {
+      let hiOverhang = max(0, bigHi - smallHi)
+      return hiOverhang <= 0.75 * shorter && taller <= 3.0 * shorter
+    }
+    return false
+  }
+
   /// Word boxes merged into per-line (horizontal) or per-column (vertical)
   /// highlight bands, strictly partitioned by physical `block` AND physical
-  /// `line`, requiring compatible cross-axis extents (within the 1.5 ratio
-  /// matching `wordFragments`) and sufficient cross-axis overlap so dropped
-  /// initials and other deliberately separated fragments never recombine.
+  /// `line`, requiring compatible cross-axis spans (`compatibleCrossAxis`) so
+  /// same-line tall/short letter fragments stay together while dropped initials
+  /// and distinct lines stay separate.
   static func lineBands(_ items: [(block: Int, line: Int, box: [Double])], vertical: Bool = false) -> [[Double]] {
     let valid = items.filter {
       $0.box.count == 4 && $0.box[0].isFinite && $0.box[1].isFinite && $0.box[2].isFinite && $0.box[3].isFinite
@@ -1138,21 +1249,12 @@ enum OverlayRegistration {
       }
       return vertical ? (a.box[1] < b.box[1]) : (a.box[0] < b.box[0])
     }
-    let crossLo = vertical ? 0 : 1
-    let crossHi = crossLo + 2
     var bands: [(block: Int, line: Int, box: [Double])] = []
     for item in sorted {
       let box = item.box
-      let boxExtent = box[crossHi] - box[crossLo]
       let found = bands.firstIndex { existing in
-        guard existing.block == item.block && existing.line == item.line else { return false }
-        let band = existing.box
-        let bandExtent = band[crossHi] - band[crossLo]
-        let shorter = min(bandExtent, boxExtent)
-        let taller = max(bandExtent, boxExtent)
-        guard shorter > 0 && taller <= 1.5 * shorter else { return false }
-        let overlap = min(band[crossHi], box[crossHi]) - max(band[crossLo], box[crossLo])
-        return overlap > shorter / 2
+        existing.block == item.block && existing.line == item.line
+          && compatibleCrossAxis(existing.box, box, vertical: vertical)
       }
       if let index = found {
         let band = bands[index].box

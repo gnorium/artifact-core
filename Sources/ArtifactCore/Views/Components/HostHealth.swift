@@ -1,3 +1,5 @@
+import EmbeddedSwiftUtilities
+
 #if CLIENT
   import WebAPIs
 #else
@@ -85,6 +87,19 @@ final class HostHealth: @unchecked Sendable {
     case failed(after: Double)
   }
 
+  /// Token representing a single in-flight request's health reservation,
+  /// ensuring timeout, cancellation, and late settlement callbacks release
+  /// `inflight` and probe ownership strictly once.
+  struct RequestReservation: Sendable, Equatable {
+    let id: Int
+    let kind: Kind
+    let probe: Bool
+    let suspect: Bool
+    let startedAt: Double
+    let timeoutMs: Double
+    let deadline: Double
+  }
+
   /// The conventional significance level a run of failures is judged at.
   static let significance = 0.05
   /// Tukey's fence: the third quartile plus this many interquartile ranges.
@@ -97,13 +112,17 @@ final class HostHealth: @unchecked Sendable {
   /// rounding of a computed retransmission timeout up to one second, so a
   /// host whose answers barely vary is not cut off by its own jitter.
   static let minimumTimeout = 1000.0
+  /// Finite initial application deadline (milliseconds) applied to every
+  /// request—including probes and cold thumbnails—until enough latency
+  /// samples exist to compute Tukey's measured fence.
+  static let initialTimeout = 15_000.0
   /// The most a measured timeout or backoff wait is, in milliseconds (24 h):
   /// well below the browser 32-bit signed `setTimeout` limit (2_147_483_647 ms)
   /// so a timer never overflows and wraps to 0 ms.
   static let maximumTimeout = 86_400_000.0
   /// Rolling sample cap per request class so memory and fence sorting stay bounded.
   static let maxLatencySamples = 256
-  /// Maximum distinct failed widths tracked per host.
+  /// Maximum distinct failed `(service, width, height)` entries tracked per host.
   static let maxBadWidths = 64
 
   /// Classifies permanent HTTP client error codes that must not trigger retries.
@@ -128,7 +147,12 @@ final class HostHealth: @unchecked Sendable {
   private var coolDowns = [0.0, 0.0, 0.0]
   private var opens = [0, 0, 0]
   private var probing = [false, false, false]
-  private var badWidths: [(width: Int, until: Double, failures: Int)] = []
+  private var probeTokens = [0, 0, 0]
+  private var probeStartedAt = [-1.0, -1.0, -1.0]
+  private var probeDeadlines = [-1.0, -1.0, -1.0]
+  private var nextRequestToken = 1
+  private var activeRequests: Set<Int> = []
+  private var badWidths: [(service: String, width: Int, height: Int, until: Double, failures: Int)] = []
   private var nextListenerToken = 1
   private var listeners: [(token: Int, callback: () -> Void)] = []
 
@@ -207,11 +231,21 @@ final class HostHealth: @unchecked Sendable {
   }
 
   /// How long a request of the class may go unanswered: its fence, never
-  /// under `minimumTimeout` and never over `maximumTimeout`; nil for no limit
-  /// of this page's.
+  /// under `minimumTimeout` and never over `maximumTimeout`; nil before
+  /// enough samples exist to compute the measured fence.
   func timeout(_ kind: Kind) -> Double? {
     guard let fence = fence(kind) else { return nil }
     return min(Self.maximumTimeout, max(fence, Self.minimumTimeout))
+  }
+
+  /// Finite application deadline (milliseconds) for any outgoing request of
+  /// `kind` (including probes and cold thumbnails): uses the measured Tukey
+  /// fence once available, falling back to `initialTimeout`.
+  func requestTimeout(_ kind: Kind, probe: Bool = false) -> Double {
+    if let measured = timeout(kind) {
+      return Self.clampedDelay(measured)
+    }
+    return Self.initialTimeout
   }
 
   /// The class's median answer time (the host's, where the class has none);
@@ -241,7 +275,36 @@ final class HostHealth: @unchecked Sendable {
 
   // MARK: - The breaker
 
+  /// Expires any in-flight probe whose finite application deadline has elapsed
+  /// at `now` so a silent probe can never block the host indefinitely.
+  private func expireStaleProbe(_ kind: Kind, now: Double) {
+    let index = kind.rawValue
+    guard probing[index], probeDeadlines[index] >= 0, now.isFinite, now >= probeDeadlines[index] else {
+      return
+    }
+    let token = probeTokens[index]
+    let started = probeStartedAt[index]
+    let deadline = probeDeadlines[index]
+    probing[index] = false
+    probeTokens[index] = 0
+    probeStartedAt[index] = -1
+    probeDeadlines[index] = -1
+    if token > 0 {
+      if activeRequests.remove(token) != nil {
+        inflight = max(0, inflight - 1)
+      }
+    } else {
+      inflight = max(0, inflight - 1)
+    }
+    let elapsed = started >= 0 ? max(1, deadline - started) : Self.initialTimeout
+    failures[index] += 1
+    streak[index] += 1
+    open(kind, now: deadline, after: elapsed)
+    notifyListeners()
+  }
+
   func gate(_ kind: Kind, now: Double) -> Gate {
+    expireStaleProbe(kind, now: now)
     let index = kind.rawValue
     if openedAt[index] >= 0 {
       return now < openedAt[index] + coolDowns[index] || probing[index] ? .closed : .probe
@@ -258,6 +321,68 @@ final class HostHealth: @unchecked Sendable {
 
   // MARK: - Requests
 
+  /// Begins a tracked request with a finite application deadline (`timeoutMs`),
+  /// returning a single-use `RequestReservation`. Settling or cancelling via
+  /// `finishRequest(_:outcome:now:)` or `cancelRequest(_:)` releases `inflight`
+  /// and probe ownership strictly once; duplicate or late callbacks are no-ops.
+  func beginRequest(_ kind: Kind, probe: Bool, now: Double) -> RequestReservation {
+    let index = kind.rawValue
+    let suspect = inflight >= Self.browserConnections
+    inflight += 1
+    let token = nextRequestToken
+    nextRequestToken &+= 1
+    if nextRequestToken <= 0 { nextRequestToken = 1 }
+    activeRequests.insert(token)
+    let limit = requestTimeout(kind, probe: probe)
+    let safeNow = now.isFinite ? now : 0
+    let deadline = safeNow + limit
+    if probe {
+      probing[index] = true
+      probeTokens[index] = token
+      probeStartedAt[index] = safeNow
+      probeDeadlines[index] = deadline
+    }
+    return RequestReservation(
+      id: token, kind: kind, probe: probe, suspect: suspect,
+      startedAt: safeNow, timeoutMs: limit, deadline: deadline)
+  }
+
+  /// Releases a tracked request reservation on cancellation strictly once.
+  @discardableResult
+  func cancelRequest(_ reservation: RequestReservation) -> Bool {
+    guard activeRequests.remove(reservation.id) != nil else { return false }
+    let index = reservation.kind.rawValue
+    inflight = max(0, inflight - 1)
+    let ownsProbe = reservation.probe && probing[index] && probeTokens[index] == reservation.id
+    if ownsProbe {
+      probing[index] = false
+      probeTokens[index] = 0
+      probeStartedAt[index] = -1
+      probeDeadlines[index] = -1
+      notifyListeners()
+    }
+    return true
+  }
+
+  /// Settles a tracked request reservation with `outcome` strictly once.
+  /// Returns whether the breaker opened or closed with it; late or duplicate
+  /// callbacks return `false` without mutating host or replacement-probe state.
+  @discardableResult
+  func finishRequest(_ reservation: RequestReservation, outcome: Outcome, now: Double) -> Bool {
+    guard activeRequests.remove(reservation.id) != nil else { return false }
+    let index = reservation.kind.rawValue
+    inflight = max(0, inflight - 1)
+    let ownsProbe = reservation.probe && probing[index] && probeTokens[index] == reservation.id
+    if ownsProbe {
+      probing[index] = false
+      probeTokens[index] = 0
+      probeStartedAt[index] = -1
+      probeDeadlines[index] = -1
+    }
+    return applyOutcome(
+      reservation.kind, outcome: outcome, probe: reservation.probe, wasProbing: ownsProbe, now: now)
+  }
+
   /// A request goes out; `probe` when it is the one that tests the host.
   /// Returns whether it is `suspect`: out with as many others as a browser
   /// sends to one host at once, it may be waiting in the browser's queue.
@@ -265,15 +390,27 @@ final class HostHealth: @unchecked Sendable {
   func began(_ kind: Kind, probe: Bool) -> Bool {
     let suspect = inflight >= Self.browserConnections
     inflight += 1
-    if probe { probing[kind.rawValue] = true }
+    if probe {
+      let index = kind.rawValue
+      probing[index] = true
+      probeTokens[index] = 0
+      probeStartedAt[index] = -1
+      probeDeadlines[index] = -1
+    }
     return suspect
   }
 
   /// A request is let go, cancelled, with no answer to learn from.
   func cancelled(_ kind: Kind, probe: Bool) {
     inflight = max(0, inflight - 1)
-    let wasProbing = probe && probing[kind.rawValue]
-    if probe { probing[kind.rawValue] = false }
+    let index = kind.rawValue
+    let wasProbing = probe && probing[index]
+    if probe {
+      probing[index] = false
+      probeTokens[index] = 0
+      probeStartedAt[index] = -1
+      probeDeadlines[index] = -1
+    }
     if wasProbing { notifyListeners() }
   }
 
@@ -284,7 +421,19 @@ final class HostHealth: @unchecked Sendable {
     let index = kind.rawValue
     inflight = max(0, inflight - 1)
     let wasProbing = probe && probing[index]
-    if probe { probing[index] = false }
+    if probe {
+      probing[index] = false
+      probeTokens[index] = 0
+      probeStartedAt[index] = -1
+      probeDeadlines[index] = -1
+    }
+    return applyOutcome(kind, outcome: outcome, probe: probe, wasProbing: wasProbing, now: now)
+  }
+
+  private func applyOutcome(
+    _ kind: Kind, outcome: Outcome, probe: Bool, wasProbing: Bool, now: Double
+  ) -> Bool {
+    let index = kind.rawValue
     switch outcome {
     case let .answered(latency):
       let first = answered[index] == 0
@@ -347,14 +496,21 @@ final class HostHealth: @unchecked Sendable {
 
   // MARK: - Sizes
 
-  /// A whole-image width that failed after `after` milliseconds: not asked
-  /// for again for the whole images' fence (or that time), doubled each time
-  /// it fails again.
-  func markBad(width: Int, now: Double, after: Double) {
-    badWidths.removeAll { $0.width != width && $0.until <= now }
+  /// A whole-image dimension for `service` that failed after `after`
+  /// milliseconds: scoped to `(service, width, height)` so one image's failed
+  /// width never excludes another image on the same host.
+  func markBad(service: String = "", width: Int, height: Int = 0, now: Double, after: Double) {
+    badWidths.removeAll {
+      !(stringEquals($0.service, service) && $0.width == width && $0.height == height)
+        && $0.until <= now
+    }
     let fallback = after.isFinite ? max(after, 1) : Self.minimumTimeout
     let base = min(Self.maximumTimeout, fence(.whole) ?? fallback)
-    for index in badWidths.indices where badWidths[index].width == width {
+    for index in badWidths.indices
+    where stringEquals(badWidths[index].service, service)
+      && badWidths[index].width == width
+      && badWidths[index].height == height
+    {
       let failures = badWidths[index].failures + 1
       var wait = base
       var doublings = failures - 1
@@ -373,18 +529,27 @@ final class HostHealth: @unchecked Sendable {
       }
       badWidths.remove(at: oldestIndex)
     }
-    badWidths.append((width, now + base, 1))
+    badWidths.append((service: service, width: width, height: height, until: now + base, failures: 1))
   }
 
-  func isBad(width: Int, now: Double) -> Bool {
-    for entry in badWidths where entry.width == width && entry.until > now { return true }
+  func isBad(service: String = "", width: Int, height: Int = 0, now: Double) -> Bool {
+    for entry in badWidths
+    where stringEquals(entry.service, service)
+      && entry.width == width
+      && entry.height == height
+      && entry.until > now
+    {
+      return true
+    }
     return false
   }
 
-  /// A width the host served after all.
-  func clearBad(width: Int) {
+  /// A width the service served after all.
+  func clearBad(service: String = "", width: Int, height: Int = 0) {
     let before = badWidths.count
-    badWidths.removeAll { $0.width == width }
+    badWidths.removeAll {
+      stringEquals($0.service, service) && $0.width == width && $0.height == height
+    }
     if badWidths.count != before { notifyListeners() }
   }
 
@@ -398,6 +563,9 @@ final class HostHealth: @unchecked Sendable {
     coolDowns = [0.0, 0.0, 0.0]
     opens = [0, 0, 0]
     probing = [false, false, false]
+    probeTokens = [0, 0, 0]
+    probeStartedAt = [-1.0, -1.0, -1.0]
+    probeDeadlines = [-1.0, -1.0, -1.0]
     badWidths = []
     if hadState { notifyListeners() }
   }
@@ -407,9 +575,10 @@ final class HostHealth: @unchecked Sendable {
     probing[kind.rawValue]
   }
 
-  /// When the next of its waits is over—a breaker's cool-down, a width
-  /// left alone—nil if none is under way: when to ask again.
-  func nextChange(now: Double) -> Double? {
+  /// When the next of its waits is over—a breaker's cool-down, an active
+  /// probe's finite deadline, or a width left alone (filtered to `service`
+  /// when provided)—nil if none is under way: when to ask again.
+  func nextChange(now: Double, service: String? = nil) -> Double? {
     var soonest: Double?
     func consider(_ time: Double) {
       guard time.isFinite, time > now else { return }
@@ -417,20 +586,28 @@ final class HostHealth: @unchecked Sendable {
       soonest = time
     }
     for index in 0..<3 where openedAt[index] >= 0 { consider(openedAt[index] + coolDowns[index]) }
-    for entry in badWidths { consider(entry.until) }
+    for index in 0..<3 where probing[index] && probeDeadlines[index] > 0 {
+      consider(probeDeadlines[index])
+    }
+    for entry in badWidths {
+      if let service, !stringEquals(entry.service, service) { continue }
+      consider(entry.until)
+    }
     return soonest
   }
 
   /// Earliest finite `nextChange(now:)` across a primary host and any
   /// additional observed hosts (such as multi-host deferred archived copies).
-  static func soonestChange(primary: HostHealth?, additional: [HostHealth], now: Double) -> Double? {
+  static func soonestChange(
+    primary: HostHealth?, additional: [HostHealth], now: Double, primaryService: String? = nil
+  ) -> Double? {
     var soonest: Double?
     func consider(_ time: Double?) {
       guard let time, time.isFinite, time > now else { return }
       if let current = soonest, current <= time { return }
       soonest = time
     }
-    consider(primary?.nextChange(now: now))
+    consider(primary?.nextChange(now: now, service: primaryService))
     for host in additional {
       consider(host.nextChange(now: now))
     }

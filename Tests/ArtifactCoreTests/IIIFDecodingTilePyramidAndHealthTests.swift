@@ -299,6 +299,107 @@ final class IIIFDecodingTilePyramidAndHealthTests: XCTestCase {
     XCTAssertEqual(roundTripped.items?.first?.items.first?.items?.first?.body?.primaryResource?.value, "Marginal note")
   }
 
+  func testPresentation3PaintingAnnotationDecodesImageService2KeysAndRoundTrips() throws {
+    let manifestJSON = #"""
+      {
+        "id": "https://example.org/manifest/p3-v2-service",
+        "type": "Manifest",
+        "label": {"en": ["Mixed IIIF 3 + ImageService2"]},
+        "items": [
+          {
+            "id": "https://example.org/canvas/1",
+            "type": "Canvas",
+            "width": 2000,
+            "height": 3000,
+            "items": [
+              {
+                "id": "https://example.org/page/1",
+                "type": "AnnotationPage",
+                "items": [
+                  {
+                    "id": "https://example.org/anno/paint-1",
+                    "type": "Annotation",
+                    "motivation": "painting",
+                    "body": {
+                      "id": "https://example.org/image.jpg",
+                      "type": "Image",
+                      "format": "image/jpeg",
+                      "width": 2000,
+                      "height": 3000,
+                      "service": [
+                        {
+                          "@id": "https://example.org/iiif/image",
+                          "@type": "ImageService2",
+                          "profile": "http://iiif.io/api/image/2/level2.json"
+                        }
+                      ]
+                    },
+                    "target": "https://example.org/canvas/1"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "https://example.org/canvas/2",
+            "type": "Canvas",
+            "width": 1200,
+            "height": 1600,
+            "items": [
+              {
+                "id": "https://example.org/page/2",
+                "type": "AnnotationPage",
+                "items": [
+                  {
+                    "id": "https://example.org/anno/paint-2",
+                    "type": "Annotation",
+                    "motivation": "painting",
+                    "body": {
+                      "id": "https://example.org/image2.jpg",
+                      "type": "Image",
+                      "service": {
+                        "@id": "https://example.org/iiif/image2",
+                        "@type": "ImageService2",
+                        "profile": [
+                          "http://iiif.io/api/image/2/level1.json",
+                          {"formats": ["jpg", "webp"], "maxWidth": 1024}
+                        ]
+                      }
+                    },
+                    "target": "https://example.org/canvas/2"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+      """#
+    let manifest = try JSONDecoder().decode(Manifest.self, from: Data(manifestJSON.utf8))
+    let firstService = try XCTUnwrap(
+      manifest.items?.first?.items.first?.items?.first?.body?.primaryResource?.service?.first)
+    XCTAssertEqual(firstService.id, "https://example.org/iiif/image")
+    XCTAssertEqual(firstService.type, "ImageService2")
+    XCTAssertEqual(firstService.profile, "http://iiif.io/api/image/2/level2.json")
+
+    let secondService = try XCTUnwrap(
+      manifest.items?.dropFirst().first?.items.first?.items?.first?.body?.primaryResource?.service?.first)
+    XCTAssertEqual(secondService.id, "https://example.org/iiif/image2")
+    XCTAssertEqual(secondService.type, "ImageService2")
+    XCTAssertEqual(secondService.profile, "http://iiif.io/api/image/2/level1.json")
+    XCTAssertEqual(secondService.formats, ["jpg", "webp"])
+    XCTAssertEqual(secondService.maxWidth, 1024)
+
+    // Round-trip encode/decode normalizes `@id`/`@type` to canonical `id`/`type`.
+    let encoded = try JSONEncoder().encode(manifest)
+    let roundTripped = try JSONDecoder().decode(Manifest.self, from: encoded)
+    let rtFirst = try XCTUnwrap(
+      roundTripped.items?.first?.items.first?.items?.first?.body?.primaryResource?.service?.first)
+    XCTAssertEqual(rtFirst.id, "https://example.org/iiif/image")
+    XCTAssertEqual(rtFirst.type, "ImageService2")
+    XCTAssertEqual(rtFirst.profile, "http://iiif.io/api/image/2/level2.json")
+  }
+
   // MARK: - Deterministic LanguageMap selection
 
   func testLanguageMapSelectionIsDeterministicCaseInsensitiveAndSkipsEmptyValues() {

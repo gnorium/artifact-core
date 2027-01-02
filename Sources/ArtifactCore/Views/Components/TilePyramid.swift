@@ -46,6 +46,9 @@ struct ServiceInfo: Sendable {
   /// or explicit `sizeByW`). False on IIIF Image API 3.0 `level0` and on
   /// services advertising only `sizeByWh`.
   let supportsArbitrarySizes: Bool
+  /// Whether the service accepts arbitrary `,h` proportional height requests
+  /// (IIIF level 1/2 or explicit `sizeByH`).
+  let supportsSizeByH: Bool
   /// Whether the service accepts arbitrary `w,h` size requests (IIIF level 2
   /// or explicit `sizeByWh`).
   let supportsSizeByWh: Bool
@@ -76,6 +79,7 @@ struct ServiceInfo: Sendable {
     maxArea: Int64? = nil,
     hasInvalidMaxLimit: Bool = false,
     supportsArbitrarySizes: Bool = true,
+    supportsSizeByH: Bool? = nil,
     supportsSizeByWh: Bool = false,
     format: String = ServiceInfo.defaultFormat
   ) {
@@ -108,6 +112,7 @@ struct ServiceInfo: Sendable {
     self.maxArea = maxArea
     self.hasInvalidMaxLimit = hasInvalidMaxLimit
     self.supportsArbitrarySizes = supportsArbitrarySizes
+    self.supportsSizeByH = supportsSizeByH ?? supportsArbitrarySizes
     self.supportsSizeByWh = supportsSizeByWh
     self.format = format
   }
@@ -320,6 +325,7 @@ struct ServiceInfo: Sendable {
       maxArea: maxArea,
       hasInvalidMaxLimit: hasInvalidMaxLimit,
       supportsArbitrarySizes: sizeSupport.sizeByW,
+      supportsSizeByH: sizeSupport.sizeByH,
       supportsSizeByWh: sizeSupport.sizeByWh,
       format: format)
   }
@@ -363,37 +369,39 @@ struct ServiceInfo: Sendable {
     return .v2
   }
 
-  /// Whether the service supports arbitrary width-only (`w,`) and exact (`w,h`)
-  /// size requests. IIIF Image API 3.0 `level0` (and v2 `level0`) only guarantee
-  /// advertised size pairs unless `sizeByW`/`sizeByWh` is explicitly advertised.
-  /// `sizeByWh` alone does NOT enable bare `w,` requests.
+  /// Whether the service supports arbitrary width-only (`w,`), height-only
+  /// (`,h`), and exact (`w,h`) size requests. IIIF Image API 3.0 `level0` (and
+  /// v2 `level0`) only guarantee advertised size pairs unless features are
+  /// explicitly advertised. `sizeByWh` alone does NOT enable bare `w,` requests.
   private static func detectSizeSupport(
     version: IIIFVersion, profileRaw: String?, extraFeaturesRaw: String?
-  ) -> (sizeByW: Bool, sizeByWh: Bool) {
+  ) -> (sizeByW: Bool, sizeByH: Bool, sizeByWh: Bool) {
     let extraW = extraFeaturesRaw.map { jsonArrayContainsString($0, "sizeByW") } ?? false
+    let extraH = extraFeaturesRaw.map { jsonArrayContainsString($0, "sizeByH") } ?? false
     let extraWh = extraFeaturesRaw.map { jsonArrayContainsString($0, "sizeByWh") } ?? false
     switch version {
     case .v3:
       guard let profileRaw, let decoded = jsonStringLiteral(profileRaw) else {
-        return (sizeByW: extraW, sizeByWh: extraWh)
+        return (sizeByW: extraW, sizeByH: extraH, sizeByWh: extraWh)
       }
       if stringEquals(decoded, "level2") {
-        return (sizeByW: true, sizeByWh: true)
+        return (sizeByW: true, sizeByH: true, sizeByWh: true)
       }
       if stringEquals(decoded, "level1") {
-        return (sizeByW: true, sizeByWh: extraWh)
+        return (sizeByW: true, sizeByH: true, sizeByWh: extraWh)
       }
-      return (sizeByW: extraW, sizeByWh: extraWh)
+      return (sizeByW: extraW, sizeByH: extraH, sizeByWh: extraWh)
     case .v2:
-      guard let profileRaw else { return (sizeByW: true, sizeByWh: extraWh) }
+      guard let profileRaw else { return (sizeByW: true, sizeByH: true, sizeByWh: extraWh) }
       if let decoded = jsonStringLiteral(profileRaw) {
         let isLevel0 = stringContains(decoded, "level0")
         let isLevel2 = stringContains(decoded, "level2")
-        return (sizeByW: !isLevel0 || extraW, sizeByWh: isLevel2 || extraWh)
+        return (sizeByW: !isLevel0 || extraW, sizeByH: !isLevel0 || extraH, sizeByWh: isLevel2 || extraWh)
       }
       var isLevel0 = false
       var isLevel2 = false
       var hasW = extraW
+      var hasH = extraH
       var hasWh = extraWh
       for entry in jsonArrayElements(profileRaw) {
         if let decoded = jsonStringLiteral(entry) {
@@ -402,10 +410,11 @@ struct ServiceInfo: Sendable {
         }
         for (key, raw) in jsonObjectMembers(entry) where stringEquals(key, "supports") {
           if jsonArrayContainsString(raw, "sizeByW") { hasW = true }
+          if jsonArrayContainsString(raw, "sizeByH") { hasH = true }
           if jsonArrayContainsString(raw, "sizeByWh") { hasWh = true }
         }
       }
-      return (sizeByW: isLevel0 ? hasW : true, sizeByWh: isLevel2 || hasWh)
+      return (sizeByW: isLevel0 ? hasW : true, sizeByH: isLevel0 ? hasH : true, sizeByWh: isLevel2 || hasWh)
     }
   }
 
@@ -713,13 +722,47 @@ struct TilePyramid: Sendable {
     Self.serves(width: size.width, height: size.height, imageWidth: width, imageHeight: height, info: info)
   }
 
+  /// Largest proportional whole-image width `w` (`1...width`) permitted by
+  /// `info`'s `maxWidth`, `maxHeight` (or implicit `maxWidth`), and 64-bit
+  /// `maxArea` limits, computed independently of tile scale factors.
+  static func maxLegalWholeWidth(width: Int, height: Int, info: ServiceInfo?) -> Int? {
+    guard width > 0, height > 0 else { return nil }
+    if let info, info.hasInvalidMaxLimit { return nil }
+    var hi = width
+    if let maxW = info?.maxWidth {
+      hi = min(hi, maxW)
+    }
+    guard hi >= 1 else { return nil }
+    let minH = Self.computedHeight(atWidth: 1, imageWidth: width, imageHeight: height)
+    guard Self.serves(width: 1, height: minH, imageWidth: width, imageHeight: height, info: info) else {
+      return nil
+    }
+    let hiH = Self.computedHeight(atWidth: hi, imageWidth: width, imageHeight: height)
+    if Self.serves(width: hi, height: hiH, imageWidth: width, imageHeight: height, info: info) {
+      return hi
+    }
+    var low = 1
+    var high = hi
+    while low < high {
+      let mid = low + (high - low + 1) / 2
+      let h = Self.computedHeight(atWidth: mid, imageWidth: width, imageHeight: height)
+      if Self.serves(width: mid, height: h, imageWidth: width, imageHeight: height, info: info) {
+        low = mid
+      } else {
+        high = mid - 1
+      }
+    }
+    return low
+  }
+
   private static func computeWholeSizeLadder(
     width: Int, height: Int, info: ServiceInfo?, scaleFactors: [Int]
   ) -> [AdvertisedSize] {
+    let supportsArbitrary = info.map { $0.supportsArbitrarySizes || $0.supportsSizeByWh } ?? true
     var candidates: [AdvertisedSize] = []
     if let info, !info.advertisedSizes.isEmpty {
       candidates = info.advertisedSizes
-    } else if let info, !info.supportsArbitrarySizes && !info.supportsSizeByWh {
+    } else if !supportsArbitrary {
       // Level-0 without either sizing feature requires a listed pair or full/max.
       return []
     } else {
@@ -744,12 +787,42 @@ struct TilePyramid: Sendable {
         ladder.append(candidate)
       }
     }
+    // When every tile-factor-derived (or advertised) size exceeds the service's
+    // maxWidth/maxHeight/maxArea caps on an arbitrary-sizing service, synthesize
+    // a legal halving ladder starting at the largest legal proportional width.
+    if ladder.isEmpty, supportsArbitrary,
+      let legalMax = Self.maxLegalWholeWidth(width: width, height: height, info: info)
+    {
+      var factor = 1
+      while true {
+        let w = Self.scaled(legalMax, by: factor)
+        let h = Self.computedHeight(atWidth: w, imageWidth: width, imageHeight: height)
+        let pair = AdvertisedSize(width: w, height: h)
+        if ladder.last != pair,
+          Self.serves(width: w, height: h, imageWidth: width, imageHeight: height, info: info)
+        {
+          ladder.append(pair)
+        }
+        if w <= 1 { break }
+        let (nextFactor, overflow) = factor.multipliedReportingOverflow(by: 2)
+        if overflow || nextFactor <= 0 { break }
+        factor = nextFactor
+      }
+    }
     return ladder
   }
 
-  /// A level-0 service without sizes can still serve its native image.
+  /// Whether the service can legally serve a whole-image `max` (IIIF 3) or
+  /// native `full` (IIIF 2) request when no `wholeSizeLadder` rung is usable.
+  /// On IIIF Image API 3.0, `max` is server-constrained by `maxWidth`,
+  /// `maxHeight`, and `maxArea`, so constrained level-0 services without
+  /// advertised sizes remain legally requestable.
   var canRequestWholeMax: Bool {
-    guard let info, !info.supportsArbitrarySizes, wholeSizeLadder.isEmpty else { return false }
+    guard let info, !info.hasInvalidMaxLimit, wholeSizeLadder.isEmpty else { return false }
+    if info.version == .v3 {
+      return true
+    }
+    guard !info.supportsArbitrarySizes else { return false }
     return serves(width: width)
   }
 
@@ -859,20 +932,113 @@ struct TilePyramid: Sendable {
     )
   }
 
-  /// Version-appropriate IIIF size parameter for a tile region.
-  /// On IIIF Image API 3.0 services without arbitrary sizing (`level0`), emits
-  /// exact `w,h` clamped to the matching tile group's dimensions so edge tiles
-  /// match their canonical size.
-  func tileSizeParameter(scale: Int, box: (x: Int, y: Int, width: Int, height: Int)) -> String {
-    let exactW = Self.scaled(box.width, by: scale)
-    if let info, !info.supportsArbitrarySizes {
-      let config = tileConfig(forScale: scale)
-      let clampedW = config.map { min($0.width, exactW) } ?? exactW
-      let exactH = Self.scaled(box.height, by: scale)
-      let clampedH = config.map { min($0.height, exactH) } ?? exactH
-      return stringJoin([intToString(clampedW), ",", intToString(clampedH)], separator: "")
+  /// Largest proportional width `w <= limitW` for a tile region `(regionW, regionH)`
+  /// whose resulting `(w, ceil(regionH * w / regionW))` respects `info`'s output limits.
+  private static func clampedProportionalWidth(
+    desired: Int, regionW: Int, regionH: Int, info: ServiceInfo?
+  ) -> Int {
+    guard desired > 1, regionW > 0, regionH > 0, let info else { return max(1, desired) }
+    let h0 = Self.computedHeight(atWidth: desired, imageWidth: regionW, imageHeight: regionH)
+    if Self.serves(width: desired, height: h0, imageWidth: regionW, imageHeight: regionH, info: info) {
+      return desired
     }
-    return stringJoin([intToString(exactW), ","], separator: "")
+    let minH = Self.computedHeight(atWidth: 1, imageWidth: regionW, imageHeight: regionH)
+    guard Self.serves(width: 1, height: minH, imageWidth: regionW, imageHeight: regionH, info: info) else {
+      return 1
+    }
+    var low = 1
+    var high = desired - 1
+    while low < high {
+      let mid = low + (high - low + 1) / 2
+      let h = Self.computedHeight(atWidth: mid, imageWidth: regionW, imageHeight: regionH)
+      if Self.serves(width: mid, height: h, imageWidth: regionW, imageHeight: regionH, info: info) {
+        low = mid
+      } else {
+        high = mid - 1
+      }
+    }
+    return low
+  }
+
+  /// Largest proportional height `h <= desired` for a tile region `(regionW, regionH)`
+  /// whose resulting `(ceil(regionW * h / regionH), h)` respects `info`'s output limits.
+  private static func clampedProportionalHeight(
+    desired: Int, regionW: Int, regionH: Int, info: ServiceInfo?
+  ) -> Int {
+    guard desired > 1, regionW > 0, regionH > 0, let info else { return max(1, desired) }
+    let w0 = Self.computedHeight(atWidth: desired, imageWidth: regionH, imageHeight: regionW)
+    if Self.serves(width: w0, height: desired, imageWidth: regionW, imageHeight: regionH, info: info) {
+      return desired
+    }
+    let minW = Self.computedHeight(atWidth: 1, imageWidth: regionH, imageHeight: regionW)
+    guard Self.serves(width: minW, height: 1, imageWidth: regionW, imageHeight: regionH, info: info) else {
+      return 1
+    }
+    var low = 1
+    var high = desired - 1
+    while low < high {
+      let mid = low + (high - low + 1) / 2
+      let w = Self.computedHeight(atWidth: mid, imageWidth: regionH, imageHeight: regionW)
+      if Self.serves(width: w, height: mid, imageWidth: regionW, imageHeight: regionH, info: info) {
+        low = mid
+      } else {
+        high = mid - 1
+      }
+    }
+    return low
+  }
+
+  /// Version-appropriate IIIF size parameter for a tile region.
+  /// - Emits exact `w,h` on level-0 services without arbitrary sizing, and on
+  ///   `sizeByWh`-capable services whenever clipped edge rounding would make a
+  ///   proportional `w,` request produce an unintended height (e.g. a 1×512 edge
+  ///   region at scale 2 where `1,` returns 1×512 instead of 1×256).
+  /// - On proportional-only services, chooses the sizing axis (`w,` or `,h`)
+  ///   that avoids overshooting the intended tile dimensions and respects
+  ///   advertised output limits (`maxWidth`, `maxHeight`, `maxArea`).
+  func tileSizeParameter(scale: Int, box: (x: Int, y: Int, width: Int, height: Int)) -> String {
+    let config = tileConfig(forScale: scale)
+    let rawW = max(1, Self.scaled(box.width, by: scale))
+    let rawH = max(1, Self.scaled(box.height, by: scale))
+    let exactW = config.map { min($0.width, rawW) } ?? rawW
+    let exactH = config.map { min($0.height, rawH) } ?? rawH
+
+    if let info, !info.supportsArbitrarySizes {
+      return stringJoin([intToString(exactW), ",", intToString(exactH)], separator: "")
+    }
+
+    let lhs = Int64(exactW).multipliedReportingOverflow(by: Int64(max(1, box.height)))
+    let rhs = Int64(exactH).multipliedReportingOverflow(by: Int64(max(1, box.width)))
+    let proportionalExact = !lhs.overflow && !rhs.overflow && lhs.partialValue == rhs.partialValue
+
+    if proportionalExact {
+      if let info, !Self.serves(width: exactW, height: exactH, imageWidth: box.width, imageHeight: box.height, info: info) {
+        let safeW = Self.clampedProportionalWidth(
+          desired: exactW, regionW: box.width, regionH: box.height, info: info)
+        return stringJoin([intToString(safeW), ","], separator: "")
+      }
+      return stringJoin([intToString(exactW), ","], separator: "")
+    }
+
+    if let info, info.supportsSizeByWh {
+      return stringJoin([intToString(exactW), ",", intToString(exactH)], separator: "")
+    }
+
+    // Proportional-only service with non-exact clipped edge ratio:
+    // If `exactW / box.width > exactH / box.height`, width-only `w,` would
+    // overshoot `exactH` (and risk breaching maxHeight/maxArea); select `,h`
+    // when `sizeByH` is supported so the requested height is exact and output
+    // dimensions stay within tile and service limits.
+    let widthOvershootsHeight = !lhs.overflow && !rhs.overflow && lhs.partialValue > rhs.partialValue
+    if widthOvershootsHeight, (info?.supportsSizeByH ?? true) {
+      let safeH = Self.clampedProportionalHeight(
+        desired: exactH, regionW: box.width, regionH: box.height, info: info)
+      return stringJoin([",", intToString(safeH)], separator: "")
+    }
+
+    let safeW = Self.clampedProportionalWidth(
+      desired: exactW, regionW: box.width, regionH: box.height, info: info)
+    return stringJoin([intToString(safeW), ","], separator: "")
   }
 
   /// A tile's URL from a precomputed region box: its region in full-image

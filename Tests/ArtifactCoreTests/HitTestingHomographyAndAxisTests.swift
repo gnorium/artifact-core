@@ -71,6 +71,183 @@ final class HitTestingHomographyAndAxisTests: XCTestCase {
     XCTAssertNil(point(110, width: 0))
   }
 
+  func testScaledViewportCropVertexTouchPanAndPinchConvertScreenToLayoutAcrossScales() throws {
+    for scale in [0.5, 2.0] {
+      let layoutW = 400.0
+      let layoutH = 300.0
+      let viewportX = 10.0
+      let viewportY = 20.0
+      let viewportW = layoutW * scale
+      let viewportH = layoutH * scale
+      let panX = -50.0
+      let panY = -30.0
+      let zoom = 0.5
+      let frameW = 1000.0
+      let frameH = 1000.0
+
+      // Layout coordinate (200, 150) corresponds to image pixel ((200 + 50)/0.5, (150 + 30)/0.5) = (500, 360).
+      let clientX = viewportX + 200.0 * scale
+      let clientY = viewportY + 150.0 * scale
+      let imgPt = try XCTUnwrap(
+        FrameCoordinates.framePoint(
+          clientX: clientX, clientY: clientY,
+          viewportX: viewportX, viewportY: viewportY, viewportWidth: viewportW, viewportHeight: viewportH,
+          panX: panX, panY: panY, zoom: zoom,
+          frameWidth: frameW, frameHeight: frameH,
+          layoutWidth: layoutW, layoutHeight: layoutH))
+      XCTAssertEqual(imgPt.x, 500.0, accuracy: 1e-9)
+      XCTAssertEqual(imgPt.y, 360.0, accuracy: 1e-9)
+
+      // Crop creation from (500, 360) to (700, 560) in image space via screen coordinates.
+      let endClientX = viewportX + (panX + 700.0 * zoom) * scale
+      let endClientY = viewportY + (panY + 560.0 * zoom) * scale
+      let endImg = try XCTUnwrap(
+        FrameCoordinates.framePoint(
+          clientX: endClientX, clientY: endClientY,
+          viewportX: viewportX, viewportY: viewportY, viewportWidth: viewportW, viewportHeight: viewportH,
+          panX: panX, panY: panY, zoom: zoom,
+          frameWidth: frameW, frameHeight: frameH,
+          layoutWidth: layoutW, layoutHeight: layoutH))
+      var crop = CropInteractionState()
+      crop.beginDrag(kind: .draw, startX: imgPt.x, startY: imgPt.y, anchorX: imgPt.x, anchorY: imgPt.y)
+      crop.updateDrag(pointX: endImg.x, pointY: endImg.y, frameWidth: frameW, frameHeight: frameH)
+      let screenScale = try XCTUnwrap(
+        FrameCoordinates.screenScale(
+          viewportWidth: viewportW, viewportHeight: viewportH,
+          layoutWidth: layoutW, layoutHeight: layoutH))
+      XCTAssertEqual(
+        crop.finishDrag(zoom: zoom, screenScaleX: screenScale.x, screenScaleY: screenScale.y),
+        .commit(CropInteractionState.Rect(x: 500, y: 360, width: 200, height: 200)))
+
+      // Crop handle hit testing preserves an explicit 8px screen-space threshold at both 0.5x and 2x CSS scale.
+      let nwScreenX = viewportX + (panX + 500.0 * zoom) * scale
+      let nwScreenY = viewportY + (panY + 360.0 * zoom) * scale
+      XCTAssertEqual(
+        FrameCoordinates.cropPart(
+          clientX: nwScreenX + 7.5, clientY: nwScreenY + 7.5,
+          viewportX: viewportX, viewportY: viewportY, viewportWidth: viewportW, viewportHeight: viewportH,
+          panX: panX, panY: panY, zoom: zoom,
+          cropX: 500, cropY: 360, cropWidth: 200, cropHeight: 200,
+          layoutWidth: layoutW, layoutHeight: layoutH, screenReach: 8.0),
+        "nw")
+      XCTAssertEqual(
+        FrameCoordinates.cropPart(
+          clientX: nwScreenX + 9.0, clientY: nwScreenY + 9.0,
+          viewportX: viewportX, viewportY: viewportY, viewportWidth: viewportW, viewportHeight: viewportH,
+          panX: panX, panY: panY, zoom: zoom,
+          cropX: 500, cropY: 360, cropWidth: 200, cropHeight: 200,
+          layoutWidth: layoutW, layoutHeight: layoutH, screenReach: 8.0),
+        "move")
+
+      // Polygon vertex hit testing and vertex dragging under CSS scaling.
+      let vertices = [500, 360, 700, 360, 700, 560]
+      XCTAssertEqual(
+        FrameCoordinates.vertexAt(
+          clientX: nwScreenX + 6.0, clientY: nwScreenY,
+          viewportX: viewportX, viewportY: viewportY, viewportWidth: viewportW, viewportHeight: viewportH,
+          panX: panX, panY: panY, zoom: zoom,
+          frameWidth: frameW, frameHeight: frameH, vertices: vertices,
+          layoutWidth: layoutW, layoutHeight: layoutH, screenReach: 8.0),
+        0)
+      XCTAssertEqual(
+        FrameCoordinates.vertexAt(
+          clientX: nwScreenX + 9.0, clientY: nwScreenY,
+          viewportX: viewportX, viewportY: viewportY, viewportWidth: viewportW, viewportHeight: viewportH,
+          panX: panX, panY: panY, zoom: zoom,
+          frameWidth: frameW, frameHeight: frameH, vertices: vertices,
+          layoutWidth: layoutW, layoutHeight: layoutH, screenReach: 8.0),
+        -1)
+
+      // Touch pan converts screen delta into layout delta before panning the surface.
+      let panDelta = try XCTUnwrap(
+        FrameCoordinates.layoutDelta(
+          deltaClientX: 40.0 * scale, deltaClientY: -20.0 * scale,
+          viewportWidth: viewportW, viewportHeight: viewportH,
+          layoutWidth: layoutW, layoutHeight: layoutH))
+      XCTAssertEqual(panDelta.dx, 40.0, accuracy: 1e-9)
+      XCTAssertEqual(panDelta.dy, -20.0, accuracy: 1e-9)
+
+      // Two-finger pinch converts touch positions into layout centroid & separation so the pinned content stays under the fingers.
+      var surface = ViewerZoom.Surface()
+      surface.frameWidth = frameW
+      surface.frameHeight = frameH
+      surface.lay(viewportWidth: layoutW, viewportHeight: layoutH, fit: 0.3, scale: 2.0)
+      surface.pan(toX: panX, y: panY)
+      let startGeom = try XCTUnwrap(
+        FrameCoordinates.pinchGeometry(
+          clientX0: viewportX + 150.0 * scale, clientY0: viewportY + 150.0 * scale,
+          clientX1: viewportX + 250.0 * scale, clientY1: viewportY + 150.0 * scale,
+          viewportX: viewportX, viewportY: viewportY, viewportWidth: viewportW, viewportHeight: viewportH,
+          layoutWidth: layoutW, layoutHeight: layoutH))
+      XCTAssertEqual(startGeom.distance, 100.0, accuracy: 1e-9)
+      XCTAssertEqual(startGeom.centerX, 200.0, accuracy: 1e-9)
+      XCTAssertEqual(startGeom.centerY, 150.0, accuracy: 1e-9)
+      let pinch = try XCTUnwrap(
+        ViewerZoom.TouchPinch(
+          distance: startGeom.distance, zoom: surface.zoom,
+          contentX: (startGeom.centerX - surface.panX) / surface.zoom,
+          contentY: (startGeom.centerY - surface.panY) / surface.zoom,
+          centerX: startGeom.centerX, centerY: startGeom.centerY))
+      let moveGeom = try XCTUnwrap(
+        FrameCoordinates.pinchGeometry(
+          clientX0: viewportX + 145.0 * scale, clientY0: viewportY + 160.0 * scale,
+          clientX1: viewportX + 295.0 * scale, clientY1: viewportY + 160.0 * scale,
+          viewportX: viewportX, viewportY: viewportY, viewportWidth: viewportW, viewportHeight: viewportH,
+          layoutWidth: layoutW, layoutHeight: layoutH))
+      let nextZoom = try XCTUnwrap(pinch.zoom(forDistance: moveGeom.distance))
+      surface.pinch(
+        to: nextZoom, contentX: pinch.contentX, contentY: pinch.contentY,
+        toX: moveGeom.centerX, y: moveGeom.centerY)
+      XCTAssertEqual(surface.panX + pinch.contentX * surface.zoom, moveGeom.centerX, accuracy: 1e-9)
+      XCTAssertEqual(surface.panY + pinch.contentY * surface.zoom, moveGeom.centerY, accuracy: 1e-9)
+    }
+  }
+
+  func testMixedWritingDirectionMarginalNoteBaselinesProjectOntoGroupAxis() {
+    // 1. Horizontal page with a vertical-LR marginal note whose baseline runs from (25, 100) to (25, 200).
+    let verticalNoteBox = StructureRow(left: 15, top: 100, right: 35, bottom: 200)
+    let laidVerticalNote = LaidScanLine(
+      row: OverlayRegistration.ScanRow(box: verticalNoteBox, lines: []),
+      baselineSegment: (x1: 25, y1: 100, x2: 25, y2: 200))
+
+    let projectedLR = laidVerticalNote.projected(for: .verticalLR)
+    XCTAssertEqual(projectedLR.box.baseline ?? -1, 25, accuracy: 1e-9)
+    let logicalLR = OverlayRegistration.logicalRow(projectedLR.box, axis: .verticalLR)
+    XCTAssertEqual(logicalLR.baseline ?? -1, 25, accuracy: 1e-9)
+    let editionLR = OverlayRegistration.logicalRow(
+      StructureRow(left: 15, top: 100, right: 35, bottom: 200, em: 14, baseline: 25),
+      axis: .verticalLR)
+    XCTAssertTrue(StructurePairing.within(editionLR, logicalLR, leading: 24))
+
+    // 2. Horizontal page with a vertical-RL marginal note: projected scalar is 25, logical baseline is -25.
+    let projectedRL = laidVerticalNote.projected(for: .verticalRL)
+    XCTAssertEqual(projectedRL.box.baseline ?? -1, 25, accuracy: 1e-9)
+    let logicalRL = OverlayRegistration.logicalRow(projectedRL.box, axis: .verticalRL)
+    XCTAssertEqual(logicalRL.baseline ?? 1, -25, accuracy: 1e-9)
+    let editionRL = OverlayRegistration.logicalRow(
+      StructureRow(left: 15, top: 100, right: 35, bottom: 200, em: 14, baseline: 25),
+      axis: .verticalRL)
+    XCTAssertTrue(StructurePairing.within(editionRL, logicalRL, leading: 24))
+
+    // 3. Vertical page with a horizontal marginal note whose baseline runs from (100, 250) to (200, 250).
+    let horizontalNoteBox = StructureRow(left: 100, top: 236, right: 200, bottom: 254)
+    let laidHorizontalNote = LaidScanLine(
+      row: OverlayRegistration.ScanRow(box: horizontalNoteBox, lines: []),
+      baselineSegment: (x1: 100, y1: 250, x2: 200, y2: 250))
+    let projectedHoriz = laidHorizontalNote.projected(for: .horizontalLTR)
+    XCTAssertEqual(projectedHoriz.box.baseline ?? -1, 250, accuracy: 1e-9)
+    let editionHoriz = StructureRow(left: 100, top: 236, right: 200, bottom: 254, em: 14, baseline: 250)
+    XCTAssertTrue(StructurePairing.within(editionHoriz, projectedHoriz.box, leading: 20))
+
+    // 4. Horizontal note without a baseline segment on a vertical page keeps `baseline == nil` (seated at bottom).
+    let noBaselineNote = LaidScanLine(
+      row: OverlayRegistration.ScanRow(box: horizontalNoteBox, lines: []),
+      baselineSegment: nil)
+    let projectedNoBaseline = noBaselineNote.projected(for: .horizontalLTR)
+    XCTAssertNil(projectedNoBaseline.box.baseline)
+    XCTAssertEqual(projectedNoBaseline.box.seated, 254, accuracy: 1e-9)
+  }
+
   func testHomographyRejectsProjectionPoleInsidePage() {
     let square: [Double] = [0, 0, 100, 0, 100, 100, 0, 100]
     XCTAssertNil(Homography(from: square, to: [0, 0, 100, 100, 100, 0, 0, 100]))
@@ -765,5 +942,59 @@ final class HitTestingHomographyAndAxisTests: XCTestCase {
     let localDrawing = try XCTUnwrap(SVGDrawingHitTest.parseDrawingXML(localUseSVG))
     XCTAssertTrue(localDrawing.containsPaintedPoint(normalizedX: 0.75, normalizedY: 0.75))
     XCTAssertFalse(localDrawing.containsPaintedPoint(normalizedX: 0.25, normalizedY: 0.25))
+  }
+
+  func testWordFragmentsAndLineBandsMergeTallShortSameLineGlyphsWhilePreservingDropCapsAndWrappedLines() {
+    // Horizontal capital `P` (height 18) + short lowercase `e` (height 10) on the same baseline
+    // have ratio 1.8 > 1.5, yet belong to one visual fragment and one line band.
+    let horizZones = [
+      ScanWordZone(
+        id: "z-P", block: 0, line: 2,
+        polygon: [100, 82, 112, 82, 112, 100, 100, 100], box: [100, 82, 112, 100], baseline: []),
+      ScanWordZone(
+        id: "z-e", block: 0, line: 2,
+        polygon: [113, 90, 121, 90, 121, 100, 113, 100], box: [113, 90, 121, 100], baseline: []),
+      // Tall ascender+descender `ſ` (height 23) + lowercase `e` (height 10), ratio 2.3.
+      ScanWordZone(
+        id: "z-slong", block: 0, line: 2,
+        polygon: [122, 82, 130, 82, 130, 105, 122, 105], box: [122, 82, 130, 105], baseline: []),
+      // Wrapped continuation on the next physical line must still split cleanly.
+      ScanWordZone(
+        id: "z-wrap", block: 0, line: 3,
+        polygon: [100, 112, 125, 112, 125, 122, 100, 122], box: [100, 112, 125, 122], baseline: []),
+    ]
+    let horizFrags = OverlayRegistration.wordFragments(["z-P", "z-e", "z-slong", "z-wrap"], in: horizZones)
+    XCTAssertEqual(horizFrags.count, 2)
+    XCTAssertEqual(horizFrags[0].box, [100, 82, 130, 105])
+    XCTAssertEqual(horizFrags[0].fragmentIndex, 0)
+    XCTAssertEqual(horizFrags[1].box, [100, 112, 125, 122])
+    XCTAssertEqual(horizFrags[1].fragmentIndex, 1)
+
+    let horizBands = OverlayRegistration.lineBands([
+      (block: 0, line: 2, box: [100, 82, 112, 100]),
+      (block: 0, line: 2, box: [113, 90, 121, 100]),
+      (block: 0, line: 2, box: [122, 82, 130, 105]),
+      (block: 0, line: 3, box: [100, 112, 125, 122]),
+    ], vertical: false)
+    XCTAssertEqual(horizBands, [[100, 82, 130, 105], [100, 112, 125, 122]])
+
+    // Vertical CJK wide glyph `一` (width 20, x=[200,220]) + narrow centered glyph `丨`
+    // (width 6, x=[207,213], ratio 3.33) in the same column merge into one fragment and band.
+    let vertZones = [
+      ScanWordZone(
+        id: "z-wide", block: 0, line: 0,
+        polygon: [200, 100, 220, 100, 220, 108, 200, 108], box: [200, 100, 220, 108], baseline: []),
+      ScanWordZone(
+        id: "z-narrow", block: 0, line: 0,
+        polygon: [207, 110, 213, 110, 213, 130, 207, 130], box: [207, 110, 213, 130], baseline: []),
+    ]
+    let vertFrags = OverlayRegistration.wordFragments(["z-wide", "z-narrow"], in: vertZones, vertical: true)
+    XCTAssertEqual(vertFrags.count, 1)
+    XCTAssertEqual(vertFrags[0].box, [200, 100, 220, 130])
+    let vertBands = OverlayRegistration.lineBands([
+      (block: 0, line: 0, box: [200, 100, 220, 108]),
+      (block: 0, line: 0, box: [207, 110, 213, 130]),
+    ], vertical: true)
+    XCTAssertEqual(vertBands, [[200, 100, 220, 130]])
   }
 }

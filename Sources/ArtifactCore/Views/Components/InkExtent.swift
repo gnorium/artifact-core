@@ -101,53 +101,75 @@ struct InkExtent {
     self.bottom = max(self.bottom, bottom)
   }
 
-  /// Whether a text node's client rects all lie on a single line (overlapping
-  /// in Y for horizontal writing, or overlapping in X for vertical writing).
-  static func isSingleLine(_ clientRects: [MeasuredRect], axis: WritingAxis) -> Bool {
-    guard let first = clientRects.first else { return false }
-    if axis.isVertical {
-      return clientRects.allSatisfy { $0.left < first.right && first.left < $0.right }
-    }
-    return clientRects.allSatisfy { $0.top < first.bottom && first.top < $0.bottom }
+  /// Whether `candidate` lies on the same horizontal line or vertical column
+  /// as `reference`: requires substantial cross-axis overlap (> half the
+  /// smaller extent) and bounded center distance (< half the larger extent),
+  /// matching `StructurePairing`'s half-extent criterion.
+  static func sameCrossAxisBand(
+    reference: MeasuredRect, candidate: MeasuredRect, axis: WritingAxis
+  ) -> Bool {
+    let refLo = axis.isVertical ? reference.left : reference.top
+    let refHi = axis.isVertical ? reference.right : reference.bottom
+    let candLo = axis.isVertical ? candidate.left : candidate.top
+    let candHi = axis.isVertical ? candidate.right : candidate.bottom
+    let refExtent = refHi - refLo
+    let candExtent = candHi - candLo
+    let minExtent = min(refExtent, candExtent)
+    let maxExtent = max(refExtent, candExtent)
+    guard minExtent > 0, maxExtent > 0 else { return false }
+    let overlap = min(refHi, candHi) - max(refLo, candLo)
+    guard overlap > minExtent / 2 else { return false }
+    let centerDist = abs((refLo + refHi) / 2 - (candLo + candHi) / 2)
+    return centerDist < maxExtent / 2
   }
 
-  /// Groups measured glyphs into contiguous line runs (Y-overlap for
-  /// horizontal text) or column runs (X-overlap tracking running column
-  /// `minLeft`/`maxRight` for vertical text) without dropping intermediate
-  /// glyphs.
+  /// Whether a text node's client rects all lie on a single line (substantial
+  /// cross-axis overlap in Y for horizontal writing, or in X for vertical
+  /// writing, against the widest/tallest stable reference rect).
+  static func isSingleLine(_ clientRects: [MeasuredRect], axis: WritingAxis) -> Bool {
+    guard var reference = clientRects.first else { return false }
+    var bestExtent = axis.isVertical ? reference.width : reference.height
+    for rect in clientRects {
+      let extent = axis.isVertical ? rect.width : rect.height
+      if extent > bestExtent {
+        bestExtent = extent
+        reference = rect
+      }
+    }
+    guard bestExtent > 0 else { return false }
+    return clientRects.allSatisfy {
+      sameCrossAxisBand(reference: reference, candidate: $0, axis: axis)
+    }
+  }
+
+  /// Groups measured glyphs into contiguous line runs (horizontal text) or
+  /// column runs (vertical text) using substantial cross-axis overlap against
+  /// a stable single-glyph reference interval so adjacent overlapping columns
+  /// or tightly spaced lines never bridge transitively.
   static func groupGlyphs(
     _ glyphs: [(start: Int, end: Int, from: Int, to: Int, rect: MeasuredRect)],
     axis: WritingAxis
   ) -> [GlyphRun] {
-    var grouped: [(run: GlyphRun, minCross: Double, maxCross: Double)] = []
+    var grouped: [(run: GlyphRun, reference: MeasuredRect)] = []
     for glyph in glyphs {
       let rect = glyph.rect
-      if axis.isVertical {
-        if let last = grouped.last, rect.left < last.maxCross && last.minCross < rect.right {
-          let idx = grouped.count - 1
-          grouped[idx].run.end = glyph.end
-          grouped[idx].run.to = glyph.to
-          grouped[idx].run.lastRect = rect
-          grouped[idx].minCross = min(last.minCross, rect.left)
-          grouped[idx].maxCross = max(last.maxCross, rect.right)
-        } else {
-          let run = GlyphRun(
-            start: glyph.start, end: glyph.end, from: glyph.from, to: glyph.to,
-            firstRect: rect, lastRect: rect)
-          grouped.append((run, rect.left, rect.right))
+      if let last = grouped.last,
+        sameCrossAxisBand(reference: last.reference, candidate: rect, axis: axis)
+      {
+        let idx = grouped.count - 1
+        grouped[idx].run.end = glyph.end
+        grouped[idx].run.to = glyph.to
+        grouped[idx].run.lastRect = rect
+        let refExtent = axis.isVertical ? last.reference.width : last.reference.height
+        let candExtent = axis.isVertical ? rect.width : rect.height
+        if candExtent > refExtent {
+          grouped[idx].reference = rect
         }
       } else {
-        if let last = grouped.last, rect.top < last.maxCross && last.minCross < rect.bottom {
-          let idx = grouped.count - 1
-          grouped[idx].run.end = glyph.end
-          grouped[idx].run.to = glyph.to
-          grouped[idx].run.lastRect = rect
-        } else {
-          let run = GlyphRun(
-            start: glyph.start, end: glyph.end, from: glyph.from, to: glyph.to,
-            firstRect: rect, lastRect: rect)
-          grouped.append((run, rect.top, rect.bottom))
-        }
+        let run = GlyphRun(
+          start: glyph.start, end: glyph.end, from: glyph.from, to: glyph.to,
+          firstRect: rect, lastRect: rect)
+        grouped.append((run, rect))
       }
     }
     return grouped.map { $0.run }

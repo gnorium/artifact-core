@@ -1,7 +1,326 @@
+import EmbeddedSwiftUtilities
+
+/// Outcome when `TileCompositor` exhausts its direct-image queue (`ArchiveCopyQueue`).
+/// Preserves retryable `loadFailure` whenever archived copies existed (`hasDirectImages`),
+/// reserving permanent `noImage` strictly for genuinely media-less or blank canvases.
+enum DirectImageExhaustionOutcome: Sendable, Equatable {
+  case useLiveService
+  case loadFailure
+  case noImage
+
+  static func resolve(
+    hasDirectImages: Bool, serviceAllowed: Bool, isBlank: Bool, hasValidService: Bool
+  ) -> DirectImageExhaustionOutcome {
+    if serviceAllowed && !isBlank && hasValidService {
+      return .useLiveService
+    }
+    if hasDirectImages && !isBlank {
+      return .loadFailure
+    }
+    return .noImage
+  }
+}
+
+/// Pure request-selection planner shared by `TileCompositor.flush`,
+/// `TileCompositor.openingURLs`, and server-side unit tests.
+struct CompositorRequestPlan: Sendable, Equatable {
+  enum Mode: Sendable, Equatable {
+    case whole(width: Int)
+    case wholeMax
+    case tiles(scale: Int, tileCount: Int, degraded: Bool)
+    case none
+  }
+
+  let copyWidths: [Int]
+  let copyWholeMax: Bool
+  let mode: Mode
+  let degraded: Bool
+  let hasProbeTile: Bool
+  let probeScale: Int
+
+  static func badWidthHeight(pyramid: TilePyramid, width: Int) -> Int {
+    guard let info = pyramid.info, !info.supportsArbitrarySizes else { return 0 }
+    return pyramid.advertisedSize(forWidth: width)?.height ?? pyramid.height(atWidth: width)
+  }
+
+  static func copyWidths(
+    pyramid: TilePyramid, viewportW: Double, viewportH: Double, density: Double,
+    unusable: (Int, Int) -> Bool
+  ) -> [Int] {
+    let fit = min(viewportW / Double(pyramid.canvasWidth), viewportH / Double(pyramid.canvasHeight))
+    let fitNeeded = pyramid.neededWidth(zoom: fit, density: density)
+    guard
+      let fitWidth = pyramid.wholeWidth(
+        atLeast: fitNeeded,
+        unusable: { unusable($0, badWidthHeight(pyramid: pyramid, width: $0)) })
+    else { return [] }
+    var widths = [fitWidth]
+    if let below = pyramid.wholeWidth(
+      atLeast: Int.max, below: fitWidth,
+      unusable: { unusable($0, badWidthHeight(pyramid: pyramid, width: $0)) })
+    {
+      widths.insert(below, at: 0)
+    }
+    return widths
+  }
+
+  static func openingURLs(
+    serviceID: String, pyramid: TilePyramid, viewportW: Double, viewportH: Double,
+    density: Double, format: String, unusable: (Int, Int) -> Bool
+  ) -> [String] {
+    let base = TilePyramid.base(serviceID)
+    let widths = copyWidths(
+      pyramid: pyramid, viewportW: viewportW, viewportH: viewportH, density: density,
+      unusable: unusable)
+    if !widths.isEmpty {
+      return widths.map { pyramid.wholeURL(service: base, width: $0, format: format) }
+    }
+    if pyramid.canRequestWholeMax {
+      return [pyramid.wholeMaxURL(service: base, format: format)]
+    }
+    return []
+  }
+
+  static func plan(
+    pyramid: TilePyramid,
+    viewportW: Double, viewportH: Double,
+    panX: Double, panY: Double, zoom: Double, density: Double,
+    tileGate: HostHealth.Gate, wholeGate: HostHealth.Gate,
+    unusable: (Int, Int) -> Bool
+  ) -> CompositorRequestPlan {
+    let copies = copyWidths(
+      pyramid: pyramid, viewportW: viewportW, viewportH: viewportH, density: density,
+      unusable: unusable)
+    let copyMax = copies.isEmpty && pyramid.canRequestWholeMax
+    let neededWidth = pyramid.neededWidth(zoom: zoom, density: density)
+    let inView =
+      (Double(pyramid.canvasWidth) * zoom).rounded() <= viewportW.rounded()
+      && (Double(pyramid.canvasHeight) * zoom).rounded() <= viewportH.rounded()
+    let whole = pyramid.wholeWidth(
+      atLeast: neededWidth,
+      unusable: { unusable($0, badWidthHeight(pyramid: pyramid, width: $0)) })
+    let wholeEnough = whole.map { $0 >= neededWidth } ?? false
+
+    if (inView && wholeEnough) || !pyramid.hasTiles {
+      if let whole {
+        return CompositorRequestPlan(
+          copyWidths: copies, copyWholeMax: copyMax, mode: .whole(width: whole),
+          degraded: false, hasProbeTile: false, probeScale: 0)
+      }
+      if pyramid.canRequestWholeMax {
+        return CompositorRequestPlan(
+          copyWidths: copies, copyWholeMax: copyMax, mode: .wholeMax,
+          degraded: false, hasProbeTile: false, probeScale: 0)
+      }
+      return CompositorRequestPlan(
+        copyWidths: copies, copyWholeMax: copyMax, mode: .none,
+        degraded: false, hasProbeTile: false, probeScale: 0)
+    }
+
+    if tileGate == .open {
+      let idealScale = pyramid.tileScale(needed: neededWidth)
+      if let fitted = pyramid.fittedVisibleTiles(
+        needed: neededWidth, panX: panX, panY: panY, zoom: zoom,
+        viewportWidth: viewportW, viewportHeight: viewportH)
+      {
+        let isDegraded = fitted.scale > idealScale
+        return CompositorRequestPlan(
+          copyWidths: copies, copyWholeMax: copyMax,
+          mode: .tiles(scale: fitted.scale, tileCount: fitted.tiles.count, degraded: isDegraded),
+          degraded: isDegraded, hasProbeTile: false, probeScale: 0)
+      }
+      if wholeGate != .closed {
+        if let whole {
+          return CompositorRequestPlan(
+            copyWidths: copies, copyWholeMax: copyMax, mode: .whole(width: whole),
+            degraded: true, hasProbeTile: false, probeScale: 0)
+        }
+        if pyramid.canRequestWholeMax {
+          return CompositorRequestPlan(
+            copyWidths: copies, copyWholeMax: copyMax, mode: .wholeMax,
+            degraded: true, hasProbeTile: false, probeScale: 0)
+        }
+      }
+      return CompositorRequestPlan(
+        copyWidths: copies, copyWholeMax: copyMax, mode: .none,
+        degraded: true, hasProbeTile: false, probeScale: 0)
+    }
+
+    let mode: Mode
+    if wholeGate != .closed {
+      if let whole {
+        mode = .whole(width: whole)
+      } else if pyramid.canRequestWholeMax {
+        mode = .wholeMax
+      } else {
+        mode = .none
+      }
+    } else {
+      mode = .none
+    }
+    var hasProbe = false
+    var probeScale = 0
+    if tileGate == .probe,
+      let fitted = pyramid.fittedVisibleTiles(
+        needed: neededWidth, panX: panX, panY: panY, zoom: zoom,
+        viewportWidth: viewportW, viewportHeight: viewportH),
+      !fitted.tiles.isEmpty
+    {
+      hasProbe = true
+      probeScale = fitted.scale
+    }
+    return CompositorRequestPlan(
+      copyWidths: copies, copyWholeMax: copyMax, mode: mode,
+      degraded: true, hasProbeTile: hasProbe, probeScale: probeScale)
+  }
+}
+
+/// Bounded loaded-tile retention and decoded-pixel eviction policy executed on
+/// every `TileCompositor.flush()` and `settle()`.
+struct TileRetentionPolicy: Sendable {
+  /// Maximum retained tiles across pinned selection and transition coverage.
+  static let defaultMaxTiles = 384
+  /// Maximum estimated decoded pixels (~128 MiB RGBA) retained across tiles.
+  static let defaultMaxPixels: Int64 = 33_554_432
+
+  struct Viewport: Sendable, Equatable {
+    let panX: Double
+    let panY: Double
+    let zoom: Double
+    let width: Double
+    let height: Double
+
+    func intersects(x: Double, y: Double, width w: Double, height h: Double) -> Bool {
+      guard zoom.isFinite, zoom > 0, panX.isFinite, panY.isFinite,
+        width.isFinite, width > 0, height.isFinite, height > 0,
+        x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0, h > 0
+      else { return false }
+      let visLeft = -panX / zoom
+      let visTop = -panY / zoom
+      let visRight = (width - panX) / zoom
+      let visBottom = (height - panY) / zoom
+      return x < visRight && (x + w) > visLeft && y < visBottom && (y + h) > visTop
+    }
+  }
+
+  struct Entry: Sendable {
+    let index: Int
+    let rank: Int
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+    let decodedPixels: Int64
+    let loaded: Bool
+    let pinned: Bool
+    let lastUsed: Int
+  }
+
+  let maxTiles: Int
+  let maxPixels: Int64
+
+  init(
+    maxTiles: Int = TileRetentionPolicy.defaultMaxTiles,
+    maxPixels: Int64 = TileRetentionPolicy.defaultMaxPixels
+  ) {
+    self.maxTiles = max(1, maxTiles)
+    self.maxPixels = max(1, maxPixels)
+  }
+
+  static func estimatedPixels(width: Int, height: Int) -> Int64 {
+    let w = Int64(max(1, width))
+    let h = Int64(max(1, height))
+    let (prod, overflow) = w.multipliedReportingOverflow(by: h)
+    return overflow ? Int64.max : prod
+  }
+
+  private static func saturatingAdd(_ a: Int64, _ b: Int64) -> Int64 {
+    let (sum, overflow) = a.addingReportingOverflow(b)
+    return overflow ? Int64.max : sum
+  }
+
+  /// Returns indices of `entries` to evict during `flush()`:
+  /// 1. Every unloaded non-pinned entry.
+  /// 2. While retained count exceeds `maxTiles` or estimated decoded pixels
+  ///    exceed `maxPixels`, evicts non-pinned loaded entries—offscreen tiles
+  ///    first (LRU by `lastUsed`), then visible transition coverage furthest
+  ///    from `neededRank` (LRU by `lastUsed`). Pinned entries are never evicted.
+  func evictionsForFlush(
+    entries: [Entry], viewport: Viewport, neededRank: Int
+  ) -> [Int] {
+    var evicted: [Int] = []
+    var offscreenCandidates: [Entry] = []
+    var visibleCandidates: [Entry] = []
+    var retainedCount = 0
+    var retainedPixels: Int64 = 0
+
+    for entry in entries {
+      if !entry.pinned && !entry.loaded {
+        evicted.append(entry.index)
+        continue
+      }
+      retainedCount += 1
+      retainedPixels = Self.saturatingAdd(retainedPixels, max(0, entry.decodedPixels))
+      if !entry.pinned {
+        if viewport.intersects(x: entry.x, y: entry.y, width: entry.width, height: entry.height) {
+          visibleCandidates.append(entry)
+        } else {
+          offscreenCandidates.append(entry)
+        }
+      }
+    }
+
+    guard retainedCount > maxTiles || retainedPixels > maxPixels else {
+      return evicted
+    }
+
+    offscreenCandidates.sort { lhs, rhs in
+      if lhs.lastUsed != rhs.lastUsed { return lhs.lastUsed < rhs.lastUsed }
+      return lhs.index < rhs.index
+    }
+    for entry in offscreenCandidates {
+      if retainedCount <= maxTiles && retainedPixels <= maxPixels { break }
+      evicted.append(entry.index)
+      retainedCount -= 1
+      retainedPixels = max(0, retainedPixels - max(0, entry.decodedPixels))
+    }
+
+    guard retainedCount > maxTiles || retainedPixels > maxPixels else {
+      return evicted
+    }
+
+    visibleCandidates.sort { lhs, rhs in
+      let distL = abs(Int64(lhs.rank) - Int64(neededRank))
+      let distR = abs(Int64(rhs.rank) - Int64(neededRank))
+      if distL != distR { return distL > distR }
+      if lhs.lastUsed != rhs.lastUsed { return lhs.lastUsed < rhs.lastUsed }
+      return lhs.index < rhs.index
+    }
+    for entry in visibleCandidates {
+      if retainedCount <= maxTiles && retainedPixels <= maxPixels { break }
+      evicted.append(entry.index)
+      retainedCount -= 1
+      retainedPixels = max(0, retainedPixels - max(0, entry.decodedPixels))
+    }
+
+    return evicted
+  }
+
+  /// Whether a finer loaded non-pinned tile should remain during degraded
+  /// settlement: requires it to intersect the current viewport so offscreen
+  /// finer tiles cannot accumulate unboundedly across pans.
+  static func keepFinerOnDegradedSettle(
+    rank: Int, neededRank: Int,
+    x: Double, y: Double, width: Double, height: Double,
+    viewport: Viewport
+  ) -> Bool {
+    rank > neededRank && viewport.intersects(x: x, y: y, width: width, height: height)
+  }
+}
+
 #if CLIENT
   import CSSBuilder
   import DOMBuilder
-  import EmbeddedSwiftUtilities
   import WebAPIs
   import WebTypes
 
@@ -50,6 +369,10 @@
       let height: Double
       /// The width of the whole image it asks for, 0 for any other.
       let wholeWidth: Int
+      /// Exact height exclusion key for non-arbitrary whole-image requests (0 otherwise).
+      let wholeHeight: Int
+      /// Estimated decoded image pixels for bounded retention eviction.
+      let decodedPixels: Int64
       /// One of the canvas's first copies (the fit's size and the one
       /// below), kept under everything until the canvas is put away.
       let isCopy: Bool
@@ -61,17 +384,23 @@
       var failed = false
       var attempts = 0
       var startedAt: Double = 0
+      /// Monotonic flush tick when this tile was last pinned/used.
+      var lastUsed = 0
       /// The one request that tests the host.
       var probe = false
       /// Out with as many others as a browser sends to a host at once.
       var suspect = false
+      /// Single-use host health reservation for the currently active request.
+      var reservation: HostHealth.RequestReservation?
+      /// Generation counter rejecting late DOM/timer callbacks after retry or release.
+      var requestGeneration = 0
       var loadListener: Int32 = -1
       var errorListener: Int32 = -1
       var timeoutTimer: Int32 = -1
 
       init(
         key: TileKey, rank: Int, kind: HostHealth.Kind, health: HostHealth, url: String, x: Double, y: Double,
-        width: Double, height: Double, wholeWidth: Int, isCopy: Bool
+        width: Double, height: Double, wholeWidth: Int, wholeHeight: Int = 0, decodedPixels: Int64, isCopy: Bool
       ) {
         self.key = key
         self.rank = rank
@@ -83,6 +412,8 @@
         self.width = width
         self.height = height
         self.wholeWidth = wholeWidth
+        self.wholeHeight = wholeHeight
+        self.decodedPixels = decodedPixels
         self.isCopy = isCopy
       }
     }
@@ -119,6 +450,14 @@
     /// A plain image shown whole in place of the service—the archived copy
     /// of what was sent: no tiles.
     private var plainImage: String = ""
+    /// Whether `setCanvas` was configured with at least one direct/archived
+    /// plain image URL (separating transient archive failure from blank pages).
+    private var hasDirectImages = false
+    /// Retained direct image URLs so `resetHealth()` resets their hosts on retry.
+    private var directImageURLs: [String] = []
+    /// Bounded loaded-tile retention policy applied on every flush.
+    private let retentionPolicy = TileRetentionPolicy()
+    private var flushTick = 0
     /// Deferred-aware queue retaining cooling archived copies until eligible.
     private var copyQueue = ArchiveCopyQueue()
     /// Archived copy currently waiting on a closed host gate before starting.
@@ -217,6 +556,8 @@
       setSpinner(true)
       self.serviceID = serviceID
       plainImage = ""
+      hasDirectImages = !images.isEmpty
+      directImageURLs = images
       copyQueue.reset(images)
       waitingOnDeferredCopy = nil
       serviceAllowed = live && !blank
@@ -356,7 +697,8 @@
         observeHealth(host)
         let tile = Tile(
           key: .plain, rank: 0, kind: .whole, health: host, url: image, x: 0, y: 0, width: Double(frameW),
-          height: Double(frameH), wholeWidth: 0, isCopy: true)
+          height: Double(frameH), wholeWidth: 0,
+          decodedPixels: TileRetentionPolicy.estimatedPixels(width: frameW, height: frameH), isCopy: true)
         tiles[.plain] = tile
         copyKeys = [.plain]
         queue = [.plain]
@@ -371,7 +713,8 @@
         observeDeferredHosts(observed)
         let tile = Tile(
           key: .plain, rank: 0, kind: .whole, health: host, url: image, x: 0, y: 0, width: Double(frameW),
-          height: Double(frameH), wholeWidth: 0, isCopy: true)
+          height: Double(frameH), wholeWidth: 0,
+          decodedPixels: TileRetentionPolicy.estimatedPixels(width: frameW, height: frameH), isCopy: true)
         tiles[.plain] = tile
         copyKeys = [.plain]
         queue = [.plain]
@@ -383,17 +726,27 @@
       plainImage = ""
       health = nil
       unobserveHealth()
-      guard serviceAllowed, !isBlank, frameW > 0, frameH > 0, !stringIsEmpty(serviceID) else {
+      let exhaustion = DirectImageExhaustionOutcome.resolve(
+        hasDirectImages: hasDirectImages,
+        serviceAllowed: serviceAllowed,
+        isBlank: isBlank,
+        hasValidService: frameW > 0 && frameH > 0 && !stringIsEmpty(serviceID))
+      switch exhaustion {
+      case .useLiveService:
+        flushed = false
+        beginService()
+        if pendingVW > 0 { flush() }
+      case .loadFailure:
+        setSpinner(false)
+        settle()
+        onLoadFailure?(true)
+      case .noImage:
         // Nothing drawn: whoever waits for the view is told it has all it
         // will, and the reader that the page has no image.
         setSpinner(false)
         settle()
         onNoImage?()
-        return
       }
-      flushed = false
-      beginService()
-      if pendingVW > 0 { flush() }
     }
 
     private func observeHealth(_ target: HostHealth?) {
@@ -514,10 +867,13 @@
     }
 
     /// Resets the host's breaker cooldowns, bad widths, and terminal info flag
-    /// for an explicit retry.
+    /// for an explicit retry (including archived plain-image hosts).
     func resetHealth() {
       infoTerminal = false
       health?.reset()
+      for url in directImageURLs {
+        ImageServices.health(forURL: url).reset()
+      }
     }
 
     /// `callback`, once the view has every image it needs (or has given up
@@ -575,6 +931,9 @@
       flushed = false
       health = nil
       plainImage = ""
+      hasDirectImages = false
+      directImageURLs = []
+      flushTick = 0
       copyQueue.reset([])
       isBlank = false
       settledCallbacks = []
@@ -599,11 +958,10 @@
       let info = ImageServices.info(of: base)
       let pyramid = TilePyramid(canvasWidth: width, canvasHeight: height, info: info)
       let format = info?.format ?? ServiceInfo.defaultFormat
-      var urls: [String] = []
-      for copy in copyWidths(pyramid: pyramid, viewportW: viewportW, viewportH: viewportH, health: health, now: now) {
-        urls.append(pyramid.wholeURL(service: base, width: copy, format: format))
-      }
-      return urls
+      return CompositorRequestPlan.openingURLs(
+        serviceID: base, pyramid: pyramid, viewportW: viewportW, viewportH: viewportH,
+        density: devicePixelRatio, format: format,
+        unusable: { w, h in health.isBad(service: base, width: w, height: h, now: now) })
     }
 
     /// How long a neighbor's preload may wait for the host of `serviceID`:
@@ -622,19 +980,12 @@
     /// below the fit's, then the fit's—the narrowest the host serves at
     /// least as wide as the fit shows on this screen.
     private static func copyWidths(
-      pyramid: TilePyramid, viewportW: Double, viewportH: Double, health: HostHealth, now: Double
+      pyramid: TilePyramid, viewportW: Double, viewportH: Double, health: HostHealth,
+      serviceBase: String, now: Double
     ) -> [Int] {
-      let fit = min(viewportW / Double(pyramid.canvasWidth), viewportH / Double(pyramid.canvasHeight))
-      let fitNeeded = pyramid.neededWidth(zoom: fit, density: devicePixelRatio)
-      guard let fitWidth = pyramid.wholeWidth(atLeast: fitNeeded, unusable: { health.isBad(width: $0, now: now) })
-      else { return [] }
-      var widths = [fitWidth]
-      if let below = pyramid.wholeWidth(
-        atLeast: Int.max, below: fitWidth, unusable: { health.isBad(width: $0, now: now) })
-      {
-        widths.insert(below, at: 0)
-      }
-      return widths
+      CompositorRequestPlan.copyWidths(
+        pyramid: pyramid, viewportW: viewportW, viewportH: viewportH, density: devicePixelRatio,
+        unusable: { w, h in health.isBad(service: serviceBase, width: w, height: h, now: now) })
     }
 
     private func setSpinner(_ shown: Bool) {
@@ -643,8 +994,13 @@
       spinnerEl?.setAttribute(data("visible"), shown ? "true" : "false")
     }
 
-    /// Asks for what the view needs now and lets go of the requests it no
-    /// longer needs.
+    private var currentViewport: TileRetentionPolicy.Viewport {
+      TileRetentionPolicy.Viewport(
+        panX: pendingPanX, panY: pendingPanY, zoom: pendingZoom, width: pendingVW, height: pendingVH)
+    }
+
+    /// Asks for what the view needs now, lets go of requests it no longer
+    /// needs, and enforces the bounded loaded-tile retention budget.
     private func flush(readMetadata: Bool = true) {
       guard showing, drawsService, frameW > 0, frameH > 0, pendingZoom > 0, pendingVW > 0,
         pendingVH > 0, let health
@@ -653,14 +1009,28 @@
       if readMetadata { readInfo() }
       let now = ImageServices.now
       let zoom = pendingZoom
-      let unusable: (Int) -> Bool = { health.isBad(width: $0, now: now) }
+      let serviceBase = TilePyramid.base(serviceID)
+      let unusablePair: (Int, Int) -> Bool = { w, h in
+        health.isBad(service: serviceBase, width: w, height: h, now: now)
+      }
+      let currentPyramid = self.pyramid
+      let unusableWidth: (Int) -> Bool = { w in
+        unusablePair(w, CompositorRequestPlan.badWidthHeight(pyramid: currentPyramid, width: w))
+      }
       // The first copies, once; again where one failed.
       var copiesHeld = false
       for key in copyKeys where !(tiles[key]?.failed ?? true) { copiesHeld = true }
       if !copiesHeld {
         copyKeys = []
-        for width in Self.copyWidths(pyramid: pyramid, viewportW: pendingVW, viewportH: pendingVH, health: health, now: now) {
-          copyKeys.append(requestWhole(width: width, health: health, isCopy: true))
+        let widths = Self.copyWidths(
+          pyramid: pyramid, viewportW: pendingVW, viewportH: pendingVH,
+          health: health, serviceBase: serviceBase, now: now)
+        if !widths.isEmpty {
+          for width in widths {
+            copyKeys.append(requestWhole(width: width, health: health, isCopy: true))
+          }
+        } else if pyramid.canRequestWholeMax {
+          copyKeys.append(requestWholeMax(health: health, isCopy: true))
         }
       }
       let neededWidth = pyramid.neededWidth(zoom: zoom, density: Self.devicePixelRatio)
@@ -668,16 +1038,17 @@
         (Double(frameW) * zoom).rounded() <= pendingVW.rounded()
         && (Double(frameH) * zoom).rounded() <= pendingVH.rounded()
       let tileGate = health.gate(.tile, now: now)
+      let wholeGate = health.gate(.whole, now: now)
       var wanted: [TileKey] = []
       var alongside: [TileKey] = []
       var rank = 0
       degraded = false
-      let whole = pyramid.wholeWidth(atLeast: neededWidth, unusable: unusable)
+      let whole = pyramid.wholeWidth(atLeast: neededWidth, unusable: unusableWidth)
       let wholeEnough = whole.map { $0 >= neededWidth } ?? false
       if (inView && wholeEnough) || !pyramid.hasTiles {
         // The whole image, at the size the view shows (or the widest the
-        // host serves, where it advertises no tiles; full/max on
-        // level-0 services without advertised sizes).
+        // host serves, where it advertises no tiles; constrained `max`/native
+        // `full` when no ladder rung is usable).
         if let whole {
           wanted.append(requestWhole(width: whole, health: health, isCopy: false))
           rank = whole
@@ -696,19 +1067,29 @@
           for tile in fitted.tiles {
             wanted.append(requestTile(scale: fitted.scale, column: tile.column, row: tile.row, health: health))
           }
-        } else if let whole, health.gate(.whole, now: now) != .closed {
+        } else if wholeGate != .closed {
           degraded = true
-          wanted.append(requestWhole(width: whole, health: health, isCopy: false))
-          rank = whole
+          if let whole {
+            wanted.append(requestWhole(width: whole, health: health, isCopy: false))
+            rank = whole
+          } else if pyramid.canRequestWholeMax {
+            wanted.append(requestWholeMax(health: health, isCopy: false))
+            rank = pyramid.width
+          }
         }
       } else {
         // Tiles are not answered (or not yet proven): the whole image the
         // host serves that comes nearest the view, and, when the host may
         // be tested, the tile nearest the view's middle.
         degraded = true
-        if let whole, health.gate(.whole, now: now) != .closed {
-          wanted.append(requestWhole(width: whole, health: health, isCopy: false))
-          rank = whole
+        if wholeGate != .closed {
+          if let whole {
+            wanted.append(requestWhole(width: whole, health: health, isCopy: false))
+            rank = whole
+          } else if pyramid.canRequestWholeMax {
+            wanted.append(requestWholeMax(health: health, isCopy: false))
+            rank = pyramid.width
+          }
         }
         if tileGate == .probe {
           if let fitted = pyramid.fittedVisibleTiles(
@@ -726,9 +1107,44 @@
       // A request testing the host runs to its end, wherever the view has
       // gone: its answer is what the host is learned by.
       for (key, tile) in tiles where tile.probe && tile.started && !contains(alongside, key) { alongside.append(key) }
-      // Requests the view has left, not yet answered, go.
       let keep = copyKeys + wanted + alongside
-      dropTiles { [self] tile in !tile.loaded && !contains(keep, tile.key) }
+      flushTick &+= 1
+      for key in keep {
+        tiles[key]?.lastUsed = flushTick
+      }
+      // Evict unloaded obsolete requests and enforce the bounded loaded-tile
+      // count and decoded-pixel budget on every flush.
+      var orderedKeys: [TileKey] = []
+      orderedKeys.reserveCapacity(tiles.count)
+      var entries: [TileRetentionPolicy.Entry] = []
+      entries.reserveCapacity(tiles.count)
+      for (key, tile) in tiles {
+        let index = orderedKeys.count
+        orderedKeys.append(key)
+        entries.append(
+          TileRetentionPolicy.Entry(
+            index: index,
+            rank: tile.rank,
+            x: tile.x,
+            y: tile.y,
+            width: tile.width,
+            height: tile.height,
+            decodedPixels: tile.decodedPixels,
+            loaded: tile.loaded,
+            pinned: contains(keep, key),
+            lastUsed: tile.lastUsed))
+      }
+      let evictIndices = retentionPolicy.evictionsForFlush(
+        entries: entries, viewport: currentViewport, neededRank: rank)
+      if !evictIndices.isEmpty {
+        for idx in evictIndices {
+          let key = orderedKeys[idx]
+          if let tile = tiles.removeValue(forKey: key) {
+            release(tile)
+          }
+        }
+        pruneEmptyRankGroups()
+      }
       // Asked for in the order the view needs them.
       queue = keep.filter { key in
         guard let tile = tiles[key] else { return false }
@@ -745,21 +1161,28 @@
 
     private func requestWhole(width: Int, health: HostHealth, isCopy: Bool) -> TileKey {
       let key = TileKey.whole(width)
+      let badH = CompositorRequestPlan.badWidthHeight(pyramid: pyramid, width: width)
+      let estH = pyramid.advertisedSize(forWidth: width)?.height ?? pyramid.height(atWidth: width)
       ensure(
         Tile(
           key: key, rank: width, kind: .whole, health: health,
           url: pyramid.wholeURL(service: serviceID, width: width, format: imageFormat), x: 0, y: 0,
-          width: Double(frameW), height: Double(frameH), wholeWidth: width, isCopy: isCopy))
+          width: Double(frameW), height: Double(frameH), wholeWidth: width, wholeHeight: badH,
+          decodedPixels: TileRetentionPolicy.estimatedPixels(width: width, height: estH), isCopy: isCopy))
       return key
     }
 
     private func requestWholeMax(health: HostHealth, isCopy: Bool) -> TileKey {
       let key = TileKey.whole(0)
+      let estW = TilePyramid.maxLegalWholeWidth(width: pyramid.width, height: pyramid.height, info: pyramid.info)
+        ?? pyramid.width
+      let estH = pyramid.height(atWidth: estW)
       ensure(
         Tile(
           key: key, rank: pyramid.width, kind: .whole, health: health,
           url: pyramid.wholeMaxURL(service: serviceID, format: imageFormat), x: 0, y: 0,
-          width: Double(frameW), height: Double(frameH), wholeWidth: 0, isCopy: isCopy))
+          width: Double(frameW), height: Double(frameH), wholeWidth: 0, wholeHeight: 0,
+          decodedPixels: TileRetentionPolicy.estimatedPixels(width: estW, height: estH), isCopy: isCopy))
       return key
     }
 
@@ -771,12 +1194,15 @@
       let overlapX = column + 1 < pyramid.columns(scale: scale) ? scale : 0
       let overlapY = row + 1 < pyramid.rows(scale: scale) ? scale : 0
       let dest = pyramid.canvasRect(for: box, overlapX: overlapX, overlapY: overlapY)
+      let decodedW = max(1, TilePyramid.scaled(box.width, by: scale))
+      let decodedH = max(1, TilePyramid.scaled(box.height, by: scale))
       ensure(
         Tile(
           key: key, rank: TilePyramid.scaled(pyramid.width, by: scale), kind: .tile, health: health,
           url: pyramid.tileURL(service: serviceID, scale: scale, box: box, format: imageFormat),
           x: dest.x, y: dest.y, width: dest.width, height: dest.height,
-          wholeWidth: 0, isCopy: false))
+          wholeWidth: 0, wholeHeight: 0,
+          decodedPixels: TileRetentionPolicy.estimatedPixels(width: decodedW, height: decodedH), isCopy: false))
       return key
     }
 
@@ -810,31 +1236,48 @@
       scheduleChange()
     }
 
-    /// The request goes out, abandoned if it is not answered by the host's
-    /// fence (a probe never is).
+    /// The request goes out, abandoned if unanswered by its finite application
+    /// deadline (measured Tukey fence once available, else `HostHealth.initialTimeout`,
+    /// applied to probes and cold requests alike).
     private func start(_ tile: Tile, probe: Bool) {
       if tile.key == .plain, case .some = waitingOnDeferredCopy {
         waitingOnDeferredCopy = nil
         unobserveDeferredHosts()
       }
+      let now = ImageServices.now
+      tile.requestGeneration &+= 1
+      let generation = tile.requestGeneration
+      let reservation = tile.health.beginRequest(tile.kind, probe: probe, now: now)
+      tile.reservation = reservation
       tile.started = true
       tile.probe = probe
-      tile.startedAt = ImageServices.now
-      tile.suspect = tile.health.began(tile.kind, probe: probe)
+      tile.startedAt = now
+      tile.suspect = reservation.suspect
       if tile.element == nil { tile.element = makeElement(tile) }
-      guard let element = tile.element else { return }
+      guard let element = tile.element else {
+        tile.started = false
+        tile.probe = false
+        tile.reservation = nil
+        tile.health.cancelRequest(reservation)
+        return
+      }
       // Asked again: the same address is a new request only once it has gone.
       if tile.attempts > 0 { element.removeAttribute("href") }
-      tile.loadListener = element.addEventListener(.load) { [self] _ in answered(tile) }
-      tile.errorListener = element.addEventListener(.error) { [self] _ in failed(tile, timedOut: false) }
-      if !probe, let limit = tile.health.timeout(tile.kind) {
-        tile.timeoutTimer = window.setTimeout(HostHealth.clampedDelay(limit)) { [self] in
-          tile.timeoutTimer = -1
-          guard tile.started else { return }
-          // Cancelled, so its connection is free for what would be answered.
-          element.removeAttribute("href")
-          failed(tile, timedOut: true)
-        }
+      tile.loadListener = element.addEventListener(.load) { [self] _ in
+        guard tile.requestGeneration == generation else { return }
+        answered(tile)
+      }
+      tile.errorListener = element.addEventListener(.error) { [self] _ in
+        guard tile.requestGeneration == generation else { return }
+        failed(tile, timedOut: false)
+      }
+      tile.timeoutTimer = window.setTimeout(HostHealth.clampedDelay(reservation.timeoutMs)) { [self] in
+        guard tile.requestGeneration == generation else { return }
+        tile.timeoutTimer = -1
+        guard tile.started else { return }
+        // Cancelled, so its connection and probe slot are free for what would be answered.
+        element.removeAttribute("href")
+        failed(tile, timedOut: true)
       }
       element.setAttribute("href", tile.url)
     }
@@ -843,12 +1286,20 @@
       guard tile.started else { return }
       let now = ImageServices.now
       let latency = now - tile.startedAt
+      let reservation = tile.reservation
+      tile.reservation = nil
+      tile.requestGeneration &+= 1
       finishRequest(tile)
       tile.loaded = true
       tile.element?.setAttribute(data("loaded"), "true")
       isHandlingOutcome = true
-      if tile.wholeWidth > 0 { tile.health.clearBad(width: tile.wholeWidth) }
-      let changed = tile.health.finished(tile.kind, outcome: .answered(latency: latency), probe: tile.probe, now: now)
+      if tile.wholeWidth > 0 {
+        tile.health.clearBad(
+          service: TilePyramid.base(serviceID), width: tile.wholeWidth, height: tile.wholeHeight)
+      }
+      let changed = reservation.map {
+        tile.health.finishRequest($0, outcome: .answered(latency: latency), now: now)
+      } ?? false
       isHandlingOutcome = false
       tile.probe = false
       if changed { flush() } else { pump() }
@@ -859,11 +1310,14 @@
       guard tile.started else { return }
       let now = ImageServices.now
       let elapsed = now - tile.startedAt
+      let reservation = tile.reservation
+      tile.reservation = nil
+      tile.requestGeneration &+= 1
       finishRequest(tile)
       if pyramid.awaitDiscovery(wholeWidth: tile.wholeWidth, readingInfo: readingInfo) {
         tile.failed = true
         isHandlingOutcome = true
-        tile.health.cancelled(tile.kind, probe: tile.probe)
+        if let reservation { tile.health.cancelRequest(reservation) }
         isHandlingOutcome = false
         tile.probe = false
         return
@@ -874,7 +1328,7 @@
         // may never have been sent: not the host's failure. Let go, and
         // asked again at once.
         isHandlingOutcome = true
-        tile.health.cancelled(tile.kind, probe: tile.probe)
+        if let reservation { tile.health.cancelRequest(reservation) }
         isHandlingOutcome = false
         tile.probe = false
         queue.append(tile.key)
@@ -882,7 +1336,9 @@
         return
       }
       isHandlingOutcome = true
-      tile.health.finished(tile.kind, outcome: .failed(after: elapsed), probe: tile.probe, now: now)
+      if let reservation {
+        tile.health.finishRequest(reservation, outcome: .failed(after: elapsed), now: now)
+      }
       isHandlingOutcome = false
       tile.probe = false
       if tile.key == .plain {
@@ -890,8 +1346,10 @@
         return
       }
       if tile.wholeWidth > 0 {
-        // A width the host does not serve now: the next one is asked for.
-        tile.health.markBad(width: tile.wholeWidth, now: now, after: elapsed)
+        // A width the service does not serve now: the next one is asked for.
+        tile.health.markBad(
+          service: TilePyramid.base(serviceID), width: tile.wholeWidth, height: tile.wholeHeight,
+          now: now, after: elapsed)
       } else if tile.health.gate(tile.kind, now: now) == .open {
         // Asked again at once, while its class of request works; the
         // breaker bounds how often.
@@ -933,7 +1391,10 @@
       for entry in deferredHealthListeners {
         observedHosts.append(entry.host)
       }
-      guard let then = HostHealth.soonestChange(primary: health, additional: observedHosts, now: now) else {
+      guard let then = HostHealth.soonestChange(
+        primary: health, additional: observedHosts, now: now,
+        primaryService: drawsService ? TilePyramid.base(serviceID) : nil)
+      else {
         return
       }
       if changeTimer >= 0 {
@@ -958,10 +1419,15 @@
     /// whose `href` goes stops loading) and the bridge's hold on its
     /// element.
     private func release(_ tile: Tile) {
+      tile.requestGeneration &+= 1
+      let reservation = tile.reservation
+      tile.reservation = nil
       if tile.started {
         tile.started = false
-        tile.health.cancelled(tile.kind, probe: tile.probe)
         tile.probe = false
+        if let reservation {
+          tile.health.cancelRequest(reservation)
+        }
       }
       unlisten(tile)
       if tile.timeoutTimer >= 0 {
@@ -981,7 +1447,33 @@
         release(tile)
         dropped.append(key)
       }
-      for key in dropped { tiles.removeValue(forKey: key) }
+      if !dropped.isEmpty {
+        for key in dropped { tiles.removeValue(forKey: key) }
+        pruneEmptyRankGroups()
+      }
+    }
+
+    /// Removes SVG `<g data-rank>` groups that no longer hold any mounted tile
+    /// element so rank groups cannot accumulate across viewport changes.
+    private func pruneEmptyRankGroups() {
+      guard !rankGroups.isEmpty else { return }
+      var activeRanks: [Int] = []
+      for (_, tile) in tiles where tile.element != nil {
+        if !activeRanks.contains(tile.rank) {
+          activeRanks.append(tile.rank)
+        }
+      }
+      var kept: [(rank: Int, group: DOM.Element)] = []
+      kept.reserveCapacity(rankGroups.count)
+      for entry in rankGroups {
+        if activeRanks.contains(entry.rank) {
+          kept.append(entry)
+        } else {
+          container?.removeChild(entry.group)
+          entry.group.forgetIfDetached()
+        }
+      }
+      rankGroups = kept
     }
 
     private var isSettled: Bool {
@@ -1030,10 +1522,18 @@
       let rank = neededRank
       let wanted = needed
       let keepFiner = degraded
+      let viewport = currentViewport
       dropTiles { [self] tile in
         if tile.isCopy { return tile.failed }
         if contains(wanted, tile.key) || (tile.probe && tile.started) { return false }
-        if tile.rank > rank && keepFiner && tile.loaded { return false }
+        if keepFiner && tile.loaded
+          && TileRetentionPolicy.keepFinerOnDegradedSettle(
+            rank: tile.rank, neededRank: rank,
+            x: tile.x, y: tile.y, width: tile.width, height: tile.height,
+            viewport: viewport)
+        {
+          return false
+        }
         return true
       }
       let callbacks = settledCallbacks
