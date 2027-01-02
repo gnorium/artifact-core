@@ -109,4 +109,43 @@ final class PageInputAndRuleTests: XCTestCase {
       attribute("style", of: inputKnown),
       "--page-box-width: \(PaginationView.boxWidthCSS(digitCount: 4, size: .medium))")
   }
+
+  func testArtifactViewSSRPaginationButtonsReflectInitialPageBoundsWhileManifestLoads() throws {
+    func prevNext(in node: DOM.Node) throws -> (prevDisabled: Bool, nextDisabled: Bool) {
+      let all = elements(in: node)
+      let prev = try XCTUnwrap(all.first { (attribute("class", of: $0) ?? "").contains("pagination-prev") })
+      let next = try XCTUnwrap(all.first { (attribute("class", of: $0) ?? "").contains("pagination-next") })
+      return (attribute("disabled", of: prev) != nil, attribute("disabled", of: next) != nil)
+    }
+
+    // Unknown manifest count on page 1: prev disabled, next enabled immediately.
+    let unknownFirst = ArtifactView(
+      manifestURL: "/testaments/manifest?url=x",
+      canvas: { div {}.data("service-id", "https://h/i1") }
+    ).build()
+    let s1 = try prevNext(in: unknownFirst)
+    XCTAssertTrue(s1.prevDisabled)
+    XCTAssertFalse(s1.nextDisabled)
+
+    // Unknown manifest count on deep-linked page 4 (startCanvas 3): both prev and next enabled.
+    let unknownDeep = ArtifactView(
+      manifestURL: "/testaments/manifest?url=x",
+      startCanvas: 3,
+      canvas: { div {}.data("service-id", "https://h/i4") }
+    ).build()
+    let s2 = try prevNext(in: unknownDeep)
+    XCTAssertFalse(s2.prevDisabled)
+    XCTAssertFalse(s2.nextDisabled)
+
+    // Known multi-page count on last page (startCanvas 4 of 5): prev enabled, next disabled.
+    let knownLast = ArtifactView(
+      manifestURL: "/testaments/manifest?url=x",
+      startCanvas: 4,
+      pageCount: 5,
+      canvas: { div {}.data("service-id", "https://h/i5") }
+    ).build()
+    let s3 = try prevNext(in: knownLast)
+    XCTAssertFalse(s3.prevDisabled)
+    XCTAssertTrue(s3.nextDisabled)
+  }
 }

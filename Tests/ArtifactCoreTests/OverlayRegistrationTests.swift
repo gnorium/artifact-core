@@ -395,4 +395,59 @@ final class OverlayRegistrationTests: XCTestCase {
     XCTAssertEqual(hRTL[2], 350, accuracy: 1e-9)
     XCTAssertEqual(hRTL[3], 620, accuracy: 1e-9)
   }
+
+  func testRegistrationLogicalOnMultiColumnPageRecoversShiftWithoutCrossColumnPairing() throws {
+    let leading = 20.0
+    var edition: [StructureRow] = []
+    var scan: [StructureRow] = []
+    // Column 1 (X 40..240): 6 lines; Column 2 (X 300..500): 5 lines.
+    // Scan is shifted down by -11px and left by -6px (so edition - scan = +11 in Y, +6 in X),
+    // with Column 2 listed before Column 1 in `scan`.
+    for i in 0..<6 {
+      let y = 60.0 + Double(i) * leading
+      edition.append(
+        StructureRow(
+          left: 40, top: y, right: 200 + Double(i * 6), bottom: y + 12,
+          alignment: .left, em: 14, baseline: y + 10, scanBlock: 0))
+    }
+    for i in 0..<5 {
+      let y = 60.0 + Double(i) * leading
+      edition.append(
+        StructureRow(
+          left: 300, top: y, right: 440 + Double(i * 8), bottom: y + 12,
+          alignment: .left, em: 14, baseline: y + 10, scanBlock: 1))
+    }
+    // Scan: Column 2 first, then Column 1, shifted by (-6, -11).
+    for i in 0..<5 {
+      let y = 60.0 + Double(i) * leading - 11.0
+      scan.append(
+        StructureRow(
+          left: 294, top: y, right: 434 + Double(i * 8), bottom: y + 12,
+          baseline: y + 10, scanBlock: 0))
+    }
+    for i in 0..<6 {
+      let y = 60.0 + Double(i) * leading - 11.0
+      scan.append(
+        StructureRow(
+          left: 34, top: y, right: 194 + Double(i * 6), bottom: y + 12,
+          baseline: y + 10, scanBlock: 1))
+    }
+
+    let reg = try XCTUnwrap(
+      OverlayRegistration.registrationLogical(
+        edition: edition, scan: scan, leading: leading, axis: .horizontalLTR))
+    XCTAssertEqual(reg.dy, 11.0, accuracy: 1e-6)
+    XCTAssertEqual(reg.dx, 6.0, accuracy: 1e-6)
+    var pairCount = 0
+    for match in reg.matches {
+      guard case .pair(let e, let s, _) = match else {
+        return XCTFail("Unexpected unmatched row in multi-column registration: \(match)")
+      }
+      pairCount += 1
+      let editionIsCol1 = e < 6
+      let scanIsCol1 = s >= 5
+      XCTAssertEqual(editionIsCol1, scanIsCol1, "Cross-column pair detected: edition \(e) with scan \(s)")
+    }
+    XCTAssertEqual(pairCount, 11)
+  }
 }

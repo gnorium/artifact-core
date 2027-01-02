@@ -164,6 +164,122 @@ final class StructurePairingTests: XCTestCase {
     ])
     XCTAssertEqual(rows, [StructureRow(left: 0, top: 0, right: 90, bottom: 11), StructureRow(left: 0, top: 20, right: 40, bottom: 30)])
   }
+
+  func testMultiColumnPartitionPairingPairsColumnsAndSpanningRowsIndependently() throws {
+    // Edition: spanning running head (partition 0), Col 1 at X 40..260 (partition 1),
+    // Col 2 at X 300..520 (partition 2), right-aligned catchword footer (partition 3).
+    let edition: [StructureRow] = [
+      // 0: spanning header
+      StructureRow(left: 40, top: 10, right: 520, bottom: 24, baseline: 22, scanBlock: 0),
+      // 1..4: Column 1 (4 lines at Y 60, 80, 100, 120)
+      StructureRow(left: 40, top: 60, right: 260, bottom: 72, baseline: 70, scanBlock: 1),
+      StructureRow(left: 40, top: 80, right: 250, bottom: 92, baseline: 90, scanBlock: 1),
+      StructureRow(left: 40, top: 100, right: 260, bottom: 112, baseline: 110, scanBlock: 1),
+      StructureRow(left: 40, top: 120, right: 240, bottom: 132, baseline: 130, scanBlock: 1),
+      // 5..8: Column 2 (4 lines at matching Y 60, 80, 100, 120)
+      StructureRow(left: 300, top: 60, right: 520, bottom: 72, baseline: 70, scanBlock: 2),
+      StructureRow(left: 300, top: 80, right: 510, bottom: 92, baseline: 90, scanBlock: 2),
+      StructureRow(left: 300, top: 100, right: 520, bottom: 112, baseline: 110, scanBlock: 2),
+      StructureRow(left: 300, top: 120, right: 500, bottom: 132, baseline: 130, scanBlock: 2),
+      // 9: spanning catchword below columns
+      StructureRow(left: 440, top: 170, right: 520, bottom: 184, baseline: 182, scanBlock: 3),
+    ]
+
+    // Scan lists Column 2 BEFORE Column 1, drops Column 1's second line (Y=80),
+    // and adds an extra Column 2 line at Y=140.
+    let scan: [StructureRow] = [
+      // 0: spanning header
+      StructureRow(left: 42, top: 11, right: 518, bottom: 25, baseline: 23, scanBlock: 0),
+      // 1..5: Column 2 scan lines (5 lines, including extra line at Y=140)
+      StructureRow(left: 302, top: 61, right: 518, bottom: 73, baseline: 71, scanBlock: 1),
+      StructureRow(left: 302, top: 81, right: 512, bottom: 93, baseline: 91, scanBlock: 1),
+      StructureRow(left: 302, top: 101, right: 518, bottom: 113, baseline: 111, scanBlock: 1),
+      StructureRow(left: 302, top: 121, right: 502, bottom: 133, baseline: 131, scanBlock: 1),
+      StructureRow(left: 302, top: 141, right: 480, bottom: 153, baseline: 151, scanBlock: 1),
+      // 6..8: Column 1 scan lines (missing Y=80)
+      StructureRow(left: 42, top: 61, right: 258, bottom: 73, baseline: 71, scanBlock: 2),
+      StructureRow(left: 42, top: 101, right: 258, bottom: 113, baseline: 111, scanBlock: 2),
+      StructureRow(left: 42, top: 121, right: 242, bottom: 133, baseline: 131, scanBlock: 2),
+      // 9: catchword footer
+      StructureRow(left: 442, top: 171, right: 518, bottom: 185, baseline: 183, scanBlock: 3),
+    ]
+
+    let matches = try XCTUnwrap(StructurePairing.pair(edition: edition, scan: scan, leading: Self.leading))
+    var pairs: [(Int, Int)] = []
+    var extras: [Int] = []
+    var missing: [Int] = []
+    for match in matches {
+      switch match {
+      case .pair(let e, let s, let within):
+        XCTAssertTrue(within, "Expected within-tolerance same-column pair (\(e), \(s))")
+        pairs.append((e, s))
+      case .extra(let e): extras.append(e)
+      case .missing(let s): missing.append(s)
+      }
+    }
+    let pairSet = Set(pairs.map { "\($0.0)->\($0.1)" })
+    XCTAssertEqual(pairSet, [
+      "0->0",  // header
+      "9->9",  // catchword footer
+      "1->6", "3->7", "4->8",  // Column 1 only pairs with Column 1
+      "5->1", "6->2", "7->3", "8->4",  // Column 2 only pairs with Column 2
+    ])
+    XCTAssertEqual(extras, [2], "Column 1 line 2 must be extra, never cross-paired into Column 2")
+    XCTAssertEqual(missing, [5], "Column 2 extra scan line must be missing, never cross-paired into Column 1")
+  }
+
+  func testThreeColumnAndMissingColumnNeverCrossPairsAcrossGutters() throws {
+    let edition: [StructureRow] = [
+      // Col 1 (X 20..150)
+      StructureRow(left: 20, top: 40, right: 150, bottom: 52, baseline: 50, scanBlock: 0),
+      StructureRow(left: 20, top: 60, right: 150, bottom: 72, baseline: 70, scanBlock: 0),
+      // Col 2 (X 180..310) — completely missing on scan
+      StructureRow(left: 180, top: 40, right: 310, bottom: 52, baseline: 50, scanBlock: 1),
+      StructureRow(left: 180, top: 60, right: 310, bottom: 72, baseline: 70, scanBlock: 1),
+      // Col 3 (X 340..470)
+      StructureRow(left: 340, top: 40, right: 470, bottom: 52, baseline: 50, scanBlock: 2),
+      StructureRow(left: 340, top: 60, right: 470, bottom: 72, baseline: 70, scanBlock: 2),
+    ]
+    let scan: [StructureRow] = [
+      // Col 3 first, then Col 1; Col 2 absent
+      StructureRow(left: 342, top: 40, right: 468, bottom: 52, baseline: 50, scanBlock: 0),
+      StructureRow(left: 342, top: 60, right: 468, bottom: 72, baseline: 70, scanBlock: 0),
+      StructureRow(left: 22, top: 40, right: 148, bottom: 52, baseline: 50, scanBlock: 1),
+      StructureRow(left: 22, top: 60, right: 148, bottom: 72, baseline: 70, scanBlock: 1),
+    ]
+
+    let matches = try XCTUnwrap(StructurePairing.pair(edition: edition, scan: scan, leading: Self.leading))
+    var pairs: [String] = []
+    var extras: [Int] = []
+    var missing: [Int] = []
+    for match in matches {
+      switch match {
+      case .pair(let e, let s, _): pairs.append("\(e)->\(s)")
+      case .extra(let e): extras.append(e)
+      case .missing(let s): missing.append(s)
+      }
+    }
+    XCTAssertEqual(Set(pairs), ["0->2", "1->3", "4->0", "5->1"])
+    XCTAssertEqual(extras.sorted(), [2, 3])
+    XCTAssertTrue(missing.isEmpty)
+  }
+
+  func testStackedSingleColumnScanBlocksUseStandardFlatPairing() throws {
+    let edition = [
+      StructureRow(left: 40, top: 20, right: 400, bottom: 32, baseline: 30, scanBlock: 0),
+      StructureRow(left: 40, top: 40, right: 400, bottom: 52, baseline: 50, scanBlock: 1),
+      StructureRow(left: 40, top: 60, right: 400, bottom: 72, baseline: 70, scanBlock: 2),
+    ]
+    let scan = [
+      StructureRow(left: 40, top: 20, right: 400, bottom: 32, baseline: 30, scanBlock: 0),
+      StructureRow(left: 40, top: 40, right: 400, bottom: 52, baseline: 50, scanBlock: 0),
+      StructureRow(left: 40, top: 60, right: 400, bottom: 72, baseline: 70, scanBlock: 0),
+    ]
+    let matches = try XCTUnwrap(StructurePairing.pair(edition: edition, scan: scan, leading: Self.leading))
+    XCTAssertEqual(
+      matches,
+      [.pair(edition: 0, scan: 0, within: true), .pair(edition: 1, scan: 1, within: true), .pair(edition: 2, scan: 2, within: true)])
+  }
 }
 
 /// Across, only the edges the print aligns, and only past an em of the

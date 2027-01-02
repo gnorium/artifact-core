@@ -260,8 +260,8 @@ internal enum FrameInteractivity {
     requested || comparison
   }
 
-  static func canTab(disabled: Bool, hidden: Bool, tabIndex: String?) -> Bool {
-    guard !disabled, !hidden else { return false }
+  static func canTab(disabled: Bool, hidden: Bool, tabIndex: String?, visibility: String = "visible") -> Bool {
+    guard !disabled, !hidden, stringEquals(visibility, "visible") else { return false }
     if let tabIndex, let index = parseInt(stringTrim(tabIndex)) { return index >= 0 }
     return true
   }
@@ -714,6 +714,32 @@ internal enum FrameInteractivity {
     /// What the image shows now, nil until it has a size.
     var region: ViewerZoom.Region? { surface.region }
 
+    /// The reader's desired region (including preserved `desiredScale` and
+    /// `desiredCenterX`/`desiredCenterY` across passive viewport clamps).
+    var desiredRegion: ViewerZoom.Region? { surface.desiredRegion }
+
+    /// Pre-resize region captured before `ResizeObserver` / `syncViewport`
+    /// clamps pan or zoom, so an Escape-exit `fullscreenchange` firing after
+    /// `ResizeObserver` restores the reader's pre-exit focus cleanly.
+    private var lastStableRegion: ViewerZoom.Region?
+
+    func takeStableRegion() -> ViewerZoom.Region? {
+      let kept = lastStableRegion
+      lastStableRegion = nil
+      return kept
+    }
+
+    func clearStableRegion() {
+      lastStableRegion = nil
+    }
+
+    private func captureStableRegionBeforeResize() {
+      guard lastStableRegion == nil, frameW > 0, frameH > 0, viewportW > 0, viewportH > 0,
+        let desired = surface.desiredRegion
+      else { return }
+      lastStableRegion = desired
+    }
+
     /// The image's size in its pixels, its fit (the viewport's pixels per
     /// image pixel at it) and its viewport's size: what a region of the
     /// image is in the text's terms (`ArtifactView`'s sync); nil before it
@@ -727,6 +753,7 @@ internal enum FrameInteractivity {
     /// its middle. Told to no one: it is the text's move, matched.
     func show(region: ViewerZoom.Region, keepSessionZoom: Bool = true) {
       guard frameW > 0, frameH > 0 else { return }
+      lastStableRegion = nil
       surface.show(region: region)
       // Kept for the session as its own zoom is: a text zoomed out to its
       // fit leaves the image at its fit for the next page too, never at the
@@ -737,13 +764,14 @@ internal enum FrameInteractivity {
     }
 
     /// The image's zoom kept for the session (`ViewerZoom.frameKey`): "fit",
-    /// or its zoom over its fit, which the next image shown lays at
+    /// or its desired zoom over its fit, which the next image shown lays at
     /// (`fitToViewport`) whatever its size or shape (user, 2026-10-30).
     /// Every zoom the reader makes keeps it—the image's own, the overlay's,
     /// and the text's matched onto it—so a turn never zooms back to a zoom
     /// the reader left.
     private func keepZoom() {
-      sessionStorage.setItem(ViewerZoom.frameKey, atFit ? "fit" : doubleToString(surface.scale))
+      sessionStorage.setItem(
+        ViewerZoom.frameKey, surface.desiredScale.map { doubleToString($0) } ?? "fit")
     }
 
     private func tellRegion() {
@@ -864,6 +892,7 @@ internal enum FrameInteractivity {
         guard w != viewportW || h != viewportH else { return }
         // Moving with the overlay, it is the overlay's to place.
         guard !blending else { return }
+        captureStableRegionBeforeResize()
         surface.resize(
           viewportWidth: w, viewportHeight: h,
           fit: ViewerZoom.Surface.fit(
@@ -906,6 +935,7 @@ internal enum FrameInteractivity {
     /// `live` lets it, else no image (`onNoImage`).
     func show(width: Int, height: Int, images: [String] = [], live: Bool = true) {
       hiddenByHost = false
+      lastStableRegion = nil
       frameW = width
       frameH = height
       if width > 0, height > 0, let pending = pendingCrop1000 {
@@ -943,7 +973,7 @@ internal enum FrameInteractivity {
         onNoImage?()
         return
       }
-      let preserved = viewportW > 0 && viewportH > 0 ? surface.region : nil
+      let preserved = viewportW > 0 && viewportH > 0 ? surface.desiredRegion : nil
       compositor?.resetHealth()
       fitToViewport()
       if let preserved {
@@ -957,6 +987,7 @@ internal enum FrameInteractivity {
     /// The browser keeps what it fetched, and showing it again is quick.
     func hide() {
       hiddenByHost = true
+      lastStableRegion = nil
       syncInteractivity()
       compositor?.clear()
       endDrag()
@@ -971,7 +1002,8 @@ internal enum FrameInteractivity {
       guard frameW > 0, frameH > 0, let vp = viewport, let rect = vp.getBoundingClientRect() else { return }
       let width = rect.width > 0 ? rect.width : 900
       let height = rect.height > 0 ? rect.height : 500
-      let kept = region ?? (viewportW > 0 && viewportH > 0 ? surface.region : nil)
+      let kept = region ?? takeStableRegion() ?? (viewportW > 0 && viewportH > 0 ? surface.desiredRegion : nil)
+      lastStableRegion = nil
       surface.refitPreservingRegion(
         kept,
         viewportWidth: width, viewportHeight: height,
@@ -990,6 +1022,7 @@ internal enum FrameInteractivity {
       let height = vp.clientHeight
       guard width > 0, height > 0 else { return }
       guard abs(width - viewportW) > 0.5 || abs(height - viewportH) > 0.5 else { return }
+      captureStableRegionBeforeResize()
       surface.resize(
         viewportWidth: width, viewportHeight: height,
         fit: ViewerZoom.Surface.fit(
@@ -1000,6 +1033,7 @@ internal enum FrameInteractivity {
 
     /// Let go of everything outside the image.
     func detach() {
+      lastStableRegion = nil
       endDrag()
       if resizeHandle >= 0 {
         viewport?.unobserveResize(resizeHandle)
@@ -1106,6 +1140,7 @@ internal enum FrameInteractivity {
       {
         vp.setAttribute("tabindex", tabIndex)
       } else {
+        endDrag()
         touchPinchStart = nil
         touchPanStart = nil
         zoomInput?.cancelPinch()
@@ -1118,7 +1153,8 @@ internal enum FrameInteractivity {
       guard el.isConnected else { return false }
       guard FrameInteractivity.canTab(
         disabled: el.hasAttribute("disabled"), hidden: el.closest("[hidden], [inert], [aria-hidden='true']") != nil,
-        tabIndex: el.getAttribute("tabindex")) else { return false }
+        tabIndex: el.getAttribute("tabindex"),
+        visibility: window.getComputedStyle(el).getPropertyValue("visibility")) else { return false }
       if let rect = el.getBoundingClientRect(), rect.width == 0 && rect.height == 0 { return false }
       return true
     }
@@ -1207,10 +1243,12 @@ internal enum FrameInteractivity {
     /// the edition laid on it following. The overlay holds the image's own
     /// gestures (`locked`); this is the overlay's.
     func zoomInOverlay(by factor: Double, clientX: Double, clientY: Double, keepSessionZoom: Bool = true) {
-      guard frameW > 0, frameH > 0, factor > 0, let box = viewport?.getBoundingClientRect() else { return }
+      guard frameW > 0, frameH > 0, factor > 0, let vp = viewport, let box = vp.getBoundingClientRect() else { return }
+      lastStableRegion = nil
       // The edition rides on it, and the edition goes no smaller than its
       // fit: the overlay's image stops at its own.
-      surface.zoom(to: max(minZoom, zoom * factor), aboutX: clientX - box.x, y: clientY - box.y)
+      let pt = ViewerZoom.localPoint(clientX: clientX, clientY: clientY, element: vp, box: box)
+      surface.zoom(to: max(minZoom, zoom * factor), aboutX: pt.x, y: pt.y)
       // Kept as the image's own zoom is: the next image turned to in the
       // overlay lays at it, never back at the zoom the overlay was entered
       // at (user, 2026-10-30).
@@ -1225,10 +1263,12 @@ internal enum FrameInteractivity {
       to targetZoom: Double, contentX: Double, contentY: Double, clientX: Double, clientY: Double,
       keepSessionZoom: Bool = true
     ) {
-      guard frameW > 0, frameH > 0, targetZoom > 0, let box = viewport?.getBoundingClientRect() else { return }
+      guard frameW > 0, frameH > 0, targetZoom > 0, let vp = viewport, let box = vp.getBoundingClientRect() else { return }
+      lastStableRegion = nil
+      let pt = ViewerZoom.localPoint(clientX: clientX, clientY: clientY, element: vp, box: box)
       surface.pinch(
         to: max(minZoom, targetZoom), contentX: contentX, contentY: contentY,
-        toX: clientX - box.x, y: clientY - box.y)
+        toX: pt.x, y: pt.y)
       if keepSessionZoom { keepZoom() }
       updateTransform()
     }
@@ -1238,6 +1278,7 @@ internal enum FrameInteractivity {
     /// 2026-10-30)—where `refit` lays it at the session's kept zoom again.
     func fitInOverlay(keepSessionZoom: Bool = true) {
       guard frameW > 0, frameH > 0 else { return }
+      lastStableRegion = nil
       surface.zoom(to: minZoom, aboutX: viewportW / 2, y: viewportH / 2)
       if keepSessionZoom { keepZoom() }
       updateTransform()
@@ -1246,6 +1287,7 @@ internal enum FrameInteractivity {
     /// The overlay's pan, the image's, by `dx`, `dy` (the window's pixels).
     func panInOverlay(by dx: Double, _ dy: Double) {
       guard frameW > 0, frameH > 0 else { return }
+      lastStableRegion = nil
       surface.pan(by: dx, dy)
       updateTransform()
     }
@@ -1308,8 +1350,17 @@ internal enum FrameInteractivity {
     /// text's spot, matched.
     func showSpot(centerX: Double, centerY: Double, zoom value: Double) {
       guard frameW > 0, frameH > 0, minZoom > 0 else { return }
+      lastStableRegion = nil
       zoom = max(minZoom, min(maxZoom, value))
       atFit = surface.isFit(zoom)
+      surface.desiredScale = atFit ? nil : zoom / minZoom
+      if surface.desiredScale != nil, centerX.isFinite, centerY.isFinite {
+        surface.desiredCenterX = centerX
+        surface.desiredCenterY = centerY
+      } else {
+        surface.desiredCenterX = nil
+        surface.desiredCenterY = nil
+      }
       panX = viewportW / 2 - centerX * Double(frameW) * zoom
       panY = viewportH / 2 - centerY * Double(frameH) * zoom
       clampPan()
@@ -1359,39 +1410,42 @@ internal enum FrameInteractivity {
       let bottom = panY + reach[3] * zoom
       let boxW = right - left
       let boxH = bottom - top
+      var targetPanX = panX
+      var targetPanY = panY
       var moved = false
       if boxW >= viewportW {
         if left >= viewportW {
-          panX -= left
+          targetPanX -= left
           moved = true
         } else if right <= 0 {
-          panX += viewportW - right
+          targetPanX += viewportW - right
           moved = true
         }
       } else if left < 0 {
-        panX -= left
+        targetPanX -= left
         moved = true
       } else if right > viewportW {
-        panX += viewportW - right
+        targetPanX += viewportW - right
         moved = true
       }
       if boxH >= viewportH {
         if top >= viewportH {
-          panY -= top
+          targetPanY -= top
           moved = true
         } else if bottom <= 0 {
-          panY += viewportH - bottom
+          targetPanY += viewportH - bottom
           moved = true
         }
       } else if top < 0 {
-        panY -= top
+        targetPanY -= top
         moved = true
       } else if bottom > viewportH {
-        panY += viewportH - bottom
+        targetPanY += viewportH - bottom
         moved = true
       }
       if moved {
-        clampPan()
+        lastStableRegion = nil
+        surface.pan(toX: targetPanX, y: targetPanY)
         updateTransform()
       } else {
         drawWord()
@@ -2243,9 +2297,8 @@ internal enum FrameInteractivity {
     private func flushDragPan() {
       guard let pt = pendingDragPan else { return }
       pendingDragPan = nil
-      panX = dragPanX + (pt.x - dragStartX)
-      panY = dragPanY + (pt.y - dragStartY)
-      clampPan()
+      lastStableRegion = nil
+      surface.pan(toX: dragPanX + (pt.x - dragStartX), y: dragPanY + (pt.y - dragStartY))
       updateTransform()
       tellRegion()
     }
@@ -2366,9 +2419,10 @@ internal enum FrameInteractivity {
       }
       if event.touchCount == 1, let start = touchPanStart {
         event.preventDefault()
-        panX = start.panX + (event.touchClientX(0) - start.x)
-        panY = start.panY + (event.touchClientY(0) - start.y)
-        clampPan()
+        lastStableRegion = nil
+        surface.pan(
+          toX: start.panX + (event.touchClientX(0) - start.x),
+          y: start.panY + (event.touchClientY(0) - start.y))
         updateTransform()
         tellRegion()
       }
@@ -2406,8 +2460,8 @@ internal enum FrameInteractivity {
       viewportListeners.append(("mousedown", vp.addEventListener(.mousedown) { [self] e in
         guard e.button == 0, isInteractive else { return }
         e.preventDefault()
-        if !editing { vp.focus(DOM.FocusOptions(preventScroll: true)) }
         endDrag()
+        if !editing { vp.focus(DOM.FocusOptions(preventScroll: true)) }
         if cropping, frameW > 0, frameH > 0 {
           // Focused above without a scroll; a second focus scrolled the
           // boxes around the viewport.
@@ -2508,6 +2562,7 @@ internal enum FrameInteractivity {
         case .actualSize:
           zoom(to: ViewerZoom.actualSize, aboutX: viewportW / 2, y: viewportH / 2)
         case .pan(let x, let y):
+          lastStableRegion = nil
           surface.pan(by: x, y)
           updateTransform()
           tellRegion()
@@ -2532,6 +2587,7 @@ internal enum FrameInteractivity {
     private func zoom(to value: Double, aboutX cx: Double, y cy: Double) {
       // Held still by the overlay.
       guard !locked else { return }
+      lastStableRegion = nil
       surface.zoom(to: value, aboutX: cx, y: cy)
       keepZoom()
       updateTransform()
@@ -2544,6 +2600,7 @@ internal enum FrameInteractivity {
       to value: Double, contentX: Double, contentY: Double, toX cx: Double, y cy: Double
     ) {
       guard !locked else { return }
+      lastStableRegion = nil
       surface.pinch(to: value, contentX: contentX, contentY: contentY, toX: cx, y: cy)
       keepZoom()
       updateTransform()

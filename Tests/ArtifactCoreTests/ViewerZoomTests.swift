@@ -583,4 +583,168 @@ final class ViewerZoomTests: XCTestCase {
     XCTAssertEqual(zoomPanScroll.x, 450, accuracy: 1e-9)
     XCTAssertEqual(zoomPanScroll.y, 420, accuracy: 1e-9)
   }
+
+  func testDesiredScaleSurvivesTransientResizeClampAndClearsOnExplicitZoomOut() throws {
+    // 1000×800 image in 500×400 viewport -> fit = 0.5; user zooms to 2× fit (1.0).
+    var s = surface(frame: (1000, 800), viewport: (500, 400))
+    XCTAssertNil(s.desiredScale)
+    s.zoom(to: 1.0, aboutX: 180, y: 120)
+    XCTAssertEqual(s.desiredScale ?? 0, 2.0, accuracy: 1e-9)
+    XCTAssertFalse(s.atFit)
+
+    // Viewport grows until the entire image fits at actual size (fit = 1.0 == maxZoom).
+    // Display clamps to fit (`atFit == true`), but `desiredScale` remains 2.0.
+    s.resize(viewportWidth: 1000, viewportHeight: 800, fit: 1.0)
+    XCTAssertEqual(s.zoom, 1.0, accuracy: 1e-12)
+    XCTAssertTrue(s.atFit)
+    XCTAssertEqual(s.desiredScale ?? 0, 2.0, accuracy: 1e-9)
+
+    // Shrinking back (e.g. exiting fullscreen) restores 2× fit automatically.
+    s.resize(viewportWidth: 500, viewportHeight: 400, fit: 0.5)
+    XCTAssertEqual(s.zoom, 1.0, accuracy: 1e-9)
+    XCTAssertEqual(s.scale, 2.0, accuracy: 1e-9)
+    XCTAssertFalse(s.atFit)
+    XCTAssertEqual(s.desiredScale ?? 0, 2.0, accuracy: 1e-9)
+
+    // `refitPreservingRegion` after a transient resize clamp still restores `desiredScale`
+    // and the captured pre-clamp focus center (Escape-exit fullscreen race).
+    let preExitRegion = ViewerZoom.Region(centerX: 0.25, centerY: 0.3, scale: 2.0, maxScale: 2.0)
+    s.resize(viewportWidth: 1200, viewportHeight: 960, fit: 1.2)
+    XCTAssertTrue(s.atFit)
+    XCTAssertEqual(s.desiredScale ?? 0, 2.0, accuracy: 1e-9)
+    s.refitPreservingRegion(preExitRegion, viewportWidth: 500, viewportHeight: 400, fit: 0.5)
+    XCTAssertEqual(s.zoom, 1.0, accuracy: 1e-9)
+    XCTAssertFalse(s.atFit)
+    let restored = try XCTUnwrap(s.region)
+    XCTAssertEqual(restored.centerX, 0.25, accuracy: 1e-6)
+    XCTAssertEqual(restored.centerY, 0.3, accuracy: 1e-6)
+
+    // Explicit user zoom-out to fit clears `desiredScale`, so future resizes stay at fit.
+    s.zoom(to: 0.5, aboutX: 250, y: 200)
+    XCTAssertTrue(s.atFit)
+    XCTAssertNil(s.desiredScale)
+    s.resize(viewportWidth: 1000, viewportHeight: 800, fit: 1.0)
+    s.resize(viewportWidth: 500, viewportHeight: 400, fit: 0.5)
+    XCTAssertTrue(s.atFit)
+    XCTAssertEqual(s.zoom, 0.5, accuracy: 1e-12)
+    XCTAssertNil(s.desiredScale)
+
+    // Two-finger pinch zooming in sets `desiredScale`; pinching out to fit clears it.
+    s.pinch(to: 0.8, contentX: 500, contentY: 400, toX: 250, y: 200)
+    XCTAssertEqual(s.desiredScale ?? 0, 1.6, accuracy: 1e-9)
+    s.pinch(to: 0.4, contentX: 500, contentY: 400, toX: 250, y: 200)
+    XCTAssertTrue(s.atFit)
+    XCTAssertNil(s.desiredScale)
+  }
+
+  func testLocalAnchorCompensatesForScreenScaleAndNormalizesWheelDelta() {
+    // Under a 0.5× ancestor FLIP transform (`boxWidth = 400`, `offsetWidth = 800`),
+    // a pointer at `clientX = 300` (midpoint of `box` starting at `x = 100`) maps to
+    // layout coordinate `400`, not `200`.
+    let scaled = ViewerZoom.localAnchor(
+      clientX: 300, clientY: 200,
+      boxX: 100, boxY: 50, boxWidth: 400, boxHeight: 300,
+      offsetWidth: 800, offsetHeight: 600)
+    XCTAssertEqual(scaled.x, 400, accuracy: 1e-9)
+    XCTAssertEqual(scaled.y, 300, accuracy: 1e-9)
+
+    // Subpixel difference <= 1px is treated as untransformed (`scale = 1`).
+    let untransformed = ViewerZoom.localAnchor(
+      clientX: 250, clientY: 170,
+      boxX: 100, boxY: 50, boxWidth: 800.4, boxHeight: 599.6,
+      offsetWidth: 800, offsetHeight: 600)
+    XCTAssertEqual(untransformed.x, 150, accuracy: 1e-9)
+    XCTAssertEqual(untransformed.y, 120, accuracy: 1e-9)
+
+    // Non-finite pointer coordinates center in layout dimensions.
+    let touchCenter = ViewerZoom.localAnchor(
+      clientX: .nan, clientY: .nan,
+      boxX: 100, boxY: 50, boxWidth: 400, boxHeight: 300,
+      offsetWidth: 800, offsetHeight: 600)
+    XCTAssertEqual(touchCenter.x, 400, accuracy: 1e-9)
+    XCTAssertEqual(touchCenter.y, 300, accuracy: 1e-9)
+
+    // Wheel deltaMode normalization: 0 = pixels, 1 = lines × 16, 2 = pages × viewportHeight.
+    XCTAssertEqual(ViewerZoom.normalizedWheelDelta(24, deltaMode: 0, viewportHeight: 800), 24, accuracy: 1e-9)
+    XCTAssertEqual(ViewerZoom.normalizedWheelDelta(3, deltaMode: 1, viewportHeight: 800), 48, accuracy: 1e-9)
+    XCTAssertEqual(ViewerZoom.normalizedWheelDelta(-1, deltaMode: 2, viewportHeight: 800), -800, accuracy: 1e-9)
+    XCTAssertEqual(ViewerZoom.normalizedWheelDelta(1, deltaMode: 2, viewportHeight: 0), 600, accuracy: 1e-9)
+    XCTAssertEqual(ViewerZoom.normalizedWheelDelta(.nan, deltaMode: 1, viewportHeight: 800), 0, accuracy: 1e-9)
+  }
+
+  func testDesiredCenterSurvivesFullscreenRoundTripAndPassiveEdgeClamps() throws {
+    // 1. Fullscreen round trip where fullscreen clamps zoom to fit and pan to (0.5, 0.5).
+    var s = surface(frame: (1000, 800), viewport: (500, 400))
+    s.zoom(to: 1.0, aboutX: 250, y: 200)
+    // Pan explicitly to inspect the top-left corner (centerX = 0.25, centerY = 0.25).
+    s.pan(by: 250, 200)
+    let beforeEnter = try XCTUnwrap(s.region)
+    XCTAssertEqual(beforeEnter.centerX, 0.25, accuracy: 1e-6)
+    XCTAssertEqual(beforeEnter.centerY, 0.25, accuracy: 1e-6)
+    XCTAssertEqual(s.desiredCenterX ?? -1, 0.25, accuracy: 1e-6)
+    XCTAssertEqual(s.desiredCenterY ?? -1, 0.25, accuracy: 1e-6)
+
+    // Enter fullscreen (1200×960 -> fit = 1.2 == maxZoom): display clamps pan to center (0.5, 0.5).
+    s.refitPreservingRegion(beforeEnter, viewportWidth: 1200, viewportHeight: 960, fit: 1.2)
+    let inFullscreen = try XCTUnwrap(s.region)
+    XCTAssertTrue(s.atFit)
+    XCTAssertEqual(inFullscreen.centerX, 0.5, accuracy: 1e-6)
+    XCTAssertEqual(inFullscreen.centerY, 0.5, accuracy: 1e-6)
+    // Preserved desired center and desiredRegion remain at (0.25, 0.25).
+    XCTAssertEqual(s.desiredCenterX ?? -1, 0.25, accuracy: 1e-6)
+    XCTAssertEqual(s.desiredCenterY ?? -1, 0.25, accuracy: 1e-6)
+    let desiredInFullscreen = try XCTUnwrap(s.desiredRegion)
+    XCTAssertEqual(desiredInFullscreen.centerX, 0.25, accuracy: 1e-6)
+    XCTAssertEqual(desiredInFullscreen.centerY, 0.25, accuracy: 1e-6)
+    XCTAssertEqual(desiredInFullscreen.scale, 2.0, accuracy: 1e-6)
+
+    // Exit fullscreen back to 500×400—even if caller hands back clamped `inFullscreen` region,
+    // both `desiredScale` and `(0.25, 0.25)` restore cleanly instead of jumping to 50%.
+    s.refitPreservingRegion(inFullscreen, viewportWidth: 500, viewportHeight: 400, fit: 0.5)
+    let afterExit = try XCTUnwrap(s.region)
+    XCTAssertFalse(s.atFit)
+    XCTAssertEqual(afterExit.scale, 2.0, accuracy: 1e-6)
+    XCTAssertEqual(afterExit.centerX, 0.25, accuracy: 1e-6)
+    XCTAssertEqual(afterExit.centerY, 0.25, accuracy: 1e-6)
+
+    // 2. Partial edge clamp in wide fullscreen (2000×2000 at 3× in 400×400 -> centerX = 0.15;
+    //    entering 1200×900 clamps live centerX to 0.30, exiting back restores 0.15).
+    var edge = surface(frame: (2000, 2000), viewport: (400, 400))
+    edge.show(region: ViewerZoom.Region(centerX: 0.15, centerY: 0.20, scale: 3.0, maxScale: 5.0))
+    XCTAssertEqual(edge.desiredCenterX ?? -1, 0.15, accuracy: 1e-6)
+    XCTAssertEqual(edge.desiredCenterY ?? -1, 0.20, accuracy: 1e-6)
+
+    edge.resize(viewportWidth: 1200, viewportHeight: 900, fit: 0.45)
+    let clampedWide = try XCTUnwrap(edge.region)
+    XCTAssertEqual(clampedWide.centerX, 0.30, accuracy: 1e-6)
+    XCTAssertEqual(edge.desiredCenterX ?? -1, 0.15, accuracy: 1e-6)
+
+    edge.resize(viewportWidth: 400, viewportHeight: 400, fit: 0.2)
+    let restoredEdge = try XCTUnwrap(edge.region)
+    XCTAssertEqual(restoredEdge.centerX, 0.15, accuracy: 1e-6)
+    XCTAssertEqual(restoredEdge.centerY, 0.20, accuracy: 1e-6)
+
+    // 3. Explicit user pan while in fullscreen updates desiredCenter and persists across exit.
+    edge.refitPreservingRegion(edge.desiredRegion, viewportWidth: 800, viewportHeight: 800, fit: 0.4)
+    edge.pan(by: -1200, -1200)
+    let pannedInFS = try XCTUnwrap(edge.region)
+    XCTAssertGreaterThan(pannedInFS.centerX, 0.7)
+    XCTAssertEqual(edge.desiredCenterX ?? -1, pannedInFS.centerX, accuracy: 1e-6)
+    edge.refitPreservingRegion(edge.desiredRegion, viewportWidth: 400, viewportHeight: 400, fit: 0.2)
+    let afterPannedExit = try XCTUnwrap(edge.region)
+    XCTAssertEqual(afterPannedExit.centerX, pannedInFS.centerX, accuracy: 1e-6)
+    XCTAssertEqual(afterPannedExit.centerY, pannedInFS.centerY, accuracy: 1e-6)
+
+    // 4. Explicit reset to fit and fresh page `lay` clear desiredCenter.
+    edge.zoom(to: 0.2, aboutX: 200, y: 200)
+    XCTAssertNil(edge.desiredScale)
+    XCTAssertNil(edge.desiredCenterX)
+    XCTAssertNil(edge.desiredCenterY)
+
+    edge.show(region: ViewerZoom.Region(centerX: 0.25, centerY: 0.75, scale: 2.0, maxScale: 5.0))
+    XCTAssertNotNil(edge.desiredCenterX)
+    edge.lay(viewportWidth: 400, viewportHeight: 400, fit: 0.2, scale: 2.0)
+    XCTAssertNil(edge.desiredCenterX)
+    XCTAssertNil(edge.desiredCenterY)
+  }
 }

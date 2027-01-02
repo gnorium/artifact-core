@@ -181,25 +181,91 @@ struct InkExtent {
     (drawnLeft - inkLeft * scale, drawnLeft + inkRight * scale)
   }
 
-  /// A vertical column's ink box and central baseline: derives zoom scale from
-  /// the cross-axis font box width (`drawnRight - drawnLeft`), spans along Y
-  /// from the first non-whitespace glyph's top to the last glyph's bottom, and
-  /// centers the scaled cross-axis ink thickness on `(drawnLeft + drawnRight) / 2`.
+  /// Whether `text` renders upright in a vertical writing mode (rather than
+  /// rotated 90° sideways): `false` for `sideways-rl`/`sideways-lr` or
+  /// `text-orientation: sideways`, `true` for `text-orientation: upright`, and
+  /// under default `text-orientation: mixed` `true` whenever the run contains
+  /// upright CJK/Kana/Hangul/vertical-form/fullwidth/halfwidth glyphs whose
+  /// horizontal Canvas2D ascent+descent measures inline height rather than
+  /// column ink width.
+  static func isUprightVerticalRun(
+    _ text: String, cssWritingMode: String, textOrientation: String = ""
+  ) -> Bool {
+    let mode = stringLowercased(stringTrim(cssWritingMode))
+    if stringEquals(mode, "sideways-rl") || stringEquals(mode, "sideways-lr") {
+      return false
+    }
+    let orientation = stringLowercased(stringTrim(textOrientation))
+    if stringEquals(orientation, "sideways") || stringEquals(orientation, "sideways-right") {
+      return false
+    }
+    if stringEquals(orientation, "upright") {
+      return true
+    }
+    for scalar in text.unicodeScalars {
+      if isUprightVerticalScalar(scalar.value) { return true }
+    }
+    return false
+  }
+
+  private static func isUprightVerticalScalar(_ v: UInt32) -> Bool {
+    if v < 0x1100 { return false }
+    switch v {
+    case 0x1100...0x11FF,       // Hangul Jamo
+         0x203B, 0x203C, 0x2047...0x2049,  // Upright CJK-adjacent symbols
+         0x2E80...0x2FDF,       // CJK Radicals / Kangxi Radicals
+         0x2FF0...0x2FFF,       // Ideographic Description Characters
+         0x3000...0x303F,       // CJK Symbols and Punctuation (。、「」 etc.)
+         0x3040...0x309F,       // Hiragana
+         0x30A0...0x30FF,       // Katakana (incl. ー, ・)
+         0x3100...0x31FF,       // Bopomofo, Hangul Compat Jamo, Kanbun, CJK Strokes, Katakana Phonetic Ext
+         0x3200...0x4DBF,       // Enclosed/Compat CJK, CJK Unified Ideographs Ext A
+         0x4E00...0x9FFF,       // CJK Unified Ideographs
+         0xA000...0xA4CF,       // Yi
+         0xAC00...0xD7AF,       // Hangul Syllables
+         0xF900...0xFAFF,       // CJK Compatibility Ideographs
+         0xFE10...0xFE1F,       // Vertical Forms
+         0xFE30...0xFE6F,       // CJK Compatibility Forms & Small Form Variants
+         0xFF00...0xFFEF,       // Halfwidth and Fullwidth Forms (incl. halfwidth Kana/punctuation)
+         0x16FE0...0x18D7F,     // Ideographic Symbols, Tangut, Khitan
+         0x1B000...0x1B2FF,     // Kana Supplement / Extended / Nushu
+         0x20000...0x323AF:     // CJK Unified Ideographs Ext B-I & Compat Supplement
+      return true
+    default:
+      return false
+    }
+  }
+
+  /// A vertical column's ink box and central baseline: spans along Y from the
+  /// first non-whitespace glyph's top to the last glyph's bottom and places
+  /// the central baseline on `(drawnLeft + drawnRight) / 2`.
+  /// - For upright vertical runs (`upright: true`, e.g. CJK ideographs, kana,
+  ///   CJK punctuation, halfwidth marks, or `text-orientation: upright`), uses
+  ///   the DOM range rect's horizontal bounds `drawnLeft...drawnRight` directly
+  ///   rather than horizontal Canvas2D `actualBoundingBoxAscent + Descent`
+  ///   (which measures vertical glyph height, not horizontal column width).
+  /// - For sideways rotated runs (`upright: false`), scales cross-axis ink
+  ///   thickness from `inkAscent + inkDescent` relative to the font box.
   static func verticalColumn(
     drawnLeft: Double, drawnRight: Double,
     firstGlyphTop: Double, lastGlyphBottom: Double,
-    fontAscent: Double, fontDescent: Double,
-    inkAscent: Double, inkDescent: Double
+    fontAscent: Double = 0, fontDescent: Double = 0,
+    inkAscent: Double = 0, inkDescent: Double = 0,
+    upright: Bool = false
   ) -> (left: Double, top: Double, right: Double, bottom: Double, baseline: Double)? {
     let drawnThickness = drawnRight - drawnLeft
-    guard
-      let scale = scale(
-        drawnHeight: drawnThickness, fontAscent: fontAscent, fontDescent: fontDescent)
-    else { return nil }
+    guard drawnThickness > 0 else { return nil }
     let top = min(firstGlyphTop, lastGlyphBottom)
     let bottom = max(firstGlyphTop, lastGlyphBottom)
     guard bottom > top else { return nil }
     let baseline = (drawnLeft + drawnRight) / 2
+    if upright {
+      return (left: drawnLeft, top: top, right: drawnRight, bottom: bottom, baseline: baseline)
+    }
+    guard
+      let scale = scale(
+        drawnHeight: drawnThickness, fontAscent: fontAscent, fontDescent: fontDescent)
+    else { return nil }
     let inkSpan = inkAscent + inkDescent
     let left: Double
     let right: Double

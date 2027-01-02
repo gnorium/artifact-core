@@ -168,6 +168,20 @@ final class IIIFTilePyramidAndWasmInt64Tests: XCTestCase {
       XCTAssertTrue(css.contains("overflow:auto") || css.contains("overflow: auto"))
       XCTAssertTrue(css.contains("data-writing-mode^='vertical'"))
       XCTAssertTrue(css.contains(".tei-view[data-writing-mode^='vertical'] [data-layer='rendering']"), css)
+      XCTAssertTrue(css.contains(".tei-page[data-writing-mode^='vertical'] [data-layer='rendering']"), css)
+      XCTAssertTrue(css.contains("[data-layer][data-writing-mode^='vertical']"), css)
+      XCTAssertTrue(css.contains("[data-layer]:has(> .tei-page-text[data-writing-mode^='vertical'])"), css)
+      XCTAssertTrue(css.contains("[data-layer]:has(> .tei-text-block[data-writing-mode^='vertical'])"), css)
+      XCTAssertTrue(css.contains("[data-layer]:has(> .tei-page-text > .tei-text-block[data-writing-mode^='vertical'])"), css)
+      XCTAssertFalse(
+        css.contains("[data-layer]:has([data-writing-mode^='vertical'])"),
+        "Unscoped :has([data-writing-mode^='vertical']) must not match inline <bdi> vertical spans inside horizontal layers")
+      XCTAssertFalse(
+        css.contains("[data-layer]:has([style*='writing-mode: vertical'])"),
+        "Unscoped :has([style*='writing-mode: vertical']) must not match inline spans inside horizontal layers")
+      XCTAssertFalse(
+        css.contains("[data-layer]:has([style*='writing-mode:vertical'])"),
+        "Unscoped :has([style*='writing-mode:vertical']) must not match inline spans inside horizontal layers")
       XCTAssertTrue(css.contains(".artifact-compare-parse"), css)
       XCTAssertTrue(css.contains("writing-mode: vertical"))
       XCTAssertTrue(css.contains("max-content"))

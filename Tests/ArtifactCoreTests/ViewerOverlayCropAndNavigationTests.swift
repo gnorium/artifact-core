@@ -498,6 +498,70 @@ final class ViewerOverlayCropAndNavigationTests: XCTestCase {
     XCTAssertTrue(recovered.persist)
   }
 
+  func testProvisionalPaginationRelativeNavigationUsesDisplayedIndexAndUpdatesPendingTarget() throws {
+    // 1. User types page 100 (index 99) while initial manifest is loading.
+    var nav = ArtifactNavigationState(savedIndex: 0)
+    let queued = nav.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 99),
+      source: .manual, mismatch: .clampCanvasIndex,
+      serviceIDs: [], pagesInitialized: false, manifestPending: true, parseFollowsFrame: false)
+    XCTAssertEqual(queued, .deferUntilReady(displayIndex: 99))
+    XCTAssertEqual(nav.displayIndex(currentFrameIndex: 0), 99)
+
+    // 2. Manifest fails transiently and 10 provisional parse pages load, displaying page 10 (index 9)
+    //    while keeping index 99 as the pending authoritative manifest target.
+    let tenProvisional = (0..<10).map { "https://iiif.example/p\($0)" }
+    let opened = try XCTUnwrap(
+      nav.resolveOpen(in: tenProvisional, authoritative: false, manifestSettled: false, parseFollowsFrame: false))
+    XCTAssertEqual(opened.index, 9)
+    XCTAssertFalse(opened.persist)
+    XCTAssertEqual(nav.authority, .provisional)
+
+    // Displayed index must reflect the shown provisional page (9), not the unclamped pending target (99).
+    XCTAssertEqual(nav.displayIndex(currentFrameIndex: 9), 9)
+
+    // Clicking Previous from provisional page 10 must step to index 8 (page 9), never 99 - 1 = 98.
+    let prevTarget = try XCTUnwrap(
+      nav.relativeTarget(
+        currentFrameIndex: 9, delta: -1, serviceCount: tenProvisional.count,
+        manifestPending: true, pagesInitialized: true, parseFollowsFrame: false))
+    XCTAssertEqual(prevTarget, 8)
+    // Next from provisional last page (index 9 of 10) is out of provisional bounds.
+    XCTAssertNil(
+      nav.relativeTarget(
+        currentFrameIndex: 9, delta: 1, serviceCount: tenProvisional.count,
+        manifestPending: true, pagesInitialized: true, parseFollowsFrame: false))
+
+    // Executing Previous loads provisional page 9 immediately and replaces the stale pending target 99.
+    let stepBack = nav.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: prevTarget),
+      source: .manual, mismatch: .clampCanvasIndex,
+      serviceIDs: tenProvisional, pagesInitialized: true, manifestPending: true, parseFollowsFrame: false)
+    XCTAssertEqual(stepBack, .loadProvisional(index: 8))
+
+    // When a 120-page authoritative manifest later arrives, the user's manual navigation to index 8 wins.
+    let authoritativePages = (0..<120).map { "https://iiif.example/p\($0)" }
+    let settledAfterManual = try XCTUnwrap(
+      nav.resolveOpen(in: authoritativePages, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(settledAfterManual.index, 8)
+    XCTAssertTrue(settledAfterManual.persist)
+
+    // 3. Conversely, if the user does NOT navigate manually during provisional mode, the authoritative
+    //    120-page manifest still honors the pending target (index 99).
+    var untouched = ArtifactNavigationState(savedIndex: 0)
+    _ = untouched.request(
+      ArtifactNavigationTarget(serviceID: "", canvasIndex: 99),
+      source: .manual, mismatch: .clampCanvasIndex,
+      serviceIDs: [], pagesInitialized: false, manifestPending: true, parseFollowsFrame: false)
+    let provUntouched = try XCTUnwrap(
+      untouched.resolveOpen(in: tenProvisional, authoritative: false, manifestSettled: false, parseFollowsFrame: false))
+    XCTAssertEqual(provUntouched.index, 9)
+    let settledUntouched = try XCTUnwrap(
+      untouched.resolveOpen(in: authoritativePages, authoritative: true, manifestSettled: true, parseFollowsFrame: false))
+    XCTAssertEqual(settledUntouched.index, 99)
+    XCTAssertTrue(settledUntouched.persist)
+  }
+
   // MARK: - Single-pass O(N) printed frame label resolution
 
   func testResolveFrameLabelsComputesPrintedLabelsInOnePassWithRepeatedServices() {

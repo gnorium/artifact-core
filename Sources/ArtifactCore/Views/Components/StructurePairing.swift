@@ -399,8 +399,299 @@ enum StructurePairing {
   /// off by a whole line is no pair of it. Uses rolling 1D cost rows (`O(m)`)
   /// and a 2-bit packed flat traceback table (`(cells + 3) / 4` bytes),
   /// returning `.unavailable` without allocating when dimensions overflow or
-  /// exceed `maxCells`. The matches read top to bottom.
+  /// exceed `maxCells`. When `edition` carries side-by-side multi-column
+  /// partitions (`scanBlock >= 0`) and `scan` has lines confined to column
+  /// bands, partitions both sides by column band (matching spanning
+  /// headers/footers separately) so lines never cross-pair across column
+  /// gutters.
   static func align(
+    edition: [StructureRow], scan: [StructureRow], leading: Double,
+    maxCells: Int = maxComparisonCells
+  ) -> Alignment {
+    if let partitioned = alignMultiColumn(
+      edition: edition, scan: scan, leading: leading, maxCells: maxCells)
+    {
+      return partitioned
+    }
+    return alignSequence(edition: edition, scan: scan, leading: leading, maxCells: maxCells)
+  }
+
+  /// Pairs multi-column `edition` (`scanBlock >= 0` side-by-side partitions)
+  /// and `scan` independently per column X-band (plus spanning header/footer
+  /// rows), returning `nil` to fall back to flat 1D pairing when the layout is
+  /// single-column or when `scan` contains only full-width spanning lines.
+  private static func alignMultiColumn(
+    edition: [StructureRow], scan: [StructureRow], leading: Double, maxCells: Int
+  ) -> Alignment? {
+    guard !edition.isEmpty, !scan.isEmpty, maxCells > 0 else { return nil }
+    var partitionIndices: [Int: [Int]] = [:]
+    var unpartitionedEdition: [Int] = []
+    for index in edition.indices {
+      let key = edition[index].scanBlock
+      if key >= 0 {
+        partitionIndices[key, default: []].append(index)
+      } else {
+        unpartitionedEdition.append(index)
+      }
+    }
+    guard partitionIndices.count >= 2 else { return nil }
+
+    struct PartitionBox {
+      let key: Int
+      let indices: [Int]
+      let minLeft: Double
+      let maxRight: Double
+      let minTop: Double
+      let maxBottom: Double
+      var width: Double { max(0, maxRight - minLeft) }
+      var centerX: Double { (minLeft + maxRight) / 2 }
+    }
+
+    let sortedKeys = partitionIndices.keys.sorted()
+    var partitions: [PartitionBox] = []
+    partitions.reserveCapacity(sortedKeys.count)
+    for key in sortedKeys {
+      guard let indices = partitionIndices[key], !indices.isEmpty else { continue }
+      var minL = Double.infinity
+      var maxR = -Double.infinity
+      var minT = Double.infinity
+      var maxB = -Double.infinity
+      for idx in indices {
+        let row = edition[idx]
+        if row.left < minL { minL = row.left }
+        if row.right > maxR { maxR = row.right }
+        if row.top < minT { minT = row.top }
+        if row.bottom > maxB { maxB = row.bottom }
+      }
+      partitions.append(
+        PartitionBox(
+          key: key, indices: indices, minLeft: minL, maxRight: maxR, minTop: minT, maxBottom: maxB))
+    }
+
+    // Identify partitions that sit side-by-side (overlapping along the block
+    // progression axis and separated along the inline axis).
+    var isColumnPartition = [Bool](repeating: false, count: partitions.count)
+    for i in 0..<partitions.count {
+      let a = partitions[i]
+      for j in (i + 1)..<partitions.count {
+        let b = partitions[j]
+        guard min(a.maxBottom, b.maxBottom) > max(a.minTop, b.minTop) else { continue }
+        let minW = min(a.width, b.width)
+        guard minW > 0 else { continue }
+        let hOverlap = min(a.maxRight, b.maxRight) - max(a.minLeft, b.minLeft)
+        if hOverlap <= minW * 0.25 {
+          isColumnPartition[i] = true
+          isColumnPartition[j] = true
+        }
+      }
+    }
+
+    var columnPartitions: [PartitionBox] = []
+    var spanningEditionIndices: [Int] = unpartitionedEdition
+    var spanningSpans: [(minTop: Double, maxBottom: Double)] = []
+    for (idx, part) in partitions.enumerated() {
+      if isColumnPartition[idx] {
+        columnPartitions.append(part)
+      } else {
+        spanningEditionIndices.append(contentsOf: part.indices)
+        spanningSpans.append((part.minTop, part.maxBottom))
+      }
+    }
+    guard columnPartitions.count >= 2 else { return nil }
+
+    // Merge vertically stacked column partitions occupying the same horizontal
+    // column band (e.g. upper and lower halves separated by a spanning heading).
+    struct ColumnBand {
+      var minLeft: Double
+      var maxRight: Double
+      var editionIndices: [Int]
+      var scanIndices: [Int] = []
+      var verticalSpans: [(minTop: Double, maxBottom: Double)]
+      var width: Double { max(0, maxRight - minLeft) }
+      var centerX: Double { (minLeft + maxRight) / 2 }
+    }
+
+    let sortedColParts = columnPartitions.sorted { $0.centerX < $1.centerX }
+    var bands: [ColumnBand] = []
+    for part in sortedColParts {
+      if let lastIndex = bands.indices.last {
+        let existing = bands[lastIndex]
+        let minW = min(existing.width, part.width)
+        let hOverlap = min(existing.maxRight, part.maxRight) - max(existing.minLeft, part.minLeft)
+        if minW > 0 && hOverlap > minW * 0.25 {
+          bands[lastIndex].minLeft = min(existing.minLeft, part.minLeft)
+          bands[lastIndex].maxRight = max(existing.maxRight, part.maxRight)
+          bands[lastIndex].editionIndices.append(contentsOf: part.indices)
+          bands[lastIndex].verticalSpans.append((part.minTop, part.maxBottom))
+          continue
+        }
+      }
+      bands.append(
+        ColumnBand(
+          minLeft: part.minLeft, maxRight: part.maxRight,
+          editionIndices: part.indices,
+          verticalSpans: [(part.minTop, part.maxBottom)]))
+    }
+    guard bands.count >= 2 else { return nil }
+
+    func verticalDistance(top: Double, bottom: Double, to spans: [(minTop: Double, maxBottom: Double)]) -> Double {
+      var best = Double.infinity
+      for span in spans {
+        let d: Double
+        if bottom < span.minTop {
+          d = span.minTop - bottom
+        } else if top > span.maxBottom {
+          d = top - span.maxBottom
+        } else {
+          return 0
+        }
+        if d < best { best = d }
+      }
+      return best
+    }
+
+    var allColumnVerticalSpans: [(minTop: Double, maxBottom: Double)] = []
+    for band in bands { allColumnVerticalSpans.append(contentsOf: band.verticalSpans) }
+
+    // Partition scan rows into matching column bands or spanning rows.
+    var spanningScanIndices: [Int] = []
+    var assignedToColumnCount = 0
+    for j in scan.indices {
+      let row = scan[j]
+      let rowWidth = max(0, row.right - row.left)
+      let rowCenterX = (row.left + row.right) / 2
+      var meaningfulBands = 0
+      var bestBand = -1
+      var bestOverlap = 0.0
+      var bestCenterDist = Double.infinity
+      for bIdx in bands.indices {
+        let band = bands[bIdx]
+        let overlap = max(0.0, min(row.right, band.maxRight) - max(row.left, band.minLeft))
+        let threshold = min(rowWidth, band.width) * 0.25
+        if overlap > 0 && overlap > threshold {
+          meaningfulBands += 1
+        }
+        let centerDist = abs(rowCenterX - band.centerX)
+        if overlap > bestOverlap + 1e-9 || (abs(overlap - bestOverlap) <= 1e-9 && overlap > 0 && centerDist < bestCenterDist) {
+          bestOverlap = overlap
+          bestBand = bIdx
+          bestCenterDist = centerDist
+        }
+      }
+      // 1. Wide scan row spanning across a column gutter belongs to spanning.
+      if meaningfulBands >= 2 {
+        spanningScanIndices.append(j)
+        continue
+      }
+      let distToColumn = verticalDistance(top: row.top, bottom: row.bottom, to: allColumnVerticalSpans)
+      // 2. Scan row vertically outside the column region and closer to a
+      //    spanning header/footer/catchword belongs to spanning.
+      if distToColumn > 0 && !spanningSpans.isEmpty {
+        let distToSpanning = verticalDistance(top: row.top, bottom: row.bottom, to: spanningSpans)
+        if distToSpanning < distToColumn {
+          spanningScanIndices.append(j)
+          continue
+        }
+      }
+      // 3. Narrow gutter-centered header/footer vertically outside columns
+      //    belongs to spanning even when missing from edition.
+      if bestOverlap <= 0 && distToColumn > 0 {
+        spanningScanIndices.append(j)
+        continue
+      }
+      // 4. Match to the column band with the largest horizontal overlap.
+      if bestBand >= 0 && bestOverlap > 0 {
+        bands[bestBand].scanIndices.append(j)
+        assignedToColumnCount += 1
+        continue
+      }
+      // 5. Fallback for a vertically-inside row outside column edges: nearest band.
+      var nearestBand = 0
+      var nearestDist = Double.infinity
+      for bIdx in bands.indices {
+        let band = bands[bIdx]
+        let d: Double
+        if rowCenterX < band.minLeft {
+          d = band.minLeft - rowCenterX
+        } else if rowCenterX > band.maxRight {
+          d = rowCenterX - band.maxRight
+        } else {
+          d = 0
+        }
+        if d < nearestDist {
+          nearestDist = d
+          nearestBand = bIdx
+        }
+      }
+      bands[nearestBand].scanIndices.append(j)
+      assignedToColumnCount += 1
+    }
+
+    // If no scan row fits within a column band (e.g. a single-column full-width
+    // scan against a multi-column edition), fall back to flat pairing.
+    guard assignedToColumnCount > 0 else { return nil }
+
+    // Pair spanning bucket and each column band independently under shared cell budget.
+    var remainingCells = maxCells
+    var combined: [Match] = []
+    combined.reserveCapacity(max(edition.count, scan.count))
+
+    func sortEdition(_ indices: [Int]) -> [Int] {
+      indices.sorted { a, b in
+        let sa = edition[a].seated, sb = edition[b].seated
+        if sa != sb { return sa < sb }
+        if edition[a].top != edition[b].top { return edition[a].top < edition[b].top }
+        return a < b
+      }
+    }
+
+    func sortScan(_ indices: [Int]) -> [Int] {
+      indices.sorted { a, b in
+        let sa = scan[a].seated, sb = scan[b].seated
+        if sa != sb { return sa < sb }
+        if scan[a].top != scan[b].top { return scan[a].top < scan[b].top }
+        return a < b
+      }
+    }
+
+    func pairBucket(editionIndices rawE: [Int], scanIndices rawS: [Int]) -> Bool {
+      let eIdx = sortEdition(rawE)
+      let sIdx = sortScan(rawS)
+      guard !eIdx.isEmpty || !sIdx.isEmpty else { return true }
+      guard let needed = requiredCells(editionCount: eIdx.count, scanCount: sIdx.count, maxCells: remainingCells)
+      else { return false }
+      let subEdition = eIdx.map { edition[$0] }
+      let subScan = sIdx.map { scan[$0] }
+      guard case .paired(let subMatches) = alignSequence(
+        edition: subEdition, scan: subScan, leading: leading, maxCells: remainingCells)
+      else { return false }
+      remainingCells -= needed
+      for match in subMatches {
+        switch match {
+        case .pair(let ei, let sj, let within):
+          combined.append(.pair(edition: eIdx[ei], scan: sIdx[sj], within: within))
+        case .extra(let ei):
+          combined.append(.extra(edition: eIdx[ei]))
+        case .missing(let sj):
+          combined.append(.missing(scan: sIdx[sj]))
+        }
+      }
+      return true
+    }
+
+    if !pairBucket(editionIndices: spanningEditionIndices, scanIndices: spanningScanIndices) {
+      return .unavailable
+    }
+    for band in bands {
+      if !pairBucket(editionIndices: band.editionIndices, scanIndices: band.scanIndices) {
+        return .unavailable
+      }
+    }
+    return .paired(combined)
+  }
+
+  /// Flat 1D Needleman–Wunsch alignment on a single ordered column/sequence.
+  private static func alignSequence(
     edition: [StructureRow], scan: [StructureRow], leading: Double,
     maxCells: Int = maxComparisonCells
   ) -> Alignment {

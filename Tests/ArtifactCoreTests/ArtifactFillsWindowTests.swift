@@ -11,19 +11,35 @@ import XCTest
 /// attribute's, so it goes when the attribute does.
 final class ArtifactFillsWindowTests: XCTestCase {
   func testFillingTheWindowIsOnTheThemesBackgroundAndLocksThePagesScroll() throws {
+    var built: DOM.Node?
     let css = HTMLGlobalStyle.collecting {
-      _ = ArtifactView {
+      built = ArtifactView {
         div { "Page" }.data("service-id", "https://h/i1")
       } canvas: {
         div {}.data("service-id", "https://h/i1")
       }.build()
     }.currentStyleSheets().map(\.css).joined(separator: "\n")
     let rules = css.components(separatedBy: "}")
+    let rootRule = try XCTUnwrap(rules.first { $0.contains(".artifact-view {") && $0.contains("flex-direction: column") })
+    XCTAssertTrue(rootRule.contains("box-sizing: border-box"))
     let ground = try XCTUnwrap(rules.first { $0.contains(".artifact-view[data-fills-window], .artifact-view:fullscreen") })
     XCTAssertTrue(ground.contains("background-color: var(--background-color-base) !important"))
+    XCTAssertTrue(ground.contains("border: none"))
+    XCTAssertTrue(ground.contains("border-radius: var(--border-radius-sharp)"))
     let lock = try XCTUnwrap(rules.first { $0.contains(":root:has(.artifact-view[data-fills-window])") })
     XCTAssertTrue(lock.contains(":root:has(.artifact-view[data-fills-window]) body"))
     XCTAssertTrue(lock.contains("overflow: hidden"))
+
+    // `.artifact-footer` must not carry a stale `data-edge-fade-view` attribute.
+    func collect(_ node: DOM.Node) -> [DOM.Element] {
+      guard let el = node as? DOM.Element else { return [] }
+      return [el] + el.children.flatMap { collect($0) }
+    }
+    let footer = try XCTUnwrap(
+      collect(try XCTUnwrap(built)).first { el in
+        el.attributes.first { $0.0 == "class" }?.1.split(separator: " ").contains("artifact-footer") == true
+      })
+    XCTAssertNil(footer.attributes.first { $0.0 == "data-edge-fade-view" })
   }
 
   /// Its move in and out (user, 2026-10-30) is a FLIP transform about the

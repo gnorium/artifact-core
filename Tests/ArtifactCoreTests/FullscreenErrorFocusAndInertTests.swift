@@ -28,8 +28,14 @@ final class FullscreenErrorFocusAndInertTests: XCTestCase {
     XCTAssertFalse(FrameInteractivity.canTab(disabled: false, hidden: true, tabIndex: nil))
     XCTAssertFalse(FrameInteractivity.canTab(disabled: false, hidden: false, tabIndex: "-1"))
     XCTAssertFalse(FrameInteractivity.canTab(disabled: false, hidden: false, tabIndex: " -2 "))
+    XCTAssertFalse(FrameInteractivity.canTab(disabled: false, hidden: false, tabIndex: "0", visibility: "hidden"))
+    XCTAssertFalse(FrameInteractivity.canTab(disabled: false, hidden: false, tabIndex: nil, visibility: "collapse"))
     XCTAssertTrue(FrameInteractivity.canTab(disabled: false, hidden: false, tabIndex: nil))
     XCTAssertTrue(FrameInteractivity.canTab(disabled: false, hidden: false, tabIndex: "0"))
+    XCTAssertTrue(ArtifactTabFocus.isTabStop(tabIndex: nil, visibility: "visible"))
+    XCTAssertTrue(ArtifactTabFocus.isTabStop(tabIndex: "0", visibility: "visible"))
+    XCTAssertFalse(ArtifactTabFocus.isTabStop(tabIndex: "-1", visibility: "visible"))
+    XCTAssertFalse(ArtifactTabFocus.isTabStop(tabIndex: "0", visibility: "hidden"))
   }
 
   func testStaleAndDuplicateRefusalsCannotCreateFullscreenPlaceholders() {
@@ -225,5 +231,99 @@ final class FullscreenErrorFocusAndInertTests: XCTestCase {
 
     XCTAssertFalse(frameCSS.contains("box-shadow"), "FrameView CSS must never use box-shadow")
     XCTAssertFalse(artifactCSS.contains("box-shadow"), "ArtifactView CSS must never use box-shadow")
+  }
+
+  // MARK: - Fallback fullscreen inert-ownership transfer for reparented sheets
+
+  func testFillsWindowInertTrackerSuspendsAndRestoresSheetWithoutDisturbingExternalOrPeerLocks() {
+    var tracker = FillsWindowInertTracker()
+    let glossWrapper: Int32 = 100
+    let externalSibling: Int32 = 200
+    let viewer1: Int32 = 10
+    let viewer2: Int32 = 20
+
+    // 1. Viewer 1 enters fallback fullscreen and acquires inert on the gloss wrapper.
+    XCTAssertEqual(
+      tracker.acquire(
+        elementID: glossWrapper, viewerID: viewer1, alreadyInert: false, hasFillsWindowMarker: false),
+      .applyInert)
+    XCTAssertEqual(tracker.activeOwnerCount(for: glossWrapper), 1)
+    XCTAssertEqual(tracker.suspendedOwnerCount(for: glossWrapper), 0)
+
+    // Externally inert siblings (no fills-window marker) are never claimed or unmarked.
+    XCTAssertEqual(
+      tracker.acquire(
+        elementID: externalSibling, viewerID: viewer1, alreadyInert: true, hasFillsWindowMarker: false),
+      .skipExternal)
+    XCTAssertEqual(
+      tracker.reconcile(
+        elementID: externalSibling, activeViewerIDs: [viewer1], hasInert: true, hasFillsWindowMarker: false),
+      .noop)
+
+    // 2. Opening a gloss inside viewer 1 suspends viewer 1's lock and lifts inert.
+    XCTAssertEqual(
+      tracker.reconcile(
+        elementID: glossWrapper, activeViewerIDs: [viewer1], hasInert: true, hasFillsWindowMarker: true),
+      .removeInert)
+    XCTAssertEqual(tracker.activeOwnerCount(for: glossWrapper), 0)
+    XCTAssertEqual(tracker.suspendedOwnerCount(for: glossWrapper), 1)
+
+    // 3. Closing the gloss while viewer 1 is still active restores fullscreen-owned inert.
+    XCTAssertEqual(
+      tracker.reconcile(
+        elementID: glossWrapper, activeViewerIDs: [], hasInert: false, hasFillsWindowMarker: false),
+      .applyInert)
+    XCTAssertEqual(tracker.activeOwnerCount(for: glossWrapper), 1)
+    XCTAssertEqual(tracker.suspendedOwnerCount(for: glossWrapper), 0)
+
+    // 4. If viewer 1 exits fullscreen while the gloss is open, closing the gloss later does not re-apply inert.
+    XCTAssertEqual(
+      tracker.reconcile(
+        elementID: glossWrapper, activeViewerIDs: [viewer1], hasInert: true, hasFillsWindowMarker: true),
+      .removeInert)
+    XCTAssertEqual(tracker.releaseViewer(viewer1), [])
+    XCTAssertEqual(tracker.activeOwnerCount(for: glossWrapper), 0)
+    XCTAssertEqual(tracker.suspendedOwnerCount(for: glossWrapper), 0)
+    XCTAssertEqual(
+      tracker.reconcile(
+        elementID: glossWrapper, activeViewerIDs: [], hasInert: false, hasFillsWindowMarker: false),
+      .noop)
+
+    // 5. Two independent fills-window viewers preserve ref-counted ownership accurately.
+    XCTAssertEqual(
+      tracker.acquire(
+        elementID: glossWrapper, viewerID: viewer1, alreadyInert: false, hasFillsWindowMarker: false),
+      .applyInert)
+    XCTAssertEqual(
+      tracker.acquire(
+        elementID: glossWrapper, viewerID: viewer2, alreadyInert: true, hasFillsWindowMarker: true),
+      .incrementExisting)
+    XCTAssertEqual(tracker.activeOwnerCount(for: glossWrapper), 2)
+
+    // Suspending only viewer 1 leaves viewer 2's lock intact (keeps inert).
+    XCTAssertEqual(
+      tracker.reconcile(
+        elementID: glossWrapper, activeViewerIDs: [viewer1], hasInert: true, hasFillsWindowMarker: true),
+      .noop)
+    XCTAssertEqual(tracker.activeOwnerCount(for: glossWrapper), 1)
+    XCTAssertEqual(tracker.suspendedOwnerCount(for: glossWrapper), 1)
+
+    // Suspending both enclosing viewers lifts inert.
+    XCTAssertEqual(
+      tracker.reconcile(
+        elementID: glossWrapper, activeViewerIDs: [viewer1, viewer2], hasInert: true, hasFillsWindowMarker: true),
+      .removeInert)
+    XCTAssertEqual(tracker.activeOwnerCount(for: glossWrapper), 0)
+    XCTAssertEqual(tracker.suspendedOwnerCount(for: glossWrapper), 2)
+
+    // Viewer 1 exits while gloss is open; closing gloss restores inert only for still-active viewer 2.
+    XCTAssertEqual(tracker.releaseViewer(viewer1), [])
+    XCTAssertEqual(
+      tracker.reconcile(
+        elementID: glossWrapper, activeViewerIDs: [], hasInert: false, hasFillsWindowMarker: false),
+      .applyInert)
+    XCTAssertEqual(tracker.activeOwnerCount(for: glossWrapper), 1)
+    XCTAssertEqual(tracker.releaseViewer(viewer2), [glossWrapper])
+    XCTAssertEqual(tracker.activeOwnerCount(for: glossWrapper), 0)
   }
 }

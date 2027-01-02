@@ -211,6 +211,56 @@ final class VerticalMeasurementTests: XCTestCase {
         inkAscent: 11, inkDescent: 3))
   }
 
+  func testUprightVerticalRunsPreserveRangeHorizontalBoundsWithoutCanvasAscentBias() throws {
+    // Upright detection under vertical-rl/vertical-lr vs sideways modes.
+    XCTAssertTrue(InkExtent.isUprightVerticalRun("天地玄黄", cssWritingMode: "vertical-rl"))
+    XCTAssertTrue(InkExtent.isUprightVerticalRun("。、「」", cssWritingMode: "vertical-rl"))
+    XCTAssertTrue(InkExtent.isUprightVerticalRun("｡｢｣ｱｲ", cssWritingMode: "vertical-lr"))
+    XCTAssertTrue(InkExtent.isUprightVerticalRun("ABC", cssWritingMode: "vertical-rl", textOrientation: "upright"))
+    XCTAssertFalse(InkExtent.isUprightVerticalRun("Hello", cssWritingMode: "vertical-rl", textOrientation: "mixed"))
+    XCTAssertFalse(InkExtent.isUprightVerticalRun("天地", cssWritingMode: "sideways-rl"))
+    XCTAssertFalse(InkExtent.isUprightVerticalRun("天地", cssWritingMode: "sideways-lr"))
+    XCTAssertFalse(InkExtent.isUprightVerticalRun("天地", cssWritingMode: "vertical-rl", textOrientation: "sideways"))
+
+    // Upright CJK punctuation (`。`, tiny horizontal Canvas2D ascent+descent = 3px out of 20px):
+    // upright verticalColumn must preserve the DOM range's horizontal bounds `200...240`
+    // rather than collapsing column width to 6px.
+    let uprightPunct = try XCTUnwrap(
+      InkExtent.verticalColumn(
+        drawnLeft: 200, drawnRight: 240,
+        firstGlyphTop: 10, lastGlyphBottom: 50,
+        fontAscent: 16, fontDescent: 4,
+        inkAscent: 3, inkDescent: 0,
+        upright: true))
+    XCTAssertEqual(uprightPunct.left, 200, accuracy: 1e-9)
+    XCTAssertEqual(uprightPunct.right, 240, accuracy: 1e-9)
+    XCTAssertEqual(uprightPunct.baseline, 220, accuracy: 1e-9)
+    XCTAssertEqual(uprightPunct.top, 10, accuracy: 1e-9)
+    XCTAssertEqual(uprightPunct.bottom, 50, accuracy: 1e-9)
+
+    // Works with zero font metrics (no Canvas2D call needed for upright runs).
+    let uprightNoCanvas = try XCTUnwrap(
+      InkExtent.verticalColumn(
+        drawnLeft: 120, drawnRight: 150,
+        firstGlyphTop: 20, lastGlyphBottom: 220,
+        upright: true))
+    XCTAssertEqual(uprightNoCanvas.left, 120, accuracy: 1e-9)
+    XCTAssertEqual(uprightNoCanvas.right, 150, accuracy: 1e-9)
+    XCTAssertEqual(uprightNoCanvas.baseline, 135, accuracy: 1e-9)
+
+    // Degenerate bounds still return nil in upright mode.
+    XCTAssertNil(
+      InkExtent.verticalColumn(
+        drawnLeft: 120, drawnRight: 120,
+        firstGlyphTop: 20, lastGlyphBottom: 220,
+        upright: true))
+    XCTAssertNil(
+      InkExtent.verticalColumn(
+        drawnLeft: 120, drawnRight: 150,
+        firstGlyphTop: 20, lastGlyphBottom: 20,
+        upright: true))
+  }
+
   // MARK: - 5. StructurePairing.besideVertical & columns(_:rightToLeft:)
 
   func testStructurePairingColumnsOrdersVerticalRLAndLRAndNeverMergesAdjacentColumns() {

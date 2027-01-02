@@ -383,6 +383,87 @@ final class ViewerGeometryAndComparisonTests: XCTestCase {
     XCTAssertEqual(ArtifactComparison.columnKey(dataAttribute: nil, fallbackIndex: 3), "3")
   }
 
+  func testScopedColumnKeyAndPairColumnsSeparateSubsequentGroupsAndSpreadPages() {
+    // Two sequential `.tei-columns` groups on one page, each with local columns 1 and 2.
+    let propTwoGroups: [ArtifactComparison.ColumnDescriptor] = [
+      .init(spreadPageIndex: 0, columnGroupAttribute: "0", fallbackGroupIndex: 0, columnAttribute: "1", fallbackColumnIndex: 0),
+      .init(spreadPageIndex: 0, columnGroupAttribute: "0", fallbackGroupIndex: 0, columnAttribute: "2", fallbackColumnIndex: 1),
+      .init(spreadPageIndex: 0, columnGroupAttribute: "1", fallbackGroupIndex: 1, columnAttribute: "1", fallbackColumnIndex: 0),
+      .init(spreadPageIndex: 0, columnGroupAttribute: "1", fallbackGroupIndex: 1, columnAttribute: "2", fallbackColumnIndex: 1),
+    ]
+    let keys = propTwoGroups.map { ArtifactComparison.scopedColumnKey(for: $0) }
+    XCTAssertEqual(Set(keys).count, 4, "Subsequent column groups with identical local ordinals must not collide")
+
+    // Both groups present on both sides: all four columns pair 1-to-1.
+    let matchedAll = ArtifactComparison.pairColumns(proposed: propTwoGroups, previous: propTwoGroups)
+    XCTAssertEqual(
+      matchedAll,
+      [
+        .init(proposedIndex: 0, previousIndex: 0),
+        .init(proposedIndex: 1, previousIndex: 1),
+        .init(proposedIndex: 2, previousIndex: 2),
+        .init(proposedIndex: 3, previousIndex: 3),
+      ])
+
+    // Added 2nd column group in proposed: unmatched group columns stay retained as proposed-only.
+    let prevOneGroup = Array(propTwoGroups.prefix(2))
+    let withAddedGroup = ArtifactComparison.pairColumns(proposed: propTwoGroups, previous: prevOneGroup)
+    XCTAssertEqual(
+      withAddedGroup,
+      [
+        .init(proposedIndex: 0, previousIndex: 0),
+        .init(proposedIndex: 1, previousIndex: 1),
+        .init(proposedIndex: 2, previousIndex: nil),
+        .init(proposedIndex: 3, previousIndex: nil),
+      ])
+
+    // Removed 2nd column group in proposed: unmatched previous group columns stay retained as previous-only.
+    let withRemovedGroup = ArtifactComparison.pairColumns(proposed: prevOneGroup, previous: propTwoGroups)
+    XCTAssertEqual(
+      withRemovedGroup,
+      [
+        .init(proposedIndex: 0, previousIndex: 0),
+        .init(proposedIndex: 1, previousIndex: 1),
+        .init(proposedIndex: nil, previousIndex: 2),
+        .init(proposedIndex: nil, previousIndex: 3),
+      ])
+
+    // Facing spread pages with identical group path `"0"` and local column `"1"` never collide.
+    let spreadLeft = ArtifactComparison.ColumnDescriptor(
+      spreadPageIndex: 0, columnGroupAttribute: "0", fallbackGroupIndex: 0, columnAttribute: "1", fallbackColumnIndex: 0)
+    let spreadRight = ArtifactComparison.ColumnDescriptor(
+      spreadPageIndex: 1, columnGroupAttribute: "0", fallbackGroupIndex: 0, columnAttribute: "1", fallbackColumnIndex: 0)
+    XCTAssertNotEqual(
+      ArtifactComparison.scopedColumnKey(for: spreadLeft),
+      ArtifactComparison.scopedColumnKey(for: spreadRight))
+
+    // Missing `data-tei-column-group` falls back to DOM-order group ordinal within the spread page.
+    let fallbackG0 = ArtifactComparison.ColumnDescriptor(
+      spreadPageIndex: 0, columnGroupAttribute: nil, fallbackGroupIndex: 0, columnAttribute: "1", fallbackColumnIndex: 0)
+    let fallbackG1 = ArtifactComparison.ColumnDescriptor(
+      spreadPageIndex: 0, columnGroupAttribute: "  ", fallbackGroupIndex: 1, columnAttribute: "1", fallbackColumnIndex: 0)
+    XCTAssertNotEqual(
+      ArtifactComparison.scopedColumnKey(for: fallbackG0),
+      ArtifactComparison.scopedColumnKey(for: fallbackG1))
+
+    // Length-prefixed encoding prevents delimiter injection collisions.
+    let trickyA = ArtifactComparison.scopedColumnKey(
+      spreadPageIndex: 0, columnGroupAttribute: "a:c1:b", fallbackGroupIndex: 0, columnAttribute: "1", fallbackColumnIndex: 0)
+    let trickyB = ArtifactComparison.scopedColumnKey(
+      spreadPageIndex: 0, columnGroupAttribute: "a", fallbackGroupIndex: 0, columnAttribute: "b:c1:1", fallbackColumnIndex: 0)
+    XCTAssertNotEqual(trickyA, trickyB)
+
+    // Duplicate keys within one side pair in occurrence order instead of dropping the 2nd column.
+    let dupProp = [spreadLeft, spreadLeft]
+    let singlePrev = [spreadLeft]
+    XCTAssertEqual(
+      ArtifactComparison.pairColumns(proposed: dupProp, previous: singlePrev),
+      [
+        .init(proposedIndex: 0, previousIndex: 0),
+        .init(proposedIndex: 1, previousIndex: nil),
+      ])
+  }
+
   // MARK: - Strict transitive visual-row sort comparator
 
   func testVisualRowComparatorIsStrictWeakOrderOnCyclicToleranceTriple() {

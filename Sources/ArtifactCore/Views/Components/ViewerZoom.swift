@@ -249,10 +249,40 @@ public enum ViewerZoom {
   /// The zoom one unit of the wheel's travel makes.
   public static let wheelStep = 0.005
 
+  /// Normalizes a `WheelEvent.deltaY` to CSS pixels according to
+  /// `WheelEvent.deltaMode` (0 = pixels, 1 = lines × 16px, 2 = pages × viewportHeight).
+  public static func normalizedWheelDelta(
+    _ deltaY: Double, deltaMode: Int, viewportHeight: Double = 0
+  ) -> Double {
+    guard deltaY.isFinite else { return 0 }
+    switch deltaMode {
+    case 1: return deltaY * 16.0
+    case 2: return deltaY * (viewportHeight > 0 ? viewportHeight : 600.0)
+    default: return deltaY
+    }
+  }
+
   /// What one wheel event multiplies the zoom by: in proportion to its
   /// travel (`deltaY`), capped.
   public static func wheelFactor(_ deltaY: Double) -> Double {
     1.0 - max(-wheelTravel, min(wheelTravel, deltaY)) * wheelStep
+  }
+
+  /// Converts a client-space pointer coordinate into an element's CSS layout
+  /// coordinate space, compensating for ancestor CSS transforms
+  /// (`screenScale = box / offset`).
+  public static func localAnchor(
+    clientX: Double, clientY: Double,
+    boxX: Double, boxY: Double, boxWidth: Double, boxHeight: Double,
+    offsetWidth: Double, offsetHeight: Double
+  ) -> (x: Double, y: Double) {
+    let scaleX = offsetWidth > 0 && boxWidth > 0 && abs(boxWidth - offsetWidth) > 1 ? boxWidth / offsetWidth : 1
+    let scaleY = offsetHeight > 0 && boxHeight > 0 && abs(boxHeight - offsetHeight) > 1 ? boxHeight / offsetHeight : 1
+    let fallbackX = offsetWidth > 0 ? offsetWidth / 2 : boxWidth / 2
+    let fallbackY = offsetHeight > 0 ? offsetHeight / 2 : boxHeight / 2
+    let x = clientX.isFinite ? (clientX - boxX) / scaleX : fallbackX
+    let y = clientY.isFinite ? (clientY - boxY) / scaleY : fallbackY
+    return (x, y)
   }
 
   /// What a key does to a focused view: + and − zoom by a wheel's step about
@@ -308,6 +338,16 @@ public enum ViewerZoom {
     /// Whether the image is at its fit, which it follows as the surface
     /// changes size; any other zoom is clamped.
     public var atFit = true
+    /// User-requested scale over fit (`> 1`), preserved separately from
+    /// transiently clamped display `zoom` across resizes and fullscreen
+    /// transitions. Cleared (`nil`) only on explicit zoom-out/reset to fit.
+    public var desiredScale: Double? = nil
+    /// User-requested normalized focus center (`0...1`), preserved separately
+    /// from transiently clamped `panX`/`panY` across passive viewport resizes
+    /// and fullscreen transitions. Updated only on explicit user pan, zoom,
+    /// pinch, navigation, or reset—never overwritten by passive clamps.
+    public var desiredCenterX: Double? = nil
+    public var desiredCenterY: Double? = nil
     /// Where the image's top left stands in the surface.
     public var panX = 0.0
     public var panY = 0.0
@@ -363,14 +403,64 @@ public enum ViewerZoom {
         scale: zoom / minZoom, maxScale: maxZoom / minZoom)
     }
 
+    /// The user's desired region combining preserved `desiredScale` and
+    /// `desiredCenterX`/`desiredCenterY` with the live region fallback, so
+    /// container transitions (such as fullscreen round trips) never lose the
+    /// reader's zoomed location to a passive viewport clamp.
+    var desiredRegion: Region? {
+      guard let live = region else { return nil }
+      let scale = (desiredScale.flatMap { $0.isFinite && $0 > 1.0 + 1e-9 ? $0 : nil }) ?? live.scale
+      let cx = (desiredCenterX.flatMap { $0.isFinite ? $0 : nil }) ?? live.centerX
+      let cy = (desiredCenterY.flatMap { $0.isFinite ? $0 : nil }) ?? live.centerY
+      return Region(centerX: cx, centerY: cy, scale: scale, maxScale: live.maxScale)
+    }
+
+    /// Updates preserved `desiredCenterX`/`desiredCenterY` from the live pan
+    /// on axes that currently exceed the viewport (leaving passively centered
+    /// axes untouched unless no desired center was recorded yet), or clears
+    /// both when `desiredScale == nil`.
+    private mutating func recordDesiredCenter() {
+      guard frameWidth > 0, frameHeight > 0, zoom > 0 else { return }
+      guard desiredScale != nil else {
+        desiredCenterX = nil
+        desiredCenterY = nil
+        return
+      }
+      let width = frameWidth * zoom
+      let height = frameHeight * zoom
+      if width > viewportWidth + 1e-6 {
+        let cx = (viewportWidth / 2 - panX) / width
+        if cx.isFinite { desiredCenterX = cx }
+      } else if desiredCenterX == nil {
+        desiredCenterX = 0.5
+      }
+      if height > viewportHeight + 1e-6 {
+        let cy = (viewportHeight / 2 - panY) / height
+        if cy.isFinite { desiredCenterY = cy }
+      } else if desiredCenterY == nil {
+        desiredCenterY = 0.5
+      }
+    }
+
     /// The image at `region`: its zoom over its fit, clamped, the point at
     /// its middle.
     mutating func show(region: Region) {
       guard frameWidth > 0, frameHeight > 0 else { return }
-      zoom = clamped(minZoom * region.scale)
+      let targetScale = region.scale.isFinite && region.scale > 1.0 + 1e-9 ? region.scale : nil
+      desiredScale = targetScale
+      if targetScale != nil {
+        desiredCenterX = region.centerX.isFinite ? region.centerX : 0.5
+        desiredCenterY = region.centerY.isFinite ? region.centerY : 0.5
+      } else {
+        desiredCenterX = nil
+        desiredCenterY = nil
+      }
+      zoom = clamped(minZoom * (targetScale ?? 1.0))
       atFit = isFit(zoom)
-      panX = viewportWidth / 2 - region.centerX * frameWidth * zoom
-      panY = viewportHeight / 2 - region.centerY * frameHeight * zoom
+      let cx = desiredCenterX ?? 0.5
+      let cy = desiredCenterY ?? 0.5
+      panX = viewportWidth / 2 - cx * frameWidth * zoom
+      panY = viewportHeight / 2 - cy * frameHeight * zoom
       clampPan()
     }
 
@@ -386,7 +476,15 @@ public enum ViewerZoom {
       viewportWidth = width
       viewportHeight = height
       minZoom = fit
-      zoom = start.map { clamped(minZoom * $0) } ?? minZoom
+      desiredCenterX = nil
+      desiredCenterY = nil
+      if let start, start.isFinite, start > 1.0 + 1e-9 {
+        desiredScale = start
+        zoom = clamped(minZoom * start)
+      } else {
+        desiredScale = nil
+        zoom = minZoom
+      }
       atFit = isFit(zoom)
       panX = (viewportWidth - frameWidth * zoom) / 2
       panY = (viewportHeight - frameHeight * zoom) / 2
@@ -402,25 +500,48 @@ public enum ViewerZoom {
     }
 
     /// Updates frame and viewport geometry together after a content reflow or
-    /// container resize while preserving the normalized focus region and scale
-    /// whenever zoomed past fit, and keeping `atFit` and pan bounds synchronized.
+    /// container resize while preserving the normalized focus region,
+    /// `desiredCenterX`/`desiredCenterY`, and `desiredScale` across transient
+    /// display clamps.
     public mutating func resize(
       frameWidth newFrameWidth: Double, frameHeight newFrameHeight: Double,
       viewportWidth width: Double, viewportHeight height: Double, fit: Double
     ) {
       let kept = region
+      let targetScale: Double?
+      if let desired = desiredScale, desired.isFinite, desired > 1.0 + 1e-9 {
+        targetScale = desired
+      } else if !atFit, let kept, kept.scale.isFinite, kept.scale > 1.0 + 1e-9 {
+        targetScale = kept.scale
+      } else {
+        targetScale = nil
+      }
+      let targetCenterX: Double? = {
+        if let dx = desiredCenterX, dx.isFinite { return dx }
+        return kept?.centerX
+      }()
+      let targetCenterY: Double? = {
+        if let dy = desiredCenterY, dy.isFinite { return dy }
+        return kept?.centerY
+      }()
       frameWidth = newFrameWidth
       frameHeight = newFrameHeight
       viewportWidth = width
       viewportHeight = height
       guard frameWidth > 0, frameHeight > 0 else { return }
       minZoom = fit
-      if let kept, !atFit {
-        zoom = clamped(minZoom * kept.scale)
+      if let targetScale, let cx = targetCenterX, let cy = targetCenterY, cx.isFinite, cy.isFinite {
+        desiredScale = targetScale
+        desiredCenterX = cx
+        desiredCenterY = cy
+        zoom = clamped(minZoom * targetScale)
         atFit = isFit(zoom)
-        panX = viewportWidth / 2 - kept.centerX * frameWidth * zoom
-        panY = viewportHeight / 2 - kept.centerY * frameHeight * zoom
+        panX = viewportWidth / 2 - cx * frameWidth * zoom
+        panY = viewportHeight / 2 - cy * frameHeight * zoom
       } else {
+        desiredScale = nil
+        desiredCenterX = nil
+        desiredCenterY = nil
         zoom = minZoom
         atFit = true
         panX = (viewportWidth - frameWidth * zoom) / 2
@@ -431,7 +552,9 @@ public enum ViewerZoom {
 
     /// Refits the surface for a container transition (such as fullscreen) while
     /// preserving a captured normalized region (`centerX`, `centerY`, `scale`),
-    /// clamping zoom and pan only where the new viewport bounds require it.
+    /// `desiredCenterX`/`desiredCenterY`, and any preserved `desiredScale`,
+    /// clamping display zoom and pan only where the new viewport bounds require
+    /// it without overwriting preserved desired focus coordinates.
     /// Falls back to `lay(...)` only when no prior region exists.
     mutating func refitPreservingRegion(
       _ kept: Region?, viewportWidth width: Double, viewportHeight height: Double, fit: Double,
@@ -441,17 +564,46 @@ public enum ViewerZoom {
         lay(viewportWidth: width, viewportHeight: height, fit: fit, scale: fallbackScale)
         return
       }
+      let previousLive = region
       viewportWidth = width
       viewportHeight = height
       minZoom = fit
       guard frameWidth > 0, frameHeight > 0 else { return }
-      let targetScale = kept.scale.isFinite && kept.scale > 0 ? kept.scale : 1.0
-      zoom = clamped(minZoom * targetScale)
-      atFit = isFit(zoom)
-      let cx = kept.centerX.isFinite ? kept.centerX : 0.5
-      let cy = kept.centerY.isFinite ? kept.centerY : 0.5
-      panX = viewportWidth / 2 - cx * frameWidth * zoom
-      panY = viewportHeight / 2 - cy * frameHeight * zoom
+      let keptScale = kept.scale.isFinite && kept.scale > 1.0 + 1e-9 ? kept.scale : nil
+      let targetScale = desiredScale ?? keptScale
+      if let targetScale, targetScale.isFinite, targetScale > 1.0 + 1e-9 {
+        desiredScale = targetScale
+        zoom = clamped(minZoom * targetScale)
+        atFit = isFit(zoom)
+        let cx: Double
+        if let dx = desiredCenterX, dx.isFinite,
+          !kept.centerX.isFinite || (previousLive != nil && abs(kept.centerX - previousLive!.centerX) <= 1e-6)
+        {
+          cx = dx
+        } else {
+          cx = kept.centerX.isFinite ? kept.centerX : 0.5
+          desiredCenterX = cx
+        }
+        let cy: Double
+        if let dy = desiredCenterY, dy.isFinite,
+          !kept.centerY.isFinite || (previousLive != nil && abs(kept.centerY - previousLive!.centerY) <= 1e-6)
+        {
+          cy = dy
+        } else {
+          cy = kept.centerY.isFinite ? kept.centerY : 0.5
+          desiredCenterY = cy
+        }
+        panX = viewportWidth / 2 - cx * frameWidth * zoom
+        panY = viewportHeight / 2 - cy * frameHeight * zoom
+      } else {
+        desiredScale = nil
+        desiredCenterX = nil
+        desiredCenterY = nil
+        zoom = minZoom
+        atFit = true
+        panX = (viewportWidth - frameWidth * zoom) / 2
+        panY = (viewportHeight - frameHeight * zoom) / 2
+      }
       clampPan()
     }
 
@@ -472,7 +624,19 @@ public enum ViewerZoom {
       }
       zoom = newZoom
       atFit = isFit(zoom)
+      if atFit {
+        if value <= minZoom || (span > 0 && span * (value - minZoom) < 1.0) {
+          desiredScale = nil
+          desiredCenterX = nil
+          desiredCenterY = nil
+        }
+      } else if minZoom > 0 {
+        desiredScale = zoom / minZoom
+      }
       clampPan()
+      if !atFit {
+        recordDesiredCenter()
+      }
     }
 
     /// Updates zoom and pan together during a two-finger pinch so the content
@@ -495,14 +659,36 @@ public enum ViewerZoom {
       }
       zoom = newZoom
       atFit = isFit(zoom)
+      if atFit {
+        if value <= minZoom || (span > 0 && span * (value - minZoom) < 1.0) {
+          desiredScale = nil
+          desiredCenterX = nil
+          desiredCenterY = nil
+        }
+      } else if minZoom > 0 {
+        desiredScale = zoom / minZoom
+      }
       clampPan()
+      if !atFit {
+        recordDesiredCenter()
+      }
     }
 
     /// The image moved by `dx`, `dy`, kept inside the surface.
     public mutating func pan(by dx: Double, _ dy: Double) {
-      panX += dx
-      panY += dy
+      pan(toX: panX + dx, y: panY + dy)
+    }
+
+    /// Sets the image pan position directly from an explicit user drag or
+    /// reveal gesture, clamping to bounds and updating preserved focus center
+    /// on pannable axes.
+    public mutating func pan(toX x: Double, y: Double) {
+      panX = x
+      panY = y
       clampPan()
+      if !atFit {
+        recordDesiredCenter()
+      }
     }
 
     /// Never past an edge: smaller than the viewport, an image is centered
@@ -530,6 +716,19 @@ public enum ViewerZoom {
   import WebTypes
 
   extension ViewerZoom {
+    /// Converts a client-space pointer coordinate into `element`'s CSS layout
+    /// coordinate space, dividing by `screenScale` (`box / offset`) when an
+    /// ancestor CSS transform scales `element`.
+    static func localPoint(
+      clientX: Double, clientY: Double, element: DOM.Element, box: DOM.Rect?
+    ) -> (x: Double, y: Double) {
+      guard let box else { return (clientX.isFinite ? clientX : 0, clientY.isFinite ? clientY : 0) }
+      return localAnchor(
+        clientX: clientX, clientY: clientY,
+        boxX: box.x, boxY: box.y, boxWidth: box.width, boxHeight: box.height,
+        offsetWidth: element.offsetWidth, offsetHeight: element.offsetHeight)
+    }
+
     /// The inputs that zoom a surface wherever it is, bound to its element:
     /// the wheel, zooming in proportion to its travel about the pointer (a
     /// trackpad's pinch in most browsers is the wheel with ctrl held, so it
@@ -577,8 +776,11 @@ public enum ViewerZoom {
             guard takes() else { return }
             e.preventDefault()
             let box = element.getBoundingClientRect()
-            zoomTo(
-              current() * ViewerZoom.wheelFactor(e.deltaY), e.clientX - (box?.x ?? 0), e.clientY - (box?.y ?? 0))
+            let pt = ViewerZoom.localPoint(
+              clientX: e.clientX, clientY: e.clientY, element: element, box: box)
+            let delta = ViewerZoom.normalizedWheelDelta(
+              e.deltaY, deltaMode: e.deltaMode, viewportHeight: box?.height ?? 0)
+            zoomTo(current() * ViewerZoom.wheelFactor(delta), pt.x, pt.y)
           }, capture: false, passive: false)
 
         // Safari's trackpad pinch: WebKit's gesture events, not the ctrl+wheel
@@ -598,12 +800,11 @@ public enum ViewerZoom {
           { [self] e in
             guard takes() else { return }
             e.preventDefault()
-            let box = element.getBoundingClientRect()
             // A gesture with no pointer (a touch screen's) pinches about the
             // surface's middle.
-            let x = e.clientX == e.clientX ? e.clientX - (box?.x ?? 0) : (box?.width ?? 0) / 2
-            let y = e.clientY == e.clientY ? e.clientY - (box?.y ?? 0) : (box?.height ?? 0) / 2
-            if let zoom = pinch.zoom(scale: e.webKitGestureScale) { zoomTo(zoom, x, y) }
+            let pt = ViewerZoom.localPoint(
+              clientX: e.clientX, clientY: e.clientY, element: element, box: element.getBoundingClientRect())
+            if let zoom = pinch.zoom(scale: e.webKitGestureScale) { zoomTo(zoom, pt.x, pt.y) }
           }, capture: false, passive: false)
         let end = element.addEventListener(
           "gestureend",
